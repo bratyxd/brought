@@ -135,7 +135,7 @@ Why this layout matters:
 
 1. **Tier 1 — Headless Deterministic Simulation (`vitest` in Node)**:
    - Runs `src/sim/` + `brought/core` + `brought/physics2d`/`3d` + `createNoopAudioService()` at thousands of ticks per second with zero browser/GPU overhead.
-   - Use `brought/testing` (`stepFixedTicks`, determinism snapshot helpers) alongside `@typeonce/ritmo-devtools` (`Session`, `Invariant`, `Determinism.check`, `Replay`, `Verify.acrossEngines`) and JSON save/restore round-trip tests.
+   - Use `brought/testing` (`verifyDeterminism`, `assertSnapshotRoundTrip`, `stepFixedTicks`, `assertDeterministicRun`) with scripted inputs alongside `@typeonce/ritmo-devtools` (`Session`, `Invariant`, `Determinism.check`, `Replay`, `Verify.acrossEngines`) whenever adding/changing mechanics, refactoring, or fixing simulation bugs to catch regressions immediately without a browser or GPU.
 2. **Tier 2 — Real Browser WebGPU/WebGL2 Visual QA (`@vitest/browser-playwright` / Playwright)**:
    - Configure via `BROUGHT_WEBGPU_CHROMIUM_ARGS` and `createBroughtBrowserTestOptions` from `brought/testing`:
      - Chromium args: `--enable-gpu`, `--enable-unsafe-webgpu` (plus `--headless=new` and `--enable-unsafe-swiftshader` on GPU-less CI).

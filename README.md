@@ -36,6 +36,7 @@
 Every game built with Brought **MUST** be ECS-based:
 - **`src/sim/` (Pure Deterministic Simulation)**: Ritmo schemas, components, resources, state machines, events, fixed-step `Clock`, `Ops` math, `Random`, and Rapier `-compat` physics. **Zero** PixiJS, `@pixi/3d`, `@pixi/sound`, DOM, Electron, or network/storage I/O. Enforced automatically by all **22 `ritmo/*` Oxlint rules** (including `ritmo/keep-simulation-headless`) and `ritmo-devtools lint src/lint.ts`. Runs headlessly in Node Vitest for deterministic replay and unit tests.
 - **`src/view/` (Client Presentation & Host)**: PixiJS v8 2D scenes, official `@pixi/3d` `View3D` / `world3d`, `PixiNodeRegistry` & `Pixi3DNodeRegistry`, `RenderSync.system` / `RenderSync.interpolate`, `@pixi/sound` audio playback, and input capture (`@typeonce/ritmo-browser`). Reads plain simulation data & events — never mutates gameplay truth.
+- **`tests/` (Headless Simulation Regression Tests — Essential for AI Agents)**: Because `src/sim/` and `src/view/` are strictly split, the entire game simulation runs headlessly in Node with **zero browser or GPU required**. Whenever adding/changing mechanics, fixing bugs, or refactoring, AI agents **can and should write or update headless Vitest tests** under `tests/` using `brought/testing` (`verifyDeterminism`, `assertSnapshotRoundTrip`, `stepFixedTicks`), scripted inputs, and `createNoopAudioService()` — catching gameplay, physics, save/restore, and determinism regressions immediately via `pnpm run check`.
 
 ### 2. WebGPU Top Priority Everywhere
 WebGPU is the #1 rendering target across both Desktop and Web:
@@ -111,7 +112,7 @@ Brought is a single publishable ESM package with tree-shakeable subpath exports 
 | `brought/audio` | **Client / View only** | `@pixi/sound@6.2.0` `AudioService` (`createBroughtAudioService` with `master`/`music`/`sfx`/`ui`/`ambient`/`voice` channels) + zero-asset Web Audio synth (`createProceduralSfx`). |
 | `brought/electron` | **Node / Electron Main** | `configureWebGpuForElectron`, `registerBroughtScheme`, `mountBroughtProtocol`, `resolveSchemeFilePath`, `createBroughtDesktopApp`, `loadBroughtGameConfig`. Also ships prebuilt `brought/electron/main` & CJS sandboxed `brought/electron/preload`. |
 | `brought/vite` | **Node (Vite config)** | `broughtViteConfig(options?)` Vite 8 preset (`outDir: 'dist-web'`, package deduplication, `server.fs.allow` for cross-repo local engine linking). |
-| `brought/testing` | **Node / Test Runner** | Deterministic sim test helpers (`stepFixedTicks`, snapshot determinism checks) + Playwright/Vitest WebGPU Chromium args (`BROUGHT_WEBGPU_CHROMIUM_ARGS`, `createBroughtBrowserTestOptions`). |
+| `brought/testing` | **Node / Test Runner** | Headless deterministic sim test helpers (`stepFixedTicks`, `verifyDeterminism`, `assertDeterministicRun`, `assertSnapshotRoundTrip`, `createDeterministicTickSource`) + Playwright/Vitest WebGPU Chromium args (`BROUGHT_WEBGPU_CHROMIUM_ARGS`, `createBroughtBrowserTestOptions`). |
 
 ---
 

@@ -40,6 +40,9 @@ Every game built on Brought MUST be ECS-based with a strict **Simulation vs. Vie
 - **Flat `.oxlintrc.json` with All 22 `ritmo/*` Rules**:
   - NEVER use `"extends"` in a game's `.oxlintrc.json` (disables `ritmo-devtools lint` simulation-coverage checking).
   - Enable all **10 global rules** (`handle-runtime-result`, `prefix-descriptor-and-system-names`, `no-duplicate-name`, `no-state-spread`, `no-kept-query-values`, `no-batch-count-as-entity-count`, `no-row-index-past-count`, `no-runtime-call-in-system`, `no-object-values-on-input-snapshot`, `use-keyboard-for-game-keys`) and all **12 simulation override rules** over `src/sim/**` (`use-clock-for-time`, `use-random-for-randomness`, `use-ops-for-math`, `keep-simulation-headless` with `packages: ["brought/render", "brought/audio", "brought/electron", "pixi.js", "@pixi/3d", "@pixi/sound"]`, `no-infinity-in-simulation-data`, `no-float-timers`, `no-brand-cast`, `no-locale-in-simulation`, `no-module-state-in-simulation`, `no-mutate-after-write`, `no-rows-in-system`, `check-stream-lagged`).
+- **Headless Simulation Regression Tests (Write on Every Mechanic, Refactor & Bug Fix)**:
+  - Because `src/sim/` and `src/view/` are strictly split with zero browser, DOM, or GPU dependencies, **always write or update headless Vitest simulation tests under `tests/` whenever adding/changing gameplay mechanics, refactoring simulation systems, or fixing simulation bugs**.
+  - Use `brought/testing` (`verifyDeterminism`, `assertSnapshotRoundTrip`, `stepFixedTicks`, `assertDeterministicRun`) with scripted inputs (and `createNoopAudioService()` from `brought/core` for audio events) to verify mechanics, physics, state transitions, JSON save/restore round-trips, and bit-identical determinism—catching regressions immediately without needing a browser or GPU.
 - **TypeScript & Version Parity**:
   - `tsconfig.json`: `"strict": true`, `"noErrorTruncation": false` (**NEVER** set `noErrorTruncation: true`), `"moduleResolution": "bundler"`, `"lib": ["ESNext"]`, `"types": ["@types/web", "node"]` (avoids TS 6/7 `"dom"` vs `@webgpu/types` conflicts).
   - Keep ALL `@typeonce/ritmo*` and `@typeonce/oxlint-plugin-ritmo` packages locked to the exact same version (`0.30.0`) with zero duplicate installs.
@@ -98,7 +101,7 @@ No task is complete until the full verification pipeline passes cleanly:
    - `tsc --noEmit` (zero TypeScript errors)
    - `oxlint --type-aware` (zero lint errors across all 22 `ritmo/*` rules)
    - `ritmo-devtools lint src/lint.ts` (zero schedule, schema fingerprint, coverage, or version-parity errors)
-   - `vitest run` (deterministic headless simulation + physics + save/restore round-trip tests)
+   - `vitest run` (fast headless Node simulation tests under `tests/` using `brought/testing` — `verifyDeterminism`, `assertSnapshotRoundTrip`, `stepFixedTicks`, scripted inputs — written/updated for every mechanic change, refactor, or bug fix to catch gameplay, physics, save/restore, and determinism regressions without a browser or GPU)
 2. **Environment & Skill Link Audit**:
    ```sh
    pnpm exec brought doctor

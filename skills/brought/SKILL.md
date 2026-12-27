@@ -32,22 +32,23 @@ If any sibling skill link is missing or stale, run `pnpm exec brought sync-skill
 | `brought/audio` | **NO (`src/view/` only)** | `createBroughtAudioService` (`@pixi/sound` channels: `master`, `music`, `sfx`, `ui`, `ambient`, `voice`) + `createProceduralSfx()` zero-asset tone synth. |
 | `brought/electron` | **NO (Node/Electron only)** | Desktop shell (`configureWebGpuForElectron`, `createBroughtDesktopApp`, `brought://` scheme) + prebuilt `brought/electron/main` & `brought/electron/preload`. |
 | `brought/vite` | **NO (`vite.config.ts`)** | `broughtViteConfig(options?)` Vite 8 preset (`outDir: 'dist-web'`, dedupe, local `fs.allow`). |
-| `brought/testing` | **NO (`tests/` only)** | `stepFixedTicks`, determinism snapshot helpers, `BROUGHT_WEBGPU_CHROMIUM_ARGS`, `createBroughtBrowserTestOptions`. |
+| `brought/testing` | **NO (`tests/` only)** | `stepFixedTicks`, `verifyDeterminism`, `assertDeterministicRun`, `assertSnapshotRoundTrip`, `createDeterministicTickSource`, `BROUGHT_WEBGPU_CHROMIUM_ARGS`, `createBroughtBrowserTestOptions`. |
 
 ## Step 3 — Critical Brought Gotchas
 
 1. **Strict Simulation Purity**: Never import `brought/render`, `brought/audio`, `brought/electron`, Pixi, or DOM APIs into `src/sim/`. Keep `.oxlintrc.json` **flat** (no `"extends"`) with all **22 `ritmo/*` rules** enabled so `ritmo-devtools lint src/lint.ts` validates simulation coverage.
-2. **WebGPU First, Never `'canvas'`**: `createBroughtRenderer` defaults to `preference: ['webgpu', 'webgl']` (WebGPU first, WebGL2 fallback only). Every custom 2D `Filter` and `@pixi/3d` `ShaderBit` needs BOTH `gpu` (WGSL) and `gl` (GLSL) programs.
-3. **Never Clear or Hide `view3d.root`**: `view3d.root` holds `view3d.camera` (clearing/hiding throws). Mount all 3D entities under `renderer.world3d` via `Pixi3DNodeRegistry`.
-4. **One `NodeRegistry` Per `RenderSync.system`**: Never share a registry across two `RenderSync.system` calls — `lagged()` / `Snapshot.restore` purges entities absent from that system's query.
-5. **Consistent 3D Quaternions**: Sync 3D nodes using `blendTransform3D` + `applyTransform3D` (`position`, `quaternion`, `scale`). Never mix Euler `rotation` with `quaternion` writes.
-6. **Own the Frame Loop (`autoUpdate: false`)**: `createBroughtRenderer` sets `app.ticker` `autoStart: false`. Pass `autoUpdate: false` to `Model3D` (`player`), `OrbitCamera`, `FPSCamera`, `ParticleSystem3D`, and `AnimatedSprite`, stepping them via `stepPixi3DUpdatables` before `renderer.renderFrame()`.
-7. **2D HUD Over 3D**: Keep `hudLayer` mounted **after** `view3d` (default in `createBroughtRenderer`). Use `BitmapText` for changing HUD counters (never `Text`). Set `eventMode = 'static'` on interactive UI and `'none'` on passive overlays.
-8. **Offline / Electron glTF Draco**: Self-host Draco decoders in `public/` and pass `dracoDecoderPath` to `createBroughtRenderer` (never hit Google CDN at runtime).
-9. **Safe Asset Disposal**: Use `destroy({ children: true })`, never `destroy(true)` on nodes referencing shared textures/geometries/materials. Free cached assets via `await Assets.unload(key)`.
-10. **Audio Separation**: Simulation emits events; view plays them through an `AudioService` service. Inject `createNoopAudioService()` in Node headless tests — importing `@pixi/sound` in Node throws `document is not defined`.
-11. **TypeScript & pnpm 12 Config**: Keep `"noErrorTruncation": false`, `"lib": ["ESNext"]`, `"types": ["@types/web", "node"]`, locked `@typeonce/ritmo*` versions (`0.30.0`), and `pnpm-workspace.yaml` with `allowBuilds: { electron: true, electron-winstaller: true }` + `nodeLinker: hoisted`.
-12. **Desktop Bridge & Portability**: Default desktop mode is borderless fullscreen with `F11` toggle (`brought.config.json`). Guard desktop-only UI (e.g. Quit button) behind `isDesktopRuntime()` / `getDesktopBridge()` so `dist-web/` runs seamlessly on the Web too.
+2. **Headless Simulation Regression Tests**: Because `src/sim/` and `src/view/` are strictly split, always write or update headless Vitest tests under `tests/` using `brought/testing` (`verifyDeterminism`, `assertSnapshotRoundTrip`, `stepFixedTicks`, scripted inputs, and `createNoopAudioService()`) whenever adding/changing mechanics, fixing bugs, or refactoring — catching regressions immediately in Node without a browser or GPU.
+3. **WebGPU First, Never `'canvas'`**: `createBroughtRenderer` defaults to `preference: ['webgpu', 'webgl']` (WebGPU first, WebGL2 fallback only). Every custom 2D `Filter` and `@pixi/3d` `ShaderBit` needs BOTH `gpu` (WGSL) and `gl` (GLSL) programs.
+4. **Never Clear or Hide `view3d.root`**: `view3d.root` holds `view3d.camera` (clearing/hiding throws). Mount all 3D entities under `renderer.world3d` via `Pixi3DNodeRegistry`.
+5. **One `NodeRegistry` Per `RenderSync.system`**: Never share a registry across two `RenderSync.system` calls — `lagged()` / `Snapshot.restore` purges entities absent from that system's query.
+6. **Consistent 3D Quaternions**: Sync 3D nodes using `blendTransform3D` + `applyTransform3D` (`position`, `quaternion`, `scale`). Never mix Euler `rotation` with `quaternion` writes.
+7. **Own the Frame Loop (`autoUpdate: false`)**: `createBroughtRenderer` sets `app.ticker` `autoStart: false`. Pass `autoUpdate: false` to `Model3D` (`player`), `OrbitCamera`, `FPSCamera`, `ParticleSystem3D`, and `AnimatedSprite`, stepping them via `stepPixi3DUpdatables` before `renderer.renderFrame()`.
+8. **2D HUD Over 3D**: Keep `hudLayer` mounted **after** `view3d` (default in `createBroughtRenderer`). Use `BitmapText` for changing HUD counters (never `Text`). Set `eventMode = 'static'` on interactive UI and `'none'` on passive overlays.
+9. **Offline / Electron glTF Draco**: Self-host Draco decoders in `public/` and pass `dracoDecoderPath` to `createBroughtRenderer` (never hit Google CDN at runtime).
+10. **Safe Asset Disposal**: Use `destroy({ children: true })`, never `destroy(true)` on nodes referencing shared textures/geometries/materials. Free cached assets via `await Assets.unload(key)`.
+11. **Audio Separation**: Simulation emits events; view plays them through an `AudioService` service. Inject `createNoopAudioService()` in Node headless tests — importing `@pixi/sound` in Node throws `document is not defined`.
+12. **TypeScript & pnpm 12 Config**: Keep `"noErrorTruncation": false`, `"lib": ["ESNext"]`, `"types": ["@types/web", "node"]`, locked `@typeonce/ritmo*` versions (`0.30.0`), and `pnpm-workspace.yaml` with `allowBuilds: { electron: true, electron-winstaller: true }` + `nodeLinker: hoisted`.
+13. **Desktop Bridge & Portability**: Default desktop mode is borderless fullscreen with `F11` toggle (`brought.config.json`). Guard desktop-only UI (e.g. Quit button) behind `isDesktopRuntime()` / `getDesktopBridge()` so `dist-web/` runs seamlessly on the Web too.
 
 ## Step 4 — CLI & Verification Checklist
 

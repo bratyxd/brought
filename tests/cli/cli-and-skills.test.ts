@@ -166,7 +166,10 @@ describe('createGameProject + oxlint + ritmo-devtools lint', () => {
       expect(existsSync(path.join(projectDir, 'brought.config.json'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'electron-builder.yml'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'AGENTS.md'))).toBe(true);
+      expect(readFileSync(path.join(projectDir, 'README.md'), 'utf8')).toContain('brought/testing');
+      expect(readFileSync(path.join(projectDir, 'README.md'), 'utf8')).toContain('verifyDeterminism');
       expect(readFileSync(path.join(projectDir, 'AGENTS.md'), 'utf8')).toContain('pixijs-3d');
+      expect(readFileSync(path.join(projectDir, 'AGENTS.md'), 'utf8')).toContain('assertSnapshotRoundTrip');
       expect(readFileSync(path.join(projectDir, '.gitignore'), 'utf8')).toContain('.agents/skills/');
       const scaffoldPkg = JSON.parse(
         readFileSync(path.join(projectDir, 'package.json'), 'utf8'),
