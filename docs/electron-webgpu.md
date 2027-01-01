@@ -2,8 +2,8 @@
 
 Brought compiles your game once with **Vite 8** into a portable static bundle (`dist-web/`) that runs natively in two places without code forks:
 
-1. **Standalone Web** — any static host (itch.io, Cloudflare Pages, GitHub Pages, Netlify, S3).
-2. **Electron 45 Desktop** — prebuilt WebGPU-enabled desktop shell serving `dist-web/` over the privileged secure `brought://` protocol and packaged with `electron-builder`.
+1. **Standalone Web** — any static host (itch.io, Cloudflare Pages, GitHub Pages, Netlify, S3, including subpath mounts like `/games/my-game/`).
+2. **Electron 45 Desktop** — prebuilt WebGPU-enabled desktop shell serving `dist-web/` over the privileged secure `brought://` protocol, with production crash & rotating file logging, atomic `userData` storage, window-state persistence, multi-display/kiosk/TUIO 1.1 support, and `electron-builder` packaging.
 
 ---
 
@@ -13,7 +13,7 @@ WebGPU is Brought's top-priority backend across every platform:
 
 | Target | Default Backend Resolution | What happens if WebGPU is unavailable? |
 | --- | --- | --- |
-| **Electron 45 Desktop** | WebGPU **always enabled** out of the box (Chromium 156 + Dawn: D3D12 on Windows, Metal on macOS, Vulkan on Linux) over secure `brought://`. | If `webgpuRequiredOnDesktop: true`, fails fast with an explicit diagnostic error. If `false` (default), logs a clear `console.warn` and falls back to **WebGL2**. |
+| **Electron 45 Desktop** | WebGPU **always enabled** out of the box (Chromium 156 + Dawn: D3D12 on Windows, Metal on macOS, Vulkan on Linux) over secure `brought://`. | If `webgpuRequiredOnDesktop: true`, fails fast with an explicit diagnostic error. If `false` (default), logs a clear warning and falls back to **WebGL2**. |
 | **Standalone Web (`dist-web/`)** | `preference: ['webgpu', 'webgl']` — always tries **WebGPU first**. | Automatically falls back to **WebGL2** ONLY when WebGPU is unavailable (unless `requireWebGpu: true`, which passes `['webgpu']`). |
 
 > **Never `'canvas'`**: `BroughtRendererBackend` is strictly `'webgpu' | 'webgl'`. Brought never downgrades to the software 2D Canvas renderer, which silently skips filters, `Mesh`, and `@pixi/3d`.
@@ -23,6 +23,7 @@ Before `app.whenReady()`, `brought/electron` always configures Chromium for reli
 - Calls `app.disableDomainBlockingFor3DAPIs()` so WebGPU/WebGL contexts are not silently domain-blocked after driver hiccups.
 - On Linux (`process.platform === 'linux'`), appends `enable-features=Vulkan` and `ozone-platform-hint=auto`.
 - When `desktop.webgpuUnsafe: true` or `BROUGHT_UNSAFE_WEBGPU=1` is set (for CI SwiftShader or legacy GPU testing), appends `enable-unsafe-webgpu` and `ignore-gpu-blocklist`.
+- When `desktop.autoplayPolicy === 'no-user-gesture-required'`, appends `autoplay-policy=no-user-gesture-required` (ideal for unattended wall/kiosk installations).
 
 ### VSync On by Default (Web & Electron)
 - **Keep VSync enabled by default**: Browsers and Electron/Chromium enable VSync automatically (`requestAnimationFrame` cadence + WebGPU/WebGL compositor swap). `configureWebGpuForElectron` intentionally omits `--disable-gpu-vsync` and `--disable-frame-rate-limit` — never add either flag to default Electron Chromium flags, and always drive rendering via `requestAnimationFrame` / Ritmo `FixedLoop` (never `setTimeout`/`setInterval` render loops).
@@ -30,11 +31,11 @@ Before `app.whenReady()`, `brought/electron` always configures Chromium for reli
 - **No fake Web VSync toggle**: Standard browsers cannot disable VSync from JavaScript — do not expose a fake "VSync Off" toggle in browser/Web settings menus.
 
 ### Cross-Backend Shader Requirement
-Because standalone Web builds fall back to WebGL2 on browsers/GPUs without WebGPU, **every custom 2D `Filter` and `@pixi/3d` `ShaderBit` MUST provide both `gpu` (WGSL) and `gl` (GLSL) programs**. Missing a `gpu` program causes PixiJS v8 to silently skip all filters on that container under WebGPU.
+Because standalone Web builds fall back to WebGL2 on browsers/GPUs without WebGPU, **every custom 2D `Filter` and `@pixi/3d` `ShaderBit` / `PostEffect` MUST provide both `gpu` (WGSL) and `gl` (GLSL) programs** — use `createDualFilter`, `createDualShaderBit`, and `createDualPostEffect` from `brought/render`.
 
 ---
 
-## 2. Privileged `brought://` Scheme & Path-Jailed Serving
+## 2. Privileged `brought://` Scheme, Subpath Portability & Offline Draco
 
 Packaged desktop apps NEVER load `file://index.html`. Instead, `brought/electron` registers a custom privileged scheme (default `brought`, configurable via `desktop.scheme`):
 
@@ -53,51 +54,29 @@ protocol.registerSchemesAsPrivileged([
 ]);
 ```
 
-Why `brought://app/index.html` is essential:
-- **WebGPU Secure Context**: `navigator.gpu` requires a secure context; `file://` origins break or restrict modern Web APIs, whereas a privileged `secure: true` custom scheme behaves like HTTPS.
-- **Identical Asset URLs**: Root-relative paths (`/assets/hero.glb`, `/draco/draco_decoder.wasm`) resolve identically in Vite dev, standalone Web, and Electron desktop.
-- **Correct WASM & Streaming MIME Types**: `mountBroughtProtocol` streams files via `protocol.handle` + `net.fetch(pathToFileURL(...))`, ensuring `application/wasm` MIME types and streaming audio/video work reliably.
-- **Optional `SharedArrayBuffer` (COOP/COEP)**: Setting `desktop.crossOriginIsolated: true` in `brought.config.json` automatically attaches `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers.
-- **Strict Path Jail (`resolveSchemeFilePath`)**: Every incoming URL is normalized and verified to remain strictly inside `distWebDir` — `..` traversal, null bytes, and out-of-root paths are rejected, while `/` maps cleanly to `index.html`.
+Key capabilities:
+- **WebGPU Secure Context**: `navigator.gpu` requires a secure context; `brought://app/index.html` guarantees `window.isSecureContext === true`.
+- **Single-Game & Multi-Host Serving**: `mountBroughtProtocol` serves either a single `distWebDir` or a custom `protocolResolver(hostname) => dirPath | null` (with strict per-host path & symlink jailing) for multi-game hub shells.
+- **Correct WASM & Streaming MIME Types**: Streams files via `protocol.handle` + `net.fetch(pathToFileURL(...))`, ensuring `application/wasm` MIME types and range/streaming media work reliably.
+- **Dev + Prod COOP/COEP Parity**: Setting `desktop.crossOriginIsolated: true` in `brought.config.json` attaches `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` in **both** Electron's `mountBroughtProtocol` and Vite's `broughtViteConfig()` (`server.headers` + `preview.headers`), so `SharedArrayBuffer` behaves identically in dev and packaged builds.
+- **Relative Asset URLs & Subpath-Safe Offline Draco**:
+  - Use relative asset paths (`./assets/hero.glb`, `./draco`) so `dist-web/` (`web.base: './'`) works identically under Electron's `brought://app/` AND static Web subpath hosts like `https://user.github.io/my-game/` or itch.io iframes!
+  - **Important Draco worker detail**: `@pixi/3d`'s inline blob worker resolves relative Draco URLs against `self.location.origin` (NOT `document.baseURI`). Brought's `createBroughtRenderer({ dracoDecoderPath })` automatically resolves relative paths against `document.baseURI` via `resolveDracoDecoderUrl(...)` before passing absolute URLs to `setDracoDecoderPath`, eliminating 404s on subpath Web hosts!
+  - Run `pnpm exec brought draco` (or `brought draco --from <local-dir>`) to self-host Draco 1.5.7 decoders in `public/draco/`, and `brought draco --check` in CI. `broughtViteConfig()` also runs `createBroughtDracoPlugin` to warn if `.glb`/`.gltf` assets reference `KHR_draco_mesh_compression` without local decoders.
 
 ---
 
-## 3. Desktop Window Modes & `F11` Toggle
+## 3. Desktop Window Modes, Persistence, Multi-Display & Production Hardening
 
-`DEFAULT_BROUGHT_DESKTOP_CONFIG` launches every Brought desktop game in **borderless fullscreen** with instant windowed toggling:
+`DEFAULT_BROUGHT_DESKTOP_CONFIG` launches every Brought desktop game in **borderless fullscreen** with `F11` toggling to/from centered resizable `1280×720` windowed mode:
 
-```json
-{
-  "id": "my-game",
-  "name": "My Game",
-  "targetFps": 60,
-  "renderer": {
-    "preference": ["webgpu", "webgl"],
-    "webgpuRequiredOnDesktop": false,
-    "antialias": true
-  },
-  "desktop": {
-    "appId": "com.example.mygame",
-    "windowMode": "borderless",
-    "width": 1280,
-    "height": 720,
-    "minWidth": 640,
-    "minHeight": 360,
-    "resizable": true,
-    "toggleFullscreenKey": "F11",
-    "webgpuRequiredOnDesktop": false,
-    "webgpuUnsafe": false,
-    "crossOriginIsolated": false,
-    "scheme": "brought",
-    "distWebDir": "dist-web"
-  }
-}
-```
-
-- **`'borderless'`** (default): Borderless fullscreen covering the active display with hidden menu bar.
-- **`'windowed'`**: Centered OS-framed resizable window (`1280×720` default, `minWidth: 640`, `minHeight: 360`).
-- **`'fullscreen'`**: Native OS fullscreen.
-- **`F11` Toggle**: Pressing `F11` (or calling `window.broughtDesktop.toggleWindowMode()`) switches smoothly between borderless fullscreen and framed `1280×720` windowed mode, notifying listeners via `onWindowModeChange(mode)`. Set `toggleFullscreenKey: false` to disable the built-in shortcut.
+- **Window State Persistence & Multi-Monitor Clamping** (`persistWindowState: true`): Windowed bounds and mode persist to `userData/window-state.json` and automatically clamp back onto connected displays (`clampWindowBoundsToDisplays`) if a secondary monitor is disconnected.
+- **Single-Instance Lock** (`singleInstance: true`): Acquires `app.requestSingleInstanceLock()` and focuses the existing window on duplicate launches; sets Windows AppUserModelId (`app.setAppUserModelId(desktop.appId)`).
+- **Minimal macOS Production Menu**: Replaces Electron's default boilerplate macOS menu (Reload / Toggle DevTools / Learn More) with a clean game-only Hide/Quit menu (`buildMacOsProductionMenuTemplate`).
+- **Always-On Production Crash & GPU-Loss Logging**: Captures `uncaughtException`, `unhandledRejection`, `render-process-gone`, `child-process-gone` (GPU/Dawn crashes), and `did-fail-load` into `userData/logs/crash.log` (not just in smoke mode), with optional `crashReporter` config and `onCrash` hook.
+- **Bring-Style Rotating Engine Logs & Diagnostic Bundles**: `createElectronLogManager` writes structured renderer logs from `brought/logging` (`createDesktopIpcSink`) into a FIFO 10,000-line capped `userData/logs/engine.log` and writes privacy-redacted diagnostic bundles into `userData/diagnostics/*.json`.
+- **Atomic `userData` File Storage**: `createUserDataStorageManager` backs `window.broughtDesktop.storage` with strict key & symlink jailing, per-key write serialization, temp-file + `fsync` + `.bak` rotation + atomic rename, and `readWithMeta`/`readBackup` for seamless `.bak` corruption recovery in `brought/save`.
+- **Interactive Wall / Kiosk / Hub Support**: Configurable `display` (`'primary' | 'external' | number`), `kiosk`, `hideCursor`, `autoplayPolicy`, `backgroundThrottling`, `allowedPermissions`, `chromiumSwitches`, built-in TUIO 1.1 UDP receiver + optional WebSocket relay (`desktop.tuio`), and multi-game `desktop.hub` IPC.
 
 ---
 
@@ -105,71 +84,43 @@ Why `brought://app/index.html` is essential:
 
 `createBroughtDesktopApp` enforces strict Electron 45 security defaults on every window:
 
-- `contextIsolation: true`
-- `nodeIntegration: false`
-- `sandbox: true`
-- `webSecurity: true`
-- `autoHideMenuBar: true`
-- Navigation (`will-navigate`) and popup creation (`setWindowOpenHandler`) are locked strictly to `${scheme}://` and (in dev) `BROUGHT_DEV_URL`.
+- `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webSecurity: true`, `allowRunningInsecureContent: false`, `autoHideMenuBar: true`.
+- Navigation (`will-navigate`) and popup creation (`setWindowOpenHandler`) are locked strictly to `${scheme}://` and (in dev) `BROUGHT_DEV_URL`. External links go exclusively through allowlisted `openExternal(url)` (`https:` and `mailto:` only).
 
 ### Zero-Shim CJS Preload (`dist/electron/preload.cjs`)
-Electron 45 removed legacy Node polyfill shims (`events`, `timers`, `url`) from sandboxed preload scripts. Brought compiles `src/electron/preload.ts` as a self-contained CommonJS file (`dist/electron/preload.cjs`) that uses **only** `electron`'s `contextBridge` & `ipcRenderer`, `process.platform`, `process.versions`, and standard Web APIs.
+Electron 45 removed legacy Node polyfill shims (`events`, `timers`, `url`) from sandboxed preload scripts. Brought compiles `src/electron/preload.ts` as a self-contained CommonJS file (`dist/electron/preload.cjs`) that imports **only** `electron` (`contextBridge`, `ipcRenderer`).
 
-It exposes a single narrow typed bridge at `window.broughtDesktop` (`BroughtDesktopBridge`):
-
-```ts
-import { getDesktopBridge, isDesktopRuntime } from 'brought/core';
-
-if (isDesktopRuntime()) {
-  const desktop = getDesktopBridge();
-  await desktop?.toggleWindowMode();
-}
-```
-
-Available methods: `isDesktop`, `platform`, `versions`, `getWindowMode()`, `setWindowMode(mode)`, `toggleWindowMode()`, `isFocused()`, `quit()`, and `onWindowModeChange(listener)`. In browser and Node environments, `getDesktopBridge()` returns `null` and `isDesktopRuntime()` returns `false`.
+It exposes the frozen, typed `BroughtDesktopBridge` at `window.broughtDesktop` (accessible safely via `getDesktopBridge()` / `isDesktopRuntime()` from `brought/core`):
+- Window & lifecycle: `getWindowMode()`, `setWindowMode(mode)`, `toggleWindowMode()`, `isFocused()`, `quit()`, `onWindowModeChange`, `onFocusChange`, `onPowerEvent`, `openExternal(url)`, `setCursorVisible(visible)`, `getDisplays()` (includes `displayFrequency`), `moveToDisplay(selector)`.
+- Storage (`window.broughtDesktop.storage`): `read`, `readWithMeta`, `readBackup`, `write`, `remove`, `list`, `revealDir`.
+- Logs & diagnostics (`window.broughtDesktop.logs`): `append`, `flush`, `readTail`, `writeDiagnosticBundle` / `saveDiagnosticBundle`, `revealDir` / `revealLogsDir` / `revealDiagnosticsDir`.
+- Optional wall/hub bridges: `tuio` (`onFrame`, `getStatus`) and `hub` (`invoke`, `send`, `onMessage`).
 
 ---
 
-## 5. Dev Mode, Automated Smoke Testing & `electron-builder` Packaging
+## 5. Dev Mode, Strict Smoke Harness & Packaging
 
 ### Desktop Development (`brought dev --desktop`)
-1. Starts Vite 8 dev server with HMR (`broughtViteConfig()`).
-2. Ensures the Electron 45 binary is downloaded (Electron 45 dropped its `postinstall` hook and downloads lazily — `brought dev --desktop` invokes `install-electron` automatically when needed).
-3. Launches Electron running Brought's prebuilt `dist/electron/main.js` with `BROUGHT_DEV_URL` and `BROUGHT_PROJECT_DIR` set.
+1. Starts Vite 8 dev server with HMR (`broughtViteConfig()`, preserving configured port unless `--port` is explicitly passed).
+2. Auto-ensures the Electron 45 binary is downloaded (Electron 45 downloads lazily).
+3. Launches Electron running `dist/electron/main.js` with `BROUGHT_DEV_URL` and `BROUGHT_PROJECT_DIR` (add `--devtools` or press `F12` in dev; `--source` enables `brought-dev` live engine TypeScript exports).
 
-### Automated WebGPU Desktop Smoke Hook (`BROUGHT_SMOKE_MS`)
-For CI or automated verification without manual clicking, set `BROUGHT_SMOKE_MS` (e.g. `BROUGHT_SMOKE_MS=3000`):
-- After `did-finish-load` + the configured delay, the Electron main process evaluates `navigator.gpu` / `requestAdapter()`, `window.broughtDesktop`, canvas presence, and collected renderer console/page errors.
-- Prints one structured line to stdout:
-  ```text
-  [BROUGHT_SMOKE] {"ok":true,"url":"...","isSecureContext":true,"hasNavigatorGpu":true,"hasWebGpuAdapter":true,"adapterInfo":"...","hasBroughtDesktop":true,"desktopPlatform":"win32","windowMode":"borderless","canvasCount":1,"versions":{"electron":"...","chrome":"...","node":"..."},"errors":[]}
-  ```
-- Exits cleanly with code `0` when `ok` is `true` or `1` on uncaught exceptions, renderer crashes, load failures, or console errors.
+### Strict WebGPU Desktop Smoke Hook (`BROUGHT_SMOKE_MS`)
+Run `pnpm exec brought dev --desktop --smoke 3000` (or set `BROUGHT_SMOKE_MS=3000`):
+- Evaluates `navigator.gpu` / `requestAdapter()`, `window.isSecureContext`, `window.broughtDesktop`, canvas count, and collected renderer/main errors.
+- Prints one structured `[BROUGHT_SMOKE]` JSON line and passes (`ok: true`, exit `0`) **only** when `errors.length === 0`, `isSecureContext === true`, `hasBroughtDesktop === true`, `hasNavigatorGpu === true`, `canvasCount > 0`, and (when `webgpuRequiredOnDesktop: true`) `hasWebGpuAdapter === true`.
 
-### Building & Packaging (`brought build --desktop`)
-1. Runs `vite build` to emit `dist-web/`.
-2. Runs `electron-builder` (add `--unpack` to pass `--dir` for fast local smoke builds without creating an installer) bundling `dist-web/` alongside Brought's prebuilt `dist/electron/main.js` and `dist/electron/preload.cjs`.
-
-### Critical pnpm 12 & Windows Packaging Rules
-Every game repository using pnpm 12 + Electron 45 + `electron-builder` on Windows MUST include:
-1. **`pnpm-workspace.yaml`** (note: pnpm 12 removed `onlyBuiltDependencies` in favor of `allowBuilds`):
-   ```yaml
-   allowBuilds:
-     electron: true
-     electron-winstaller: true
-   nodeLinker: hoisted
-   ```
-   `nodeLinker: hoisted` avoids nested pnpm symlink trees that break `electron-builder` ASAR packing and hit Windows `MAX_PATH` (260-char) limits when `LongPathsEnabled` is unset.
-2. **Game-local `devDependencies`**: Keep `electron` and `electron-builder` directly in the game's `devDependencies` (not only transitive inside `brought`) so `electron-builder` resolves the exact Electron version during packaging.
+### Building & Packaging
+- **Standalone Web**: `pnpm exec brought build [--zip] [--base <path>] [--sourcemap]` -> `dist-web/` (and optional itch.io-ready ZIP in `release/`). Test subpath/COOP locally with `pnpm exec brought preview --base /subpath/ --coop`.
+- **Desktop**: `pnpm exec brought build --desktop [--unpack] [--platform win,mac,linux] [--arch x64,arm64] [--publish never]`.
+- **pnpm 12 + Windows Packaging**: Always keep `pnpm-workspace.yaml` with `allowBuilds: { electron: true, electron-winstaller: true }` and `nodeLinker: hoisted`, and keep `electron` + `electron-builder` directly in the game's `devDependencies`.
 
 ---
 
 ## 6. Standalone Web Portability Checklist
 
-Because `dist-web/` is a plain Vite 8 static build, your game ships to the Web with zero Electron assumptions:
-- **Guard desktop-only UI** (Quit button, Window Mode selector, platform badge) behind `isDesktopRuntime()` / `getDesktopBridge()`.
-- **Do not expose a fake "VSync Off" toggle on Web**: Standard browsers cannot disable VSync from JavaScript; keep rendering VSync-locked via `requestAnimationFrame` / Ritmo `FixedLoop` with interpolated transforms (`RenderSync.interpolate`).
-- **Self-host Draco decoders** in `public/draco/` and pass `dracoDecoderPath` to `createBroughtRenderer()` so both offline Electron and strict-CSP Web hosts decode compressed glTF/GLB assets locally.
-- **Avoid Node built-ins** anywhere under `src/sim/` or `src/view/` (`brought/core`, `brought/render`, `brought/physics2d`, `brought/physics3d`, and `brought/audio` are all pure browser-compatible ESM).
-- **Audio autoplay**: On the Web, browsers suspend `AudioContext` until the first user gesture — unlock/start music inside a `pointertap` or key handler (see `node_modules/@pixi/sound/skills/pixijs-sound/references/autoplay-and-ios.md`).
-- **Deploy `dist-web/` directly** using `pnpm exec brought build` (adjust `web.base` in `brought.config.json`, e.g. `'./'`, for subpath hosts like itch.io or GitHub Pages).
+- Guard desktop-only UI (Quit button, Window Mode selector, Reveal Saves Folder) behind `isDesktopRuntime()` / `getDesktopBridge()`.
+- Keep VSync on by default; do not expose a fake "VSync Off" toggle on Web.
+- Self-host Draco decoders (`brought draco`) and use relative asset paths so `dist-web/` works under subpath hosts (itch.io, GitHub Pages) as well as Electron `brought://`.
+- Use `brought/save` (`createAutoSaveStore` -> Desktop / IndexedDB / LocalStorage / Memory) and `brought/logging` (`downloadDiagnosticBundleInBrowser` on Web, `saveDiagnosticBundleToDesktop` on Electron).
+- Verify subpath + COOP/COEP portability locally via `pnpm exec brought preview --base /subpath/ --coop` before publishing.
