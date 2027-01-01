@@ -1,9 +1,11 @@
 /**
- * `brought/core` — 100% headless-safe deterministic ECS, math, schema, and
- * runtime utilities built on `@typeonce/ritmo` and Zod 4.
+ * `brought/core` — 100% headless-safe deterministic ECS, math, schema,
+ * spatial/pathfinding, gameplay, tilemap, persistence, and runtime utilities
+ * built on `@typeonce/ritmo` and Zod 4.
  *
- * Contains ZERO DOM, PixiJS, Web Audio, or Electron runtime imports so
- * simulation code and headless Node tests can import it freely.
+ * Contains ZERO DOM, PixiJS, `@typeonce/ritmo-render`, Web Audio, or Electron
+ * runtime imports so simulation code (`src/sim/`) and headless Node tests can
+ * import it freely.
  */
 
 // Shared runtime-agnostic engine contracts and canonical defaults
@@ -31,10 +33,6 @@ export {
 } from '@typeonce/ritmo-browser';
 export * as RitmoBrowser from '@typeonce/ritmo-browser';
 
-// @typeonce/ritmo-render (named namespaces + umbrella namespace; omits colliding `packageTag`)
-export { NodeRegistry, RenderSync } from '@typeonce/ritmo-render';
-export * as RitmoRender from '@typeonce/ritmo-render';
-
 // @typeonce/ritmo-netcode (named namespaces + umbrella namespace)
 export * from '@typeonce/ritmo-netcode';
 export * as RitmoNetcode from '@typeonce/ritmo-netcode';
@@ -45,11 +43,29 @@ export { z } from 'zod';
 // Brought Zod 4 + Ritmo helpers & prebuilt schemas
 export * from './zod';
 
-// Deterministic 3D & quaternion math helpers
+// Deterministic 3D, quaternion, spring, and bounds/intersection math helpers
 export * from './math3d';
 
 // Reusable 2D / 3D transform Schema.fragment factories
 export * from './fragments';
 
-// Fixed-step clock, game config, noop audio, and safe desktop bridge helpers
+// Deterministic 2D / 3D sim transform hierarchy & previous-transform systems
+export * from './hierarchy';
+
+// Deterministic ephemeral / rollback-safe 2D & 3D spatial hashes
+export * from './spatial';
+
+// Deterministic Grid 2D & Graph A* pathfinding and rollback-safe FlowField wrapper
+export * from './pathfinding';
+
+// Deterministic gameplay utilities (easings, tick tweens, buffers, multi-clock, level spawner, noise, steering, host event consumer)
+export * from './gameplay';
+
+// Pure headless Tiled (.tmj) & LDtk (.ldtk) tilemap parsers and collider/spawn extractors
+export * from './tilemap';
+
+// Runtime-agnostic save stores (memory, web, desktop) & save slot manager
+export * from './persistence';
+
+// Fixed-step clock, canonical config resolver, noop/recording audio spies, and safe desktop bridge helpers
 export * from './runtime';

@@ -1,14 +1,14 @@
+import { NodeRegistry, RenderSync } from '@typeonce/ritmo-render';
 import { describe, expect, it } from 'vitest';
 
+import * as BroughtRoot from '../../src/index';
 import {
   Clock,
   Command,
   Descriptor,
   Inspector,
-  NodeRegistry,
   Query,
   Random,
-  RenderSync,
   Schema,
   Snapshot,
   codec,
@@ -24,6 +24,7 @@ import {
   quatFromEulerY,
   quatSchema,
   randomStateSchema,
+  resolveBroughtGameConfig,
   transform2DLerp,
   transform2DSchema,
   transform3DLerp,
@@ -39,6 +40,54 @@ import {
 } from '../../src/index';
 
 describe('brought core ECS, Zod 4 codecs, Clock & schema fragments', () => {
+  it('enforces strict headless boundary by NOT exporting @typeonce/ritmo-render symbols from root brought or brought/core', () => {
+    expect('NodeRegistry' in BroughtRoot).toBe(false);
+    expect('RenderSync' in BroughtRoot).toBe(false);
+    expect('RitmoRender' in BroughtRoot).toBe(false);
+  });
+
+  it('aligns resolveBroughtGameConfig and defineGameConfig identically including tuio, hub, and scheme normalization', () => {
+    const raw = {
+      id: 'wall-arena',
+      name: 'Wall Arena',
+      desktop: {
+        scheme: 'My-Wall://',
+        tuio: { enabled: true, wsPort: 3334 },
+        hub: { enabled: true, allowedChannels: ['hub:quit'] },
+      },
+      renderer: {
+        preference: [
+          'canvas' as never,
+          'webgpu',
+          'webgl',
+          'webgpu',
+        ] as readonly ('webgpu' | 'webgl')[],
+      },
+    };
+    const a = resolveBroughtGameConfig(raw);
+    const b = defineGameConfig(raw);
+    expect(a).toEqual(b);
+    expect(a.desktop.scheme).toBe('my-wall');
+    expect(a.desktop.tuio).toEqual({
+      enabled: true,
+      udpPort: 3333,
+      udpHost: '0.0.0.0',
+      wsPort: 3334,
+    });
+    expect(a.desktop.hub).toEqual({
+      enabled: true,
+      allowedChannels: ['hub:quit'],
+    });
+    expect(a.renderer.preference).toEqual(['webgpu', 'webgl']);
+    expect(() =>
+      resolveBroughtGameConfig({
+        id: 'bad-scheme',
+        name: 'Bad Scheme',
+        desktop: { scheme: '123bad' },
+      }),
+    ).toThrow();
+  });
+
   it('validates prebuilt Zod 4 schemas and rejects non-finite numbers', () => {
     expect(vec2Schema.parse({ x: 3, y: -4 })).toEqual({ x: 3, y: -4 });
     expect(vec2Schema.safeParse({ x: Number.POSITIVE_INFINITY, y: 0 }).success).toBe(false);

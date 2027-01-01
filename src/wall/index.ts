@@ -1,9 +1,14 @@
 /**
- * `brought/wall` — 100% headless-safe, zero-dependency interactive wall input,
- * OSC 1.0 binary codec, and TUIO 1.1 stateful frame assembler.
+ * `brought/wall` — Host/view interactive wall input drivers, OSC 1.0 binary
+ * codec, and TUIO 1.1 stateful frame assembler.
  *
- * Safe to import directly in deterministic Ritmo simulation code (`src/sim/`),
- * headless Node Vitest suites, browser builds, and Electron shells.
+ * Use `brought/wall` in host/view code (browser builds, Electron shells, TUIO
+ * relays, and live `WallInput.create()` drivers).
+ *
+ * For deterministic simulation code (`src/sim/`), import from `brought/wall/sim`
+ * instead (`WallSnapshot`, `wallToStage`, `createIdleWallSnapshot`,
+ * `createScriptedWallInput`, `WallSimInput`, and pure types — zero `Date.now()`,
+ * `setTimeout`, `WebSocket`, or `globalThis` host I/O).
  */
 
 // Shared TUIO 1.1 contract types
@@ -15,6 +20,9 @@ export type {
   TuioObject,
   TuioProfile,
 } from '../shared/types.js';
+
+// Pure simulation-safe wall input helpers (canonical module is `brought/wall/sim`)
+export { WallSimInput } from './sim.js';
 
 // Pure-TS OSC 1.0 binary codec
 export {
