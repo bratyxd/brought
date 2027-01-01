@@ -76,6 +76,11 @@ Brought decouples deterministic simulation ticks (`targetFps`, default `60` Hz) 
    - Step any `autoUpdate: false` `@pixi/3d` / Pixi actors (`Model3D.player`, `OrbitCamera`, `FPSCamera`, `ParticleSystem3D`, `AnimatedSprite`) via `stepPixi3DUpdatables(updatables, dtSeconds)`.
    - Commit the frame with `renderer.renderFrame()`.
 
+### VSync-On-by-Default Guardrail
+- **Keep VSync enabled on Web & Electron**: Browsers and Electron/Chromium enable VSync by default (`requestAnimationFrame` cadence + WebGPU/WebGL compositor swap). Never add `--disable-gpu-vsync` or `--disable-frame-rate-limit` to default Electron Chromium flags (`configureWebGpuForElectron`), and always drive rendering via `requestAnimationFrame` / Ritmo `FixedLoop` — never `setTimeout`/`setInterval` render loops.
+- **`targetFps` vs. display refresh rate**: `targetFps` (default `60` Hz) is strictly the fixed deterministic simulation tick rate, while display presentation stays VSync-locked to the monitor's refresh rate (60/120/144/240 Hz) with interpolated transforms (`RenderSync.interpolate`).
+- **No fake Web VSync toggle**: Standard browsers cannot disable VSync from JavaScript, so do not expose a fake "VSync Off" toggle in browser/Web settings menus.
+
 ---
 
 ## 4. Unified 2D + 3D Rendering Pipeline (`brought/render`)

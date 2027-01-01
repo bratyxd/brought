@@ -24,6 +24,11 @@ Before `app.whenReady()`, `brought/electron` always configures Chromium for reli
 - On Linux (`process.platform === 'linux'`), appends `enable-features=Vulkan` and `ozone-platform-hint=auto`.
 - When `desktop.webgpuUnsafe: true` or `BROUGHT_UNSAFE_WEBGPU=1` is set (for CI SwiftShader or legacy GPU testing), appends `enable-unsafe-webgpu` and `ignore-gpu-blocklist`.
 
+### VSync On by Default (Web & Electron)
+- **Keep VSync enabled by default**: Browsers and Electron/Chromium enable VSync automatically (`requestAnimationFrame` cadence + WebGPU/WebGL compositor swap). `configureWebGpuForElectron` intentionally omits `--disable-gpu-vsync` and `--disable-frame-rate-limit` — never add either flag to default Electron Chromium flags, and always drive rendering via `requestAnimationFrame` / Ritmo `FixedLoop` (never `setTimeout`/`setInterval` render loops).
+- **`targetFps` vs. display refresh rate**: `targetFps` in `brought.config.json` (default `60` Hz) is the fixed deterministic simulation tick rate; display presentation remains VSync-locked to the monitor's refresh rate with interpolated transforms (`RenderSync.interpolate`).
+- **No fake Web VSync toggle**: Standard browsers cannot disable VSync from JavaScript — do not expose a fake "VSync Off" toggle in browser/Web settings menus.
+
 ### Cross-Backend Shader Requirement
 Because standalone Web builds fall back to WebGL2 on browsers/GPUs without WebGPU, **every custom 2D `Filter` and `@pixi/3d` `ShaderBit` MUST provide both `gpu` (WGSL) and `gl` (GLSL) programs**. Missing a `gpu` program causes PixiJS v8 to silently skip all filters on that container under WebGPU.
 
@@ -163,6 +168,7 @@ Every game repository using pnpm 12 + Electron 45 + `electron-builder` on Window
 
 Because `dist-web/` is a plain Vite 8 static build, your game ships to the Web with zero Electron assumptions:
 - **Guard desktop-only UI** (Quit button, Window Mode selector, platform badge) behind `isDesktopRuntime()` / `getDesktopBridge()`.
+- **Do not expose a fake "VSync Off" toggle on Web**: Standard browsers cannot disable VSync from JavaScript; keep rendering VSync-locked via `requestAnimationFrame` / Ritmo `FixedLoop` with interpolated transforms (`RenderSync.interpolate`).
 - **Self-host Draco decoders** in `public/draco/` and pass `dracoDecoderPath` to `createBroughtRenderer()` so both offline Electron and strict-CSP Web hosts decode compressed glTF/GLB assets locally.
 - **Avoid Node built-ins** anywhere under `src/sim/` or `src/view/` (`brought/core`, `brought/render`, `brought/physics2d`, `brought/physics3d`, and `brought/audio` are all pure browser-compatible ESM).
 - **Audio autoplay**: On the Web, browsers suspend `AudioContext` until the first user gesture — unlock/start music inside a `pointertap` or key handler (see `node_modules/@pixi/sound/skills/pixijs-sound/references/autoplay-and-ios.md`).

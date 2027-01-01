@@ -65,6 +65,10 @@ Every game built on Brought MUST be ECS-based with a strict **Simulation vs. Vie
 - **Explicit Frame Stepping (`autoUpdate: false`)**:
   - `createBroughtRenderer` disables `app.ticker` auto-start (`autoStart: false`) so Ritmo's `FixedLoop` owns simulation and render cadence.
   - Pass `autoUpdate: false` to `Model3D` (`player`), `OrbitCamera`, `FPSCamera`, `ParticleSystem3D`, and `AnimatedSprite` so they never race on `Ticker.shared`. Step them explicitly via `stepPixi3DUpdatables(updatables, dtSeconds)` before `renderer.renderFrame()`.
+- **VSync On by Default (Web & Electron)**:
+  - Keep VSync enabled by default on both Web and Electron: NEVER add `--disable-gpu-vsync` or `--disable-frame-rate-limit` to default Electron Chromium flags (`configureWebGpuForElectron`), and always drive rendering via `requestAnimationFrame` / Ritmo `FixedLoop` — NEVER `setTimeout`/`setInterval` render loops.
+  - `targetFps` (default `60` Hz) sets the fixed deterministic simulation tick rate only; display presentation remains VSync-locked to the monitor's refresh rate with interpolated transforms (`RenderSync.interpolate`).
+  - Do NOT expose a fake "VSync Off" toggle in browser/Web settings menus (standard browsers cannot disable VSync from JavaScript).
 - **2D HUD & PixiJS v8 Discipline**:
   - Keep canonical stage layering: `background2d` -> `view3d` -> `world2d` -> `hudLayer`. **Always mount 2D HUD *after* `View3D`** so interactive HUD receives pointer clicks above full-screen 3D views.
   - Use **`BitmapText`** (never `Text`) for per-frame dynamic HUD counters (score, timer, FPS).
