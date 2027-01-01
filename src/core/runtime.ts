@@ -6,16 +6,25 @@ import {
   DEFAULT_BROUGHT_RENDERER_CONFIG,
   type AudioBusChannel,
   type AudioChannel,
+  type AudioChannelFilterOptions,
+  type AudioMixState,
+  type AudioMixStatePatch,
   type AudioPlayOptions,
   type AudioPlaybackHandle,
   type AudioService,
   type BroughtDesktopBridge,
-  type BroughtDesktopConfig,
   type BroughtGameConfig,
   type BroughtRendererBackend,
-  type BroughtRendererConfig,
-  type BroughtTuioConfig,
+  type ProceduralNoiseOptions,
+  type ProceduralPresetName,
+  type ProceduralPresetOptions,
+  type ProceduralSequenceStep,
+  type ProceduralSfxService,
+  type ProceduralToneOptions,
+  type ResolvedBroughtGameConfig,
 } from '../shared/types';
+
+export type { ResolvedBroughtGameConfig } from '../shared/types';
 
 /**
  * Fixed-timestep Ritmo clock bundle created by {@link createBroughtClock}.
@@ -83,30 +92,15 @@ export function createBroughtClock(
   };
 }
 
-/**
- * Fully defaulted, normalized Brought game configuration returned by {@link defineGameConfig}.
- */
-export interface ResolvedBroughtGameConfig extends BroughtGameConfig {
-  readonly id: string;
-  readonly name: string;
-  readonly version: string;
-  readonly targetFps: number;
-  readonly renderer: Readonly<
-    Required<Omit<BroughtRendererConfig, 'resolution'>> & {
-      readonly resolution?: number;
-    }
-  >;
-  readonly desktop: Readonly<
-    Required<Omit<BroughtDesktopConfig, 'appId' | 'icon' | 'tuio'>> & {
-      readonly appId?: string;
-      readonly icon?: string;
-      readonly tuio?: BroughtTuioConfig;
-    }
-  >;
-  readonly web: {
-    readonly base: string;
-    readonly outDir: string;
-  };
+function normalizeDesktopScheme(rawScheme: string | undefined): string {
+  const cleaned = (rawScheme ?? DEFAULT_BROUGHT_DESKTOP_CONFIG.scheme)
+    .trim()
+    .replace(/:+$/, '')
+    .toLowerCase();
+  if (!/^[a-z][a-z0-9+.-]*$/.test(cleaned)) {
+    return DEFAULT_BROUGHT_DESKTOP_CONFIG.scheme;
+  }
+  return cleaned;
 }
 
 /**
@@ -179,16 +173,33 @@ export function defineGameConfig(
       : {}),
   };
 
+  const title = config.desktop?.title ?? name;
+  const appId =
+    config.desktop?.appId ??
+    `com.brought.${id.replace(/[^a-zA-Z0-9.-]/g, '-')}`;
+
   const desktop: ResolvedBroughtGameConfig['desktop'] = {
     ...DEFAULT_BROUGHT_DESKTOP_CONFIG,
     ...config.desktop,
-    title: config.desktop?.title ?? name,
+    title,
+    appId,
+    scheme: normalizeDesktopScheme(config.desktop?.scheme),
     webgpuRequiredOnDesktop,
+    chromiumSwitches: [
+      ...(config.desktop?.chromiumSwitches ??
+        DEFAULT_BROUGHT_DESKTOP_CONFIG.chromiumSwitches),
+    ],
+    allowedPermissions: [
+      ...(config.desktop?.allowedPermissions ??
+        DEFAULT_BROUGHT_DESKTOP_CONFIG.allowedPermissions),
+    ],
   };
 
   return {
     id,
     name,
+    title,
+    appId,
     version: config.version ?? '0.1.0',
     targetFps,
     renderer,
@@ -202,6 +213,14 @@ export function defineGameConfig(
 
 const ALL_AUDIO_CHANNELS: readonly AudioChannel[] = [
   'master',
+  'music',
+  'sfx',
+  'ui',
+  'ambient',
+  'voice',
+];
+
+const ALL_AUDIO_BUS_CHANNELS: readonly AudioBusChannel[] = [
   'music',
   'sfx',
   'ui',
@@ -226,8 +245,8 @@ function clampUnit(value: number): number {
  * Creates a zero-DOM, headless-safe no-op `AudioService` for Node simulation
  * tests, bots, and headless environments.
  *
- * Tracks loaded aliases, per-channel volumes (`[0, 1]`), and mute flags
- * deterministically while returning `null` from `play()`.
+ * Tracks loaded aliases, per-channel volumes (`[0, 1]`), mute flags, and pause
+ * flags deterministically while returning `null` from `play()` / `playSprite()`.
  */
 export function createNoopAudioService(): AudioService {
   const loadedAliases = new Set<string>();
@@ -247,6 +266,14 @@ export function createNoopAudioService(): AudioService {
     ambient: false,
     voice: false,
   };
+  const paused: Record<AudioBusChannel, boolean> = {
+    music: false,
+    sfx: false,
+    ui: false,
+    ambient: false,
+    voice: false,
+  };
+  const unlockListeners = new Set<(unlocked: boolean) => void>();
 
   return {
     isHeadless: true,
@@ -263,11 +290,27 @@ export function createNoopAudioService(): AudioService {
     ): AudioPlaybackHandle | null {
       return null;
     },
+    playSprite(
+      _alias: string,
+      _sprite: string,
+      _options?: AudioPlayOptions,
+    ): AudioPlaybackHandle | null {
+      return null;
+    },
     stop(_alias?: string): void {
       // No active playback in headless mode.
     },
     stopChannel(_channel: AudioBusChannel): void {
       // No active playback in headless mode.
+    },
+    pauseChannel(channel: AudioBusChannel): void {
+      paused[channel] = true;
+    },
+    resumeChannel(channel: AudioBusChannel): void {
+      paused[channel] = false;
+    },
+    isChannelPaused(channel: AudioBusChannel): boolean {
+      return paused[channel];
     },
     setVolume(channel: AudioChannel, volume: number): void {
       if (Number.isFinite(volume)) {
@@ -283,18 +326,103 @@ export function createNoopAudioService(): AudioService {
     isMuted(channel: AudioChannel): boolean {
       return muted[channel];
     },
+    getMixState(): AudioMixState {
+      return {
+        volumes: { ...volumes },
+        muted: { ...muted },
+      };
+    },
+    applyMixState(state: AudioMixStatePatch): void {
+      if (state.volumes !== undefined) {
+        for (const channel of ALL_AUDIO_CHANNELS) {
+          const vol = state.volumes[channel];
+          if (vol !== undefined && Number.isFinite(vol)) {
+            volumes[channel] = clampUnit(vol);
+          }
+        }
+      }
+      if (state.muted !== undefined) {
+        for (const channel of ALL_AUDIO_CHANNELS) {
+          const isChannelMuted = state.muted[channel];
+          if (isChannelMuted !== undefined) {
+            muted[channel] = Boolean(isChannelMuted);
+          }
+        }
+      }
+    },
+    setChannelFilters(
+      _channel: AudioBusChannel,
+      _filters: readonly AudioChannelFilterOptions[],
+    ): void {
+      // No DSP filter graph in headless mode.
+    },
+    clearChannelFilters(_channel: AudioBusChannel): void {
+      // No DSP filter graph in headless mode.
+    },
+    isUnlocked(): boolean {
+      return true;
+    },
+    unlock(): Promise<boolean> {
+      return Promise.resolve(true);
+    },
+    onUnlockChange(listener: (unlocked: boolean) => void): () => void {
+      unlockListeners.add(listener);
+      return () => {
+        unlockListeners.delete(listener);
+      };
+    },
     pauseAll(): void {
-      // No active playback in headless mode.
+      for (const channel of ALL_AUDIO_BUS_CHANNELS) {
+        paused[channel] = true;
+      }
     },
     resumeAll(): void {
-      // No active playback in headless mode.
+      for (const channel of ALL_AUDIO_BUS_CHANNELS) {
+        paused[channel] = false;
+      }
     },
     dispose(): void {
       loadedAliases.clear();
+      unlockListeners.clear();
       for (const channel of ALL_AUDIO_CHANNELS) {
         volumes[channel] = 1;
         muted[channel] = false;
       }
+      for (const channel of ALL_AUDIO_BUS_CHANNELS) {
+        paused[channel] = false;
+      }
+    },
+  };
+}
+
+/**
+ * Creates a zero-DOM, headless-safe no-op {@link ProceduralSfxService} for
+ * Node simulation tests and headless servers.
+ */
+export function createNoopProceduralSfx(): ProceduralSfxService {
+  return {
+    isHeadless: true,
+    isSupported: false,
+    unlock(): Promise<boolean> {
+      return Promise.resolve(false);
+    },
+    playTone(_options: ProceduralToneOptions): boolean {
+      return false;
+    },
+    playNoise(_options: ProceduralNoiseOptions): boolean {
+      return false;
+    },
+    playSequence(_steps: readonly ProceduralSequenceStep[]): boolean {
+      return false;
+    },
+    playPreset(
+      _name: ProceduralPresetName,
+      _options?: ProceduralPresetOptions,
+    ): boolean {
+      return false;
+    },
+    dispose(): void {
+      // No owned Web Audio resources in headless mode.
     },
   };
 }

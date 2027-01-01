@@ -194,6 +194,8 @@ export interface BroughtDisplayInfo {
   };
   readonly scaleFactor: number;
   readonly rotation: number;
+  /** Display refresh rate in Hz when reported by the OS/Electron (e.g. `60`, `120`, `144`). */
+  readonly displayFrequency?: number;
 }
 
 /**
@@ -210,6 +212,16 @@ export interface BroughtTuioConfig {
   readonly wsPort?: number;
   /** Optional WebSocket relay bind address. Defaults to `'127.0.0.1'`. */
   readonly wsHost?: string;
+}
+
+/**
+ * Optional multi-game host shell (hub) IPC configuration for Electron shells.
+ */
+export interface BroughtHubConfig {
+  /** Enable the `window.broughtDesktop.hub` IPC bridge. Defaults to `false`. */
+  readonly enabled?: boolean;
+  /** Optional allowlist of hub IPC channels permitted from the renderer. */
+  readonly allowedChannels?: readonly string[];
 }
 
 /**
@@ -279,8 +291,31 @@ export interface BroughtDesktopConfig {
   readonly hideCursor?: boolean;
   /** Extra Chromium command-line switches appended before `app.whenReady()`. */
   readonly chromiumSwitches?: readonly string[];
+  /**
+   * Throttle timers and animations while the window is unfocused/backgrounded.
+   * Set to `false` for netcode hosts or wall installations that must keep stepping when unfocused.
+   * Defaults to `true`.
+   */
+  readonly backgroundThrottling?: boolean;
+  /**
+   * Electron session permissions granted to the game window.
+   * Defaults to `['fullscreen', 'pointerLock']`.
+   */
+  readonly allowedPermissions?: readonly string[];
+  /**
+   * Persist windowed bounds and presentation mode in `userData` across launches
+   * (with multi-monitor visibility clamping). Defaults to `true`.
+   */
+  readonly persistWindowState?: boolean;
+  /**
+   * Acquire Electron's single-instance lock and focus the existing window on duplicate launches.
+   * Defaults to `true`.
+   */
+  readonly singleInstance?: boolean;
   /** Optional main-process TUIO 1.1 UDP receiver & WebSocket relay configuration. */
   readonly tuio?: BroughtTuioConfig;
+  /** Optional multi-game host shell (hub) IPC configuration. */
+  readonly hub?: BroughtHubConfig;
 }
 
 /**
@@ -306,8 +341,12 @@ export const DEFAULT_BROUGHT_DESKTOP_CONFIG = {
   display: 'primary' as BroughtDisplaySelector,
   hideCursor: false,
   chromiumSwitches: [] as readonly string[],
+  backgroundThrottling: true,
+  allowedPermissions: ['fullscreen', 'pointerLock'] as readonly string[],
+  persistWindowState: true,
+  singleInstance: true,
 } as const satisfies Required<
-  Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon' | 'tuio'>
+  Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon' | 'tuio' | 'hub'>
 >;
 
 /**
@@ -331,6 +370,52 @@ export interface BroughtGameConfig {
     readonly base?: string;
     readonly outDir?: string;
   };
+}
+
+/**
+ * Fully normalized renderer section of {@link ResolvedBroughtGameConfig}.
+ */
+export interface ResolvedBroughtRendererConfig
+  extends Readonly<Required<Omit<BroughtRendererConfig, 'resolution'>>> {
+  readonly resolution?: number;
+}
+
+/**
+ * Fully normalized desktop section of {@link ResolvedBroughtGameConfig}.
+ */
+export interface ResolvedBroughtDesktopConfig
+  extends Readonly<
+    Required<Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon' | 'tuio' | 'hub'>>
+  > {
+  readonly title: string;
+  readonly appId: string;
+  readonly icon?: string;
+  readonly tuio?: BroughtTuioConfig;
+  readonly hub?: BroughtHubConfig;
+}
+
+/**
+ * Fully normalized web bundle section of {@link ResolvedBroughtGameConfig}.
+ */
+export interface ResolvedBroughtWebConfig {
+  readonly base: string;
+  readonly outDir: string;
+}
+
+/**
+ * Canonical normalized Brought game configuration shared identically across
+ * `brought/core` (`defineGameConfig`) and `brought/electron` (`resolveBroughtGameConfig` / `loadBroughtGameConfig`).
+ */
+export interface ResolvedBroughtGameConfig extends BroughtGameConfig {
+  readonly id: string;
+  readonly name: string;
+  readonly title: string;
+  readonly appId: string;
+  readonly version: string;
+  readonly targetFps: number;
+  readonly renderer: ResolvedBroughtRendererConfig;
+  readonly desktop: ResolvedBroughtDesktopConfig;
+  readonly web: ResolvedBroughtWebConfig;
 }
 
 /**
@@ -364,6 +449,34 @@ export interface BroughtDesktopHubBridge {
 }
 
 /**
+ * System power / lock lifecycle events pushed from Electron's `powerMonitor`.
+ */
+export type BroughtPowerEvent =
+  | 'suspend'
+  | 'resume'
+  | 'lock-screen'
+  | 'unlock-screen';
+
+/**
+ * Sandboxed atomic file storage bridge exposed on `window.broughtDesktop.storage`,
+ * rooted inside Electron's `app.getPath('userData')` saves directory.
+ *
+ * Keys must be relative path-safe identifiers (no traversal, null bytes, or drive prefixes).
+ */
+export interface BroughtDesktopStorageBridge {
+  /** Read a stored UTF-8 payload by key, or `null` when missing. */
+  read(key: string): Promise<string | null>;
+  /** Atomically write a UTF-8 payload under `key` (temp-file + rename with backup protection). */
+  write(key: string, data: string): Promise<void>;
+  /** Delete a stored entry by key (resolves cleanly if already absent). */
+  remove(key: string): Promise<void>;
+  /** List stored keys (optionally filtered by prefix) in deterministic sorted order. */
+  list(prefix?: string): Promise<readonly string[]>;
+  /** Reveal the game's `userData` storage directory in the OS file explorer. Returns `true` if opened. */
+  revealDir(): Promise<boolean>;
+}
+
+/**
  * Narrow, security-hardened bridge exposed by `brought/electron/preload`
  * onto `window.broughtDesktop` via `contextBridge.exposeInMainWorld`.
  */
@@ -390,16 +503,104 @@ export interface BroughtDesktopBridge {
   quit(): Promise<void>;
   /** Subscribe to window mode changes initiated by OS shortcuts (such as `F11`). Returns an unsubscribe callback. */
   onWindowModeChange(listener: (mode: BroughtWindowMode) => void): () => void;
+  /** Subscribe to OS focus/blur changes (`true` when focused, `false` on blur). Returns an unsubscribe callback. */
+  onFocusChange?(listener: (focused: boolean) => void): () => void;
+  /** Subscribe to OS power/lock lifecycle events (`'suspend'`, `'resume'`, `'lock-screen'`, `'unlock-screen'`). Returns an unsubscribe callback. */
+  onPowerEvent?(listener: (event: BroughtPowerEvent) => void): () => void;
+  /** Open an allowlisted external `http:` / `https:` URL in the user's default browser. Returns `true` if opened. */
+  openExternal?(url: string): Promise<boolean>;
   /** Toggle OS cursor visibility inside the window (`false` hides the cursor for wall/kiosk play). */
   setCursorVisible?(visible: boolean): Promise<boolean>;
   /** List all connected OS displays in deterministic order. */
   getDisplays?(): Promise<readonly BroughtDisplayInfo[]>;
   /** Move the window to the display matching the selector (`'primary'`, `'external'`, 0-based index, or display ID). */
   moveToDisplay?(selector: BroughtDisplaySelector): Promise<BroughtDisplayInfo | null>;
+  /** Sandboxed `userData` save/settings file storage bridge. */
+  readonly storage?: BroughtDesktopStorageBridge;
   /** Optional TUIO 1.1 frame & status bridge forwarded from the main-process UDP receiver. */
   readonly tuio?: BroughtDesktopTuioBridge;
   /** Optional generic hub IPC bridge for multi-game shells (such as SensorHub). */
   readonly hub?: BroughtDesktopHubBridge;
+}
+
+/**
+ * Storage backend identifier for {@link SaveStorageService}.
+ */
+export type SaveStorageBackend = 'memory' | 'web' | 'desktop' | 'custom';
+
+/**
+ * Metadata record describing a persisted save slot.
+ */
+export interface SaveSlotMeta {
+  /** Unique slot identifier (e.g. `'slot-1'`, `'autosave'`). */
+  readonly slotId: string;
+  /** Host-generated ISO-8601 timestamp when the slot was saved. */
+  readonly savedAt: string;
+  /** Optional game save schema version number. */
+  readonly schemaVersion?: number;
+  /** Optional Ritmo snapshot schema fingerprint. */
+  readonly schemaFingerprint?: string;
+  /** Optional deterministic simulation step counter (`Clock.Time.step`). */
+  readonly playtimeSteps?: number;
+  /** Optional elapsed playtime in seconds. */
+  readonly playtimeSeconds?: number;
+  /** Optional player-facing label (chapter, location, profile name). */
+  readonly label?: string;
+  /** Optional integrity / snapshot checksum string. */
+  readonly checksum?: string;
+  /** Optional game-specific JSON-serializable metadata fields. */
+  readonly extra?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Versioned persistence envelope wrapping a save slot's metadata and payload.
+ */
+export interface SaveSlotEnvelope<TSnapshot = unknown> {
+  /** Envelope container format version (starts at `1`). */
+  readonly formatVersion: number;
+  /** Save slot metadata summary. */
+  readonly meta: SaveSlotMeta;
+  /** JSON-serializable simulation snapshot payload. */
+  readonly snapshot: TSnapshot;
+}
+
+/**
+ * Runtime-agnostic host/view persistence service contract bridging Electron
+ * `userData` storage, Web `localStorage`/IndexedDB, and headless memory stores.
+ *
+ * Register via `Descriptor.Service<SaveStorageService>()('Game/SaveStorage')`
+ * and keep all actual I/O strictly outside `src/sim/`.
+ */
+export interface SaveStorageService {
+  /** `true` for in-memory headless stores used in Node tests. */
+  readonly isHeadless: boolean;
+  /** Active storage backend kind. */
+  readonly backend: SaveStorageBackend;
+  /** Read a raw UTF-8 string entry by key, or `null` if absent. */
+  readRaw(key: string): Promise<string | null>;
+  /** Write a raw UTF-8 string entry under `key`. */
+  writeRaw(key: string, data: string): Promise<void>;
+  /** Remove a raw entry by key (no-op if absent). */
+  removeRaw(key: string): Promise<void>;
+  /** List raw keys (optionally filtered by prefix) in deterministic sorted order. */
+  listKeys(prefix?: string): Promise<readonly string[]>;
+  /** Persist a save slot envelope under `slotId`. */
+  saveSlot<TSnapshot = unknown>(
+    slotId: string,
+    envelope: SaveSlotEnvelope<TSnapshot>,
+  ): Promise<void>;
+  /** Load and parse a save slot envelope by `slotId`, or `null` if absent. */
+  loadSlot<TSnapshot = unknown>(
+    slotId: string,
+  ): Promise<SaveSlotEnvelope<TSnapshot> | null>;
+  /** Delete a save slot by `slotId` (no-op if absent). */
+  deleteSlot(slotId: string): Promise<void>;
+  /** List metadata for all available save slots in deterministic order. */
+  listSlots(): Promise<readonly SaveSlotMeta[]>;
+  /** Check whether a save slot exists. */
+  hasSlot(slotId: string): Promise<boolean>;
+  /** Optional helper to open the OS storage directory on desktop builds. */
+  revealStorageDir?(): Promise<boolean>;
 }
 
 /**
@@ -413,10 +614,77 @@ export type AudioChannel = 'master' | 'music' | 'sfx' | 'ui' | 'ambient' | 'voic
 export type AudioBusChannel = Exclude<AudioChannel, 'master'>;
 
 /**
+ * Named sound sprite time slice in seconds.
+ */
+export interface AudioSpriteRegion {
+  /** Sprite start offset in seconds. */
+  readonly start: number;
+  /** Sprite end offset in seconds. */
+  readonly end: number;
+  /** Optional default playback speed multiplier for this sprite. */
+  readonly speed?: number;
+}
+
+/**
+ * Serializable mixer volume & mute snapshot for settings persistence.
+ */
+export interface AudioMixState {
+  readonly volumes: Readonly<Record<AudioChannel, number>>;
+  readonly muted: Readonly<Record<AudioChannel, boolean>>;
+}
+
+/**
+ * Partial mixer state patch accepted by {@link AudioService.applyMixState}.
+ */
+export interface AudioMixStatePatch {
+  readonly volumes?: Partial<Record<AudioChannel, number>>;
+  readonly muted?: Partial<Record<AudioChannel, boolean>>;
+}
+
+/**
+ * Pure-data DSP filter descriptor applicable to an audio mixer bus channel.
+ */
+export type AudioChannelFilterOptions =
+  | {
+      readonly type: 'lowpass' | 'highpass' | 'bandpass';
+      /** Cutoff / center frequency in Hz. */
+      readonly frequency: number;
+      /** Optional resonance / Q factor. */
+      readonly q?: number;
+    }
+  | {
+      readonly type: 'reverb';
+      /** Impulse response duration in seconds. */
+      readonly seconds?: number;
+      /** Exponential decay factor. */
+      readonly decay?: number;
+      /** Reverse impulse response. */
+      readonly reverse?: boolean;
+    }
+  | {
+      readonly type: 'distortion';
+      /** Distortion amount. */
+      readonly amount?: number;
+    }
+  | {
+      readonly type: 'stereo';
+      /** Stereo pan in `[-1, 1]`. */
+      readonly pan: number;
+    }
+  | {
+      readonly type: 'telephone';
+    }
+  | {
+      readonly type: 'equalizer';
+      /** Ten-band gain values in dB (`[-40, 40]`) from 32 Hz to 16 kHz. */
+      readonly bands: readonly number[];
+    };
+
+/**
  * Options for playing a sound asset through `AudioService`.
  */
 export interface AudioPlayOptions {
-  /** Mixer bus channel. Defaults to `'sfx'`. */
+  /** Mixer bus channel. Defaults to the sound's bound channel or `'sfx'`. */
   readonly channel?: AudioBusChannel;
   /** Per-instance gain in `[0, 1]`. Defaults to `1`. */
   readonly volume?: number;
@@ -428,12 +696,28 @@ export interface AudioPlayOptions {
   readonly pan?: number;
   /** Start offset in seconds. */
   readonly start?: number;
+  /** Optional end offset in seconds. */
+  readonly end?: number;
+  /** Optional named sound sprite region to play. */
+  readonly sprite?: string;
   /** Stop any prior instance of the same alias before playing. Defaults to `false`. */
   readonly singleInstance?: boolean;
+  /** Optional per-alias polyphony cap (drops or steals excess instances). */
+  readonly maxInstances?: number;
+  /** Optional per-alias minimum interval in milliseconds between triggers. */
+  readonly minIntervalMs?: number;
+  /** Optional view-side pitch jitter half-range (e.g. `0.05` varies speed by `±5%`). */
+  readonly pitchJitter?: number;
+  /** Optional view-side gain jitter half-range (e.g. `0.05` varies volume by `±5%`). */
+  readonly volumeJitter?: number;
+  /** Allow scheduling even while Web Audio is suspended (e.g. looping music). */
+  readonly allowWhileLocked?: boolean;
+  /** Optional callback fired when playback finishes or is stopped. */
+  readonly onEnd?: () => void;
 }
 
 /**
- * Active playback handle returned by `AudioService.play`.
+ * Active playback handle returned by `AudioService.play` and `AudioService.playSprite`.
  */
 export interface AudioPlaybackHandle {
   /** Alias of the playing audio asset. */
@@ -442,6 +726,8 @@ export interface AudioPlaybackHandle {
   readonly channel: AudioBusChannel;
   /** Whether the instance is currently playing. */
   readonly isPlaying: boolean;
+  /** Normalized playback progress in `[0, 1]`. */
+  readonly progress: number;
   /** Stop playback and release the handle. */
   stop(): void;
   /** Pause playback. */
@@ -450,6 +736,14 @@ export interface AudioPlaybackHandle {
   resume(): void;
   /** Adjust per-instance volume in `[0, 1]`. */
   setVolume(volume: number): void;
+  /** Adjust per-instance playback rate / pitch multiplier (`> 0`). */
+  setSpeed(speed: number): void;
+  /** Adjust per-instance stereo pan in `[-1, 1]`. */
+  setPan(pan: number): void;
+  /** Smoothly ramp per-instance volume toward `volume` over `durationSeconds`. */
+  fadeTo(volume: number, durationSeconds: number): void;
+  /** Subscribe to playback completion/stop. Returns an unsubscribe callback. */
+  onEnd(listener: () => void): () => void;
 }
 
 /**
@@ -465,12 +759,24 @@ export interface AudioService {
   load(alias: string, src: string | readonly string[]): Promise<void>;
   /** Unload a previously loaded audio asset. */
   unload(alias: string): void;
-  /** Play a loaded audio asset. Returns `null` when headless or when alias is missing. */
+  /** Play a loaded audio asset. Returns `null` when headless, locked one-shot, or alias missing. */
   play(alias: string, options?: AudioPlayOptions): AudioPlaybackHandle | null;
+  /** Play a named sprite region of a loaded audio asset. */
+  playSprite(
+    alias: string,
+    sprite: string,
+    options?: AudioPlayOptions,
+  ): AudioPlaybackHandle | null;
   /** Stop a specific alias, or all playing sounds when omitted. */
   stop(alias?: string): void;
   /** Stop all sounds currently playing on a bus channel. */
   stopChannel(channel: AudioBusChannel): void;
+  /** Pause all active playback on a single bus channel. */
+  pauseChannel(channel: AudioBusChannel): void;
+  /** Resume paused playback on a single bus channel. */
+  resumeChannel(channel: AudioBusChannel): void;
+  /** Query whether a bus channel is currently paused. */
+  isChannelPaused(channel: AudioBusChannel): boolean;
   /** Set channel gain in `[0, 1]`. */
   setVolume(channel: AudioChannel, volume: number): void;
   /** Get current channel gain in `[0, 1]`. */
@@ -479,11 +785,186 @@ export interface AudioService {
   setMuted(channel: AudioChannel, muted: boolean): void;
   /** Query whether a channel is muted. */
   isMuted(channel: AudioChannel): boolean;
+  /** Capture all channel volumes and mute flags for settings persistence. */
+  getMixState(): AudioMixState;
+  /** Restore channel volumes and mute flags from a saved mix state or partial patch. */
+  applyMixState(state: AudioMixStatePatch): void;
+  /** Apply DSP filters to a bus channel (no-op in headless/legacy modes). */
+  setChannelFilters(
+    channel: AudioBusChannel,
+    filters: readonly AudioChannelFilterOptions[],
+  ): void;
+  /** Remove all DSP filters from a bus channel. */
+  clearChannelFilters(channel: AudioBusChannel): void;
+  /** Query whether the underlying audio backend is unlocked and ready for playback. */
+  isUnlocked(): boolean;
+  /** Attempt to unlock/resume audio playback (typically inside a user gesture). */
+  unlock(): Promise<boolean>;
+  /** Subscribe to audio unlock state transitions. Returns an unsubscribe callback. */
+  onUnlockChange(listener: (unlocked: boolean) => void): () => void;
   /** Pause all active audio playback. */
   pauseAll(): void;
   /** Resume all paused audio playback. */
   resumeAll(): void;
   /** Release all loaded sounds and underlying audio context resources. */
+  dispose(): void;
+}
+
+/**
+ * Oscillator waveforms supported by {@link ProceduralSfxService}.
+ */
+export type ProceduralWaveType = 'sine' | 'square' | 'sawtooth' | 'triangle';
+
+/**
+ * Noise color spectra supported by {@link ProceduralSfxService.playNoise}.
+ */
+export type ProceduralNoiseColor = 'white' | 'pink' | 'brown';
+
+/**
+ * Biquad filter modes supported by procedural SFX recipes.
+ */
+export type ProceduralFilterType = 'lowpass' | 'highpass' | 'bandpass' | 'notch';
+
+/**
+ * Pure-data Biquad filter specification for procedural SFX tones and noise.
+ */
+export interface ProceduralFilterOptions {
+  readonly type: ProceduralFilterType;
+  /** Starting cutoff or center frequency in Hz (> 0). */
+  readonly frequency: number;
+  /** Optional ending frequency in Hz ramped across duration. */
+  readonly endFrequency?: number;
+  /** Resonance / Q factor (> 0). Defaults to `1`. */
+  readonly q?: number;
+}
+
+/**
+ * Optional ADSR amplitude envelope specification (times in seconds).
+ */
+export interface ProceduralEnvelopeOptions {
+  readonly attack?: number;
+  readonly decay?: number;
+  /** Sustain level ratio in `[0, 1]` relative to peak gain. */
+  readonly sustain?: number;
+  readonly release?: number;
+}
+
+/**
+ * Parameters for a single procedural Web Audio tone.
+ */
+export interface ProceduralToneOptions {
+  /** Starting oscillator frequency in Hz (must be finite and > 0). */
+  readonly freq: number;
+  /** Optional ending frequency in Hz to ramp toward across `duration`. */
+  readonly endFreq?: number;
+  /** Tone duration in seconds (must be finite and > 0). */
+  readonly duration: number;
+  /** Oscillator waveform. Defaults to `'sine'`. */
+  readonly type?: ProceduralWaveType;
+  /** Peak output gain in `[0, 1]`. Defaults to `0.2`. */
+  readonly gain?: number;
+  /** Logical mixer bus channel. Defaults to `'sfx'`. */
+  readonly channel?: AudioBusChannel;
+  /** Envelope attack ramp in seconds to avoid audible clicks. Defaults to `0.004`. */
+  readonly attack?: number;
+  /** Optional full ADSR amplitude envelope. */
+  readonly envelope?: ProceduralEnvelopeOptions;
+  /** Optional stereo pan in `[-1, 1]`. Defaults to `0`. */
+  readonly pan?: number;
+  /** Optional start delay in seconds relative to now. Defaults to `0`. */
+  readonly delay?: number;
+  /** Optional filter stage shaping the oscillator output. */
+  readonly filter?: ProceduralFilterOptions;
+}
+
+/**
+ * Parameters for a filtered procedural noise burst (impacts, explosions, footsteps, percussion).
+ */
+export interface ProceduralNoiseOptions {
+  /** Noise color spectrum. Defaults to `'white'`. */
+  readonly color?: ProceduralNoiseColor;
+  /** Burst duration in seconds (must be finite and > 0). */
+  readonly duration: number;
+  /** Peak output gain in `[0, 1]`. Defaults to `0.2`. */
+  readonly gain?: number;
+  /** Logical mixer bus channel. Defaults to `'sfx'`. */
+  readonly channel?: AudioBusChannel;
+  /** Envelope attack ramp in seconds. Defaults to `0.004`. */
+  readonly attack?: number;
+  /** Optional full ADSR amplitude envelope. */
+  readonly envelope?: ProceduralEnvelopeOptions;
+  /** Optional stereo pan in `[-1, 1]`. Defaults to `0`. */
+  readonly pan?: number;
+  /** Optional start delay in seconds relative to now. Defaults to `0`. */
+  readonly delay?: number;
+  /** Optional Biquad filter shaping the noise spectrum. */
+  readonly filter?: ProceduralFilterOptions;
+}
+
+/**
+ * Single step in a multi-layer or arpeggio procedural sound sequence.
+ */
+export type ProceduralSequenceStep =
+  | ({ readonly kind: 'tone' } & ProceduralToneOptions)
+  | ({ readonly kind: 'noise' } & ProceduralNoiseOptions);
+
+/**
+ * Built-in procedural game-feel sound presets.
+ */
+export type ProceduralPresetName =
+  | 'click'
+  | 'hover'
+  | 'confirm'
+  | 'cancel'
+  | 'jump'
+  | 'land'
+  | 'coin'
+  | 'powerup'
+  | 'hit'
+  | 'explosion'
+  | 'laser'
+  | 'hurt';
+
+/**
+ * Optional overrides applied when playing a built-in {@link ProceduralPresetName}.
+ */
+export interface ProceduralPresetOptions {
+  /** Output gain multiplier in `[0, 1]`. */
+  readonly gain?: number;
+  /** Pitch multiplier (`> 0`). Defaults to `1`. */
+  readonly pitch?: number;
+  /** Mixer bus channel override. */
+  readonly channel?: AudioBusChannel;
+  /** Stereo pan in `[-1, 1]`. */
+  readonly pan?: number;
+}
+
+/**
+ * Runtime-agnostic procedural SFX synthesizer contract.
+ *
+ * Headless tests use `createNoopProceduralSfx()` from `brought/core`;
+ * browser and Electron views use `createProceduralSfx()` from `brought/audio`
+ * or `brought/audio/procedural`.
+ */
+export interface ProceduralSfxService {
+  /** `true` for the zero-DOM no-op headless implementation. */
+  readonly isHeadless: boolean;
+  /** `true` when an `AudioContext` is available in the current environment. */
+  readonly isSupported: boolean;
+  /** Attempt to resume a suspended `AudioContext` (typically inside a user gesture). */
+  unlock(): Promise<boolean>;
+  /** Synthesize and play a short tone. Returns `true` if scheduled. */
+  playTone(options: ProceduralToneOptions): boolean;
+  /** Synthesize and play a filtered noise burst. Returns `true` if scheduled. */
+  playNoise(options: ProceduralNoiseOptions): boolean;
+  /** Play a multi-layer / arpeggio sequence of tones and/or noise bursts. */
+  playSequence(steps: readonly ProceduralSequenceStep[]): boolean;
+  /** Play a built-in game-feel procedural SFX preset. */
+  playPreset(
+    name: ProceduralPresetName,
+    options?: ProceduralPresetOptions,
+  ): boolean;
+  /** Close any owned `AudioContext` (never closes caller-supplied contexts). */
   dispose(): void;
 }
 
@@ -535,4 +1016,174 @@ export interface Transform3DData {
   readonly position: Vec3Like;
   readonly rotation: QuatLike;
   readonly scale: Vec3Like;
+}
+
+/**
+ * Canonical input device family used for controller, keyboard, and touch prompt glyphs.
+ */
+export type InputPromptDevice =
+  | 'keyboard'
+  | 'xbox'
+  | 'playstation'
+  | 'switch'
+  | 'touch';
+
+/**
+ * Serializable custom property value on tilemap maps, layers, tiles, or objects.
+ */
+export type TilemapPropertyValue = string | number | boolean;
+
+/**
+ * Normalized tileset metadata inside a {@link TilemapData} document.
+ */
+export interface TilemapTileset {
+  /** Unique tileset name or identifier. */
+  readonly name: string;
+  /** First global tile ID (1-based; `0` denotes an empty tile). */
+  readonly firstGid: number;
+  /** Tile width in pixels. */
+  readonly tileWidth: number;
+  /** Tile height in pixels. */
+  readonly tileHeight: number;
+  /** Total number of tiles in this tileset. */
+  readonly tileCount: number;
+  /** Number of tile columns in the source atlas image. */
+  readonly columns: number;
+  /** Optional source image path or asset alias. */
+  readonly image?: string;
+  /** Optional atlas image width in pixels. */
+  readonly imageWidth?: number;
+  /** Optional atlas image height in pixels. */
+  readonly imageHeight?: number;
+  /** Optional pixel spacing between tiles in the atlas. Defaults to `0`. */
+  readonly spacing?: number;
+  /** Optional pixel margin around the atlas border. Defaults to `0`. */
+  readonly margin?: number;
+  /** Optional per-local-tile-id custom properties (e.g. `{ solid: true }`). */
+  readonly tileProperties?: Readonly<
+    Record<number, Readonly<Record<string, TilemapPropertyValue>>>
+  >;
+}
+
+/**
+ * Normalized point, rectangle, ellipse, or polygon object from a tilemap object layer.
+ */
+export interface TilemapObject {
+  /** Unique numeric object ID within the map. */
+  readonly id: number;
+  /** Author-assigned object name (may be empty). */
+  readonly name: string;
+  /** Object type / class / entity blueprint name (e.g. `'PlayerSpawn'`, `'Door'`). */
+  readonly type: string;
+  /** Map X coordinate in pixels. */
+  readonly x: number;
+  /** Map Y coordinate in pixels. */
+  readonly y: number;
+  /** Width in pixels (`0` for points). */
+  readonly width: number;
+  /** Height in pixels (`0` for points). */
+  readonly height: number;
+  /** Clockwise rotation in degrees. */
+  readonly rotation: number;
+  /** Whether the object is visible. */
+  readonly visible: boolean;
+  /** Optional global tile ID when this object references a tile. */
+  readonly gid?: number;
+  /** Optional geometric shape hint. */
+  readonly shape?: 'rect' | 'point' | 'ellipse' | 'polygon' | 'polyline';
+  /** Optional local vertices for polygon/polyline objects. */
+  readonly vertices?: readonly Vec2Like[];
+  /** Optional custom key-value properties. */
+  readonly properties?: Readonly<Record<string, TilemapPropertyValue>>;
+}
+
+/**
+ * Discriminated union of normalized 2D tilemap layers.
+ */
+export type TilemapLayer =
+  | {
+      readonly kind: 'tile';
+      readonly id: number;
+      readonly name: string;
+      readonly width: number;
+      readonly height: number;
+      /** Row-major flat array of global tile IDs (`width * height`; `0` = empty). */
+      readonly data: readonly number[];
+      readonly visible: boolean;
+      readonly opacity: number;
+      readonly offsetX?: number;
+      readonly offsetY?: number;
+      readonly properties?: Readonly<Record<string, TilemapPropertyValue>>;
+    }
+  | {
+      readonly kind: 'object';
+      readonly id: number;
+      readonly name: string;
+      readonly objects: readonly TilemapObject[];
+      readonly visible: boolean;
+      readonly opacity: number;
+      readonly offsetX?: number;
+      readonly offsetY?: number;
+      readonly properties?: Readonly<Record<string, TilemapPropertyValue>>;
+    }
+  | {
+      readonly kind: 'collision';
+      readonly id: number;
+      readonly name: string;
+      readonly width: number;
+      readonly height: number;
+      /** Row-major flat grid (`width * height`; `0` = passable, non-zero = solid/material). */
+      readonly data: readonly number[];
+      readonly visible: boolean;
+      readonly opacity: number;
+      readonly offsetX?: number;
+      readonly offsetY?: number;
+      readonly properties?: Readonly<Record<string, TilemapPropertyValue>>;
+    };
+
+/**
+ * Runtime-agnostic 2D tilemap document shared between deterministic
+ * simulation/physics loaders (`brought/core`, `brought/physics2d`) and
+ * chunked PixiJS 2D renderers (`brought/render`).
+ */
+export interface TilemapData {
+  /** Map width in tiles. */
+  readonly width: number;
+  /** Map height in tiles. */
+  readonly height: number;
+  /** Default tile width in pixels. */
+  readonly tileWidth: number;
+  /** Default tile height in pixels. */
+  readonly tileHeight: number;
+  /** Map grid orientation (defaults to `'orthogonal'`). */
+  readonly orientation?: 'orthogonal' | 'isometric';
+  /** Tileset definitions sorted by ascending `firstGid`. */
+  readonly tilesets: readonly TilemapTileset[];
+  /** Ordered bottom-to-top tile, object, and collision layers. */
+  readonly layers: readonly TilemapLayer[];
+  /** Optional map-level custom properties. */
+  readonly properties?: Readonly<Record<string, TilemapPropertyValue>>;
+}
+
+/**
+ * Runtime-agnostic 3D terrain heightfield shared between Rapier 3D heightfield
+ * colliders (`brought/physics3d`) and `@pixi/3d` terrain mesh builders (`brought/render`).
+ *
+ * Grid layout:
+ * - `rows`: number of vertex samples along the Z axis (`>= 2`, i.e. `rows - 1` cells).
+ * - `cols`: number of vertex samples along the X axis (`>= 2`, i.e. `cols - 1` cells).
+ * - `heights`: row-major sample heights of length `rows * cols` (`index = row * cols + col`).
+ * - `scale`: total world-space `{ x: totalWidth, y: heightMultiplier, z: totalDepth }`.
+ */
+export interface HeightfieldData {
+  /** Number of vertex samples along the Z axis (`>= 2`). */
+  readonly rows: number;
+  /** Number of vertex samples along the X axis (`>= 2`). */
+  readonly cols: number;
+  /** Row-major height samples of length `rows * cols` (`heights[row * cols + col]`). */
+  readonly heights: readonly number[] | Float32Array;
+  /** World-space extent & vertical scale (`{ x: totalWidth, y: heightMultiplier, z: totalDepth }`). */
+  readonly scale: Vec3Like;
+  /** Optional world-space origin offset (defaults to centered at `{ x: 0, y: 0, z: 0 }`). */
+  readonly origin?: Vec3Like;
 }

@@ -10,9 +10,13 @@ import type {
 import type {
   AudioBusChannel,
   AudioChannel,
+  AudioChannelFilterOptions,
+  AudioMixState,
+  AudioMixStatePatch,
   AudioPlayOptions,
   AudioPlaybackHandle,
   AudioService,
+  AudioSpriteRegion,
 } from '../shared/types';
 
 /**
@@ -42,6 +46,8 @@ export interface BroughtAudioLoadOptions {
   readonly singleInstance?: boolean;
   /** Stream long audio files (such as background music) instead of full decoding upfront. */
   readonly streaming?: boolean;
+  /** Optional named sound sprite time slices in seconds. */
+  readonly sprites?: Readonly<Record<string, AudioSpriteRegion>>;
 }
 
 /**
@@ -222,7 +228,34 @@ export function createAudioServiceFromLibrary(
 
   const ownedAliases = new Set<string>();
   const activeHandles = new Set<TrackedHandle>();
+  const unlockListeners = new Set<(unlocked: boolean) => void>();
   let disposed = false;
+
+  const isContextUnlocked = (): boolean => {
+    if (disposed) {
+      return false;
+    }
+    if (library.useLegacy || !library.supported) {
+      return true;
+    }
+    const audioCtx = library.context?.audioContext;
+    return audioCtx !== null && audioCtx !== undefined && audioCtx.state === 'running';
+  };
+
+  let lastUnlockedState = isContextUnlocked();
+  const notifyUnlockIfChanged = (): void => {
+    const next = isContextUnlocked();
+    if (next !== lastUnlockedState) {
+      lastUnlockedState = next;
+      for (const listener of Array.from(unlockListeners)) {
+        try {
+          listener(next);
+        } catch {
+          // Isolate listener errors.
+        }
+      }
+    }
+  };
 
   const onKeyDownUnlock = (): void => {
     if (disposed || library.useLegacy || !library.supported) {
@@ -235,7 +268,10 @@ export function createAudioServiceFromLibrary(
     const audioCtx = ctx.audioContext;
     if (audioCtx && audioCtx.state === 'suspended') {
       try {
-        void audioCtx.resume().catch(() => {});
+        void audioCtx.resume().then(
+          () => notifyUnlockIfChanged(),
+          () => {},
+        );
       } catch {
         // Ignore resume failure.
       }
@@ -304,6 +340,22 @@ export function createAudioServiceFromLibrary(
         speed: loadOptions?.speed,
         singleInstance: loadOptions?.singleInstance,
         streaming: loadOptions?.streaming,
+        ...(loadOptions?.sprites !== undefined
+          ? {
+              sprites: Object.fromEntries(
+                Object.entries(loadOptions.sprites).map(([key, region]) => [
+                  key,
+                  {
+                    start: region.start,
+                    end: region.end,
+                    ...(region.speed !== undefined
+                      ? { speed: region.speed }
+                      : {}),
+                  },
+                ]),
+              ),
+            }
+          : {}),
         loaded: (err) => {
           finish(err ?? null);
         },
@@ -375,6 +427,12 @@ export function createAudioServiceFromLibrary(
     if (playOptions?.start !== undefined) {
       pixiPlayOptions.start = playOptions.start;
     }
+    if (playOptions?.end !== undefined) {
+      pixiPlayOptions.end = playOptions.end;
+    }
+    if (playOptions?.sprite !== undefined) {
+      pixiPlayOptions.sprite = playOptions.sprite;
+    }
     if (playOptions?.singleInstance !== undefined) {
       pixiPlayOptions.singleInstance = playOptions.singleInstance;
     }
@@ -402,8 +460,28 @@ export function createAudioServiceFromLibrary(
 
     let active = true;
     let paused = false;
+    let endedNotified = false;
     let instanceRef: IMediaInstance | null = null;
     let instanceId: number | null = null;
+    const endListeners = new Set<() => void>();
+    if (typeof playOptions?.onEnd === 'function') {
+      endListeners.add(playOptions.onEnd);
+    }
+
+    const notifyEnded = (): void => {
+      if (endedNotified) {
+        return;
+      }
+      endedNotified = true;
+      for (const listener of Array.from(endListeners)) {
+        try {
+          listener();
+        } catch {
+          // Isolate listener errors.
+        }
+      }
+      endListeners.clear();
+    };
 
     const getValidInstance = (): IMediaInstance | null => {
       if (!active || instanceRef === null) {
@@ -414,6 +492,7 @@ export function createAudioServiceFromLibrary(
         active = false;
         instanceRef = null;
         activeHandles.delete(handle);
+        notifyEnded();
         return null;
       }
       return instanceRef;
@@ -432,6 +511,7 @@ export function createAudioServiceFromLibrary(
           // Ignore already stopped/recycled instance errors.
         }
       }
+      notifyEnded();
     };
 
     const attachInstance = (inst: IMediaInstance | null | undefined): void => {
@@ -461,6 +541,7 @@ export function createAudioServiceFromLibrary(
           instanceRef = null;
           instanceId = null;
           activeHandles.delete(handle);
+          notifyEnded();
         }
       };
 
@@ -474,6 +555,12 @@ export function createAudioServiceFromLibrary(
       boundToChannel,
       get isPlaying() {
         return active && !paused && !disposed;
+      },
+      get progress() {
+        const inst = getValidInstance();
+        return inst !== null && Number.isFinite(inst.progress)
+          ? clamp01(inst.progress)
+          : 0;
       },
       stop() {
         detachRef(true);
@@ -505,6 +592,30 @@ export function createAudioServiceFromLibrary(
           inst.volume = computeEffectiveVolume();
         }
       },
+      setSpeed(speed: number) {
+        if (!Number.isFinite(speed) || speed <= 0) {
+          return;
+        }
+        const inst = getValidInstance();
+        if (inst !== null) {
+          inst.speed = speed;
+        }
+      },
+      setPan(_pan: number) {
+        // Minimal contract stub; dynamic pan filter updates wired in audio add-ons.
+      },
+      fadeTo(volume: number, _durationSeconds: number) {
+        handle.setVolume(volume);
+      },
+      onEnd(listener: () => void): () => void {
+        if (endedNotified) {
+          return () => {};
+        }
+        endListeners.add(listener);
+        return () => {
+          endListeners.delete(listener);
+        };
+      },
       syncBusGain() {
         if (boundToChannel) {
           return;
@@ -533,6 +644,17 @@ export function createAudioServiceFromLibrary(
     return handle;
   };
 
+  const playSprite = (
+    alias: string,
+    sprite: string,
+    playOptions?: AudioPlayOptions,
+  ): AudioPlaybackHandle | null => {
+    return play(alias, {
+      ...playOptions,
+      sprite,
+    });
+  };
+
   const stop = (alias?: string): void => {
     if (disposed) {
       return;
@@ -555,6 +677,27 @@ export function createAudioServiceFromLibrary(
     }
     getBusChannel(channel).stop();
     releaseHandles((h) => h.channel === channel, true);
+  };
+
+  const pauseChannel = (channel: AudioBusChannel): void => {
+    if (disposed) {
+      return;
+    }
+    getBusChannel(channel).paused = true;
+  };
+
+  const resumeChannel = (channel: AudioBusChannel): void => {
+    if (disposed) {
+      return;
+    }
+    getBusChannel(channel).paused = false;
+  };
+
+  const isChannelPaused = (channel: AudioBusChannel): boolean => {
+    if (disposed) {
+      return true;
+    }
+    return Boolean(getBusChannel(channel).paused);
   };
 
   const setVolume = (channel: AudioChannel, volume: number): void => {
@@ -616,6 +759,101 @@ export function createAudioServiceFromLibrary(
     return getBusChannel(channel).muted;
   };
 
+  const getMixState = (): AudioMixState => ({
+    volumes: {
+      master: getVolume('master'),
+      music: getVolume('music'),
+      sfx: getVolume('sfx'),
+      ui: getVolume('ui'),
+      ambient: getVolume('ambient'),
+      voice: getVolume('voice'),
+    },
+    muted: {
+      master: isMuted('master'),
+      music: isMuted('music'),
+      sfx: isMuted('sfx'),
+      ui: isMuted('ui'),
+      ambient: isMuted('ambient'),
+      voice: isMuted('voice'),
+    },
+  });
+
+  const applyMixState = (state: AudioMixStatePatch): void => {
+    if (disposed) {
+      return;
+    }
+    const channels: readonly AudioChannel[] = [
+      'master',
+      ...BROUGHT_AUDIO_BUS_CHANNELS,
+    ];
+    if (state.volumes !== undefined) {
+      for (const ch of channels) {
+        const vol = state.volumes[ch];
+        if (vol !== undefined) {
+          setVolume(ch, vol);
+        }
+      }
+    }
+    if (state.muted !== undefined) {
+      for (const ch of channels) {
+        const m = state.muted[ch];
+        if (m !== undefined) {
+          setMuted(ch, m);
+        }
+      }
+    }
+  };
+
+  const setChannelFilters = (
+    _channel: AudioBusChannel,
+    _filters: readonly AudioChannelFilterOptions[],
+  ): void => {
+    // Minimal contract stub; DSP filter instantiation wired in audio add-ons.
+  };
+
+  const clearChannelFilters = (channel: AudioBusChannel): void => {
+    if (disposed || library.useLegacy) {
+      return;
+    }
+    getBusChannel(channel).filters = [];
+  };
+
+  const isUnlocked = (): boolean => isContextUnlocked();
+
+  const unlock = async (): Promise<boolean> => {
+    if (disposed) {
+      return false;
+    }
+    if (library.useLegacy || !library.supported) {
+      return true;
+    }
+    const audioCtx = library.context?.audioContext;
+    if (!audioCtx || audioCtx.state === 'closed') {
+      return false;
+    }
+    if (audioCtx.state === 'running') {
+      notifyUnlockIfChanged();
+      return true;
+    }
+    try {
+      await audioCtx.resume();
+      notifyUnlockIfChanged();
+      return (audioCtx.state as AudioContextState) === 'running';
+    } catch {
+      return false;
+    }
+  };
+
+  const onUnlockChange = (listener: (unlocked: boolean) => void): () => void => {
+    if (disposed) {
+      return () => {};
+    }
+    unlockListeners.add(listener);
+    return () => {
+      unlockListeners.delete(listener);
+    };
+  };
+
   const pauseAll = (): void => {
     if (!disposed) {
       library.pauseAll();
@@ -633,6 +871,7 @@ export function createAudioServiceFromLibrary(
       return;
     }
     disposed = true;
+    unlockListeners.clear();
 
     if (unlockOnKeyDown && hasDocument) {
       document.removeEventListener('keydown', onKeyDownUnlock);
@@ -662,12 +901,23 @@ export function createAudioServiceFromLibrary(
     load,
     unload,
     play,
+    playSprite,
     stop,
     stopChannel,
+    pauseChannel,
+    resumeChannel,
+    isChannelPaused,
     setVolume,
     getVolume,
     setMuted,
     isMuted,
+    getMixState,
+    applyMixState,
+    setChannelFilters,
+    clearChannelFilters,
+    isUnlocked,
+    unlock,
+    onUnlockChange,
     pauseAll,
     resumeAll,
     dispose,

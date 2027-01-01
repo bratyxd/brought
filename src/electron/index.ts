@@ -10,11 +10,13 @@ import {
   type BroughtDisplayInfo,
   type BroughtDisplaySelector,
   type BroughtGameConfig,
-  type BroughtRendererConfig,
-  type BroughtTuioConfig,
+  type BroughtRendererBackend,
   type BroughtWindowMode,
+  type ResolvedBroughtGameConfig,
   type TuioBridgeStatus,
 } from '../shared/types.js';
+
+export type { ResolvedBroughtGameConfig } from '../shared/types.js';
 import {
   BROUGHT_IPC_CHANNELS,
   isBroughtDisplaySelector,
@@ -165,27 +167,13 @@ export interface BroughtDesktopAppHandle {
   sendHubMessage(channel: string, payload?: unknown): void;
 }
 
-/**
- * Fully normalized game configuration with merged renderer and desktop defaults.
- */
-export interface ResolvedBroughtGameConfig extends BroughtGameConfig {
-  readonly renderer: Required<Omit<BroughtRendererConfig, 'resolution'>> & {
-    readonly resolution?: number;
-  };
-  readonly desktop: Required<Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon' | 'tuio'>> & {
-    readonly title: string;
-    readonly appId: string;
-    readonly icon?: string;
-    readonly tuio?: BroughtTuioConfig;
-  };
-}
-
 /** Minimal Electron `Display` shape used by {@link resolveTargetDisplay} and {@link listBroughtDisplays}. */
 export type BroughtElectronDisplayLike = Pick<
   Display,
   'id' | 'bounds' | 'workArea' | 'scaleFactor' | 'rotation'
 > & {
   readonly label?: string;
+  readonly displayFrequency?: number;
 };
 
 /** Minimal Electron `Screen` shape accepted by {@link resolveTargetDisplay} and {@link listBroughtDisplays}. */
@@ -320,6 +308,9 @@ export function listBroughtDisplays(
     },
     scaleFactor: display.scaleFactor,
     rotation: display.rotation,
+    ...(typeof display.displayFrequency === 'number' && Number.isFinite(display.displayFrequency)
+      ? { displayFrequency: display.displayFrequency }
+      : {}),
   }));
 }
 
@@ -398,33 +389,61 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
     gameConfig.renderer?.webgpuRequiredOnDesktop ??
     gameConfig.desktop?.webgpuRequiredOnDesktop ??
     DEFAULT_BROUGHT_RENDERER_CONFIG.webgpuRequiredOnDesktop;
+  const requireWebGpu =
+    gameConfig.renderer?.requireWebGpu ?? DEFAULT_BROUGHT_RENDERER_CONFIG.requireWebGpu;
+  const filteredPreference: readonly BroughtRendererBackend[] = requireWebGpu
+    ? ['webgpu']
+    : gameConfig.renderer?.preference !== undefined
+      ? gameConfig.renderer.preference.filter(
+          (backend, index, list): backend is BroughtRendererBackend =>
+            (backend === 'webgpu' || backend === 'webgl') && list.indexOf(backend) === index,
+        )
+      : [...DEFAULT_BROUGHT_RENDERER_CONFIG.preference];
+  const preference =
+    filteredPreference.length > 0
+      ? filteredPreference
+      : [...DEFAULT_BROUGHT_RENDERER_CONFIG.preference];
   const renderer: ResolvedBroughtGameConfig['renderer'] = {
     ...DEFAULT_BROUGHT_RENDERER_CONFIG,
     ...gameConfig.renderer,
+    requireWebGpu,
     webgpuRequiredOnDesktop,
-    preference:
-      gameConfig.renderer?.requireWebGpu === true
-        ? (['webgpu'] as const)
-        : (gameConfig.renderer?.preference ?? DEFAULT_BROUGHT_RENDERER_CONFIG.preference),
+    preference,
   };
+  const title = gameConfig.desktop?.title ?? name;
+  const appId =
+    gameConfig.desktop?.appId ?? `com.brought.${id.replace(/[^a-zA-Z0-9.-]/g, '-')}`;
   const desktop: ResolvedBroughtGameConfig['desktop'] = {
     ...DEFAULT_BROUGHT_DESKTOP_CONFIG,
     ...gameConfig.desktop,
     webgpuRequiredOnDesktop,
-    title: gameConfig.desktop?.title ?? name,
-    appId: gameConfig.desktop?.appId ?? `com.brought.${id.replace(/[^a-zA-Z0-9.-]/g, '-')}`,
+    title,
+    appId,
     scheme: normalizeScheme(gameConfig.desktop?.scheme ?? DEFAULT_BROUGHT_DESKTOP_CONFIG.scheme),
-    chromiumSwitches: [...(gameConfig.desktop?.chromiumSwitches ?? DEFAULT_BROUGHT_DESKTOP_CONFIG.chromiumSwitches)],
+    chromiumSwitches: [
+      ...(gameConfig.desktop?.chromiumSwitches ??
+        DEFAULT_BROUGHT_DESKTOP_CONFIG.chromiumSwitches),
+    ],
+    allowedPermissions: [
+      ...(gameConfig.desktop?.allowedPermissions ??
+        DEFAULT_BROUGHT_DESKTOP_CONFIG.allowedPermissions),
+    ],
   };
 
   return {
     ...gameConfig,
     id,
     name,
+    title,
+    appId,
     version: gameConfig.version ?? '0.1.0',
     targetFps: gameConfig.targetFps ?? 60,
     renderer,
     desktop,
+    web: {
+      base: gameConfig.web?.base ?? './',
+      outDir: gameConfig.web?.outDir ?? 'dist-web',
+    },
   };
 }
 

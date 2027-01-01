@@ -19,6 +19,7 @@
   "files": [
     "dist",
     "skills",
+    "brought.config.schema.json",
     "README.md",
     "AGENTS.md",
     "docs",
@@ -61,10 +62,20 @@
       "brought-dev": "./src/audio/index.ts",
       "import": "./dist/audio/index.js"
     },
+    "./audio/procedural": {
+      "types": "./dist/audio/procedural.d.ts",
+      "brought-dev": "./src/audio/procedural.ts",
+      "import": "./dist/audio/procedural.js"
+    },
     "./wall": {
       "types": "./dist/wall/index.d.ts",
       "brought-dev": "./src/wall/index.ts",
       "import": "./dist/wall/index.js"
+    },
+    "./wall/sim": {
+      "types": "./dist/wall/sim.d.ts",
+      "brought-dev": "./src/wall/sim.ts",
+      "import": "./dist/wall/sim.js"
     },
     "./electron": {
       "types": "./dist/electron/index.d.ts",
@@ -92,6 +103,7 @@
       "brought-dev": "./src/testing/index.ts",
       "import": "./dist/testing/index.js"
     },
+    "./config.schema.json": "./brought.config.schema.json",
     "./package.json": "./package.json"
   },
   "scripts": {

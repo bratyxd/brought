@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://brought.dev/schemas/brought.config.schema.json",
+  "title": "BroughtGameConfig",
+  "description": "Configuration schema for brought.config.json in Brought Engine games.",
+  "type": "object",
+  "required": ["id", "name"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON Schema URI for IDE validation and autocomplete."
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Machine-safe slug / package identifier (e.g. 'star-drifter')."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Human-readable game title."
+    },
+    "version": {
+      "type": "string",
+      "default": "0.1.0",
+      "description": "Semantic game version string."
+    },
+    "targetFps": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 60,
+      "description": "Fixed deterministic simulation tick rate in Hz."
+    },
+    "renderer": {
+      "type": "object",
+      "description": "WebGPU-first renderer configuration (never 'canvas').",
+      "additionalProperties": false,
+      "properties": {
+        "preference": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["webgpu", "webgl"]
+          },
+          "default": ["webgpu", "webgl"]
+        },
+        "webgpuRequiredOnDesktop": {
+          "type": "boolean",
+          "default": false
+        },
+        "requireWebGpu": {
+          "type": "boolean",
+          "default": false
+        },
+        "antialias": {
+          "type": "boolean",
+          "default": true
+        },
+        "resolution": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "autoDensity": {
+          "type": "boolean",
+          "default": true
+        },
+        "backgroundColor": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "integer", "minimum": 0, "maximum": 16777215 }
+          ],
+          "default": "#000000"
+        },
+        "powerPreference": {
+          "type": "string",
+          "enum": ["high-performance", "low-power"],
+          "default": "high-performance"
+        }
+      }
+    },
+    "desktop": {
+      "type": "object",
+      "description": "Electron desktop shell configuration.",
+      "additionalProperties": false,
+      "properties": {
+        "title": { "type": "string" },
+        "appId": { "type": "string" },
+        "windowMode": {
+          "type": "string",
+          "enum": ["borderless", "windowed", "fullscreen"],
+          "default": "borderless"
+        },
+        "width": { "type": "integer", "minimum": 1, "default": 1280 },
+        "height": { "type": "integer", "minimum": 1, "default": 720 },
+        "minWidth": { "type": "integer", "minimum": 1, "default": 640 },
+        "minHeight": { "type": "integer", "minimum": 1, "default": 360 },
+        "resizable": { "type": "boolean", "default": true },
+        "backgroundColor": { "type": "string", "default": "#000000" },
+        "toggleFullscreenKey": {
+          "oneOf": [{ "type": "string" }, { "const": false }],
+          "default": "F11"
+        },
+        "devTools": { "type": "boolean", "default": false },
+        "crossOriginIsolated": { "type": "boolean", "default": false },
+        "webgpuRequiredOnDesktop": { "type": "boolean", "default": false },
+        "webgpuUnsafe": { "type": "boolean", "default": false },
+        "scheme": { "type": "string", "default": "brought" },
+        "distWebDir": { "type": "string", "default": "dist-web" },
+        "icon": { "type": "string" },
+        "autoplayPolicy": {
+          "type": "string",
+          "enum": ["no-user-gesture-required", "default"],
+          "default": "default"
+        },
+        "kiosk": { "type": "boolean", "default": false },
+        "display": {
+          "oneOf": [
+            { "type": "string", "enum": ["primary", "external"] },
+            { "type": "integer" }
+          ],
+          "default": "primary"
+        },
+        "hideCursor": { "type": "boolean", "default": false },
+        "chromiumSwitches": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "backgroundThrottling": { "type": "boolean", "default": true },
+        "allowedPermissions": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["fullscreen", "pointerLock"]
+        },
+        "persistWindowState": { "type": "boolean", "default": true },
+        "singleInstance": { "type": "boolean", "default": true },
+        "tuio": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "udpPort": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 3333 },
+            "udpHost": { "type": "string", "default": "0.0.0.0" },
+            "wsPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
+            "wsHost": { "type": "string", "default": "127.0.0.1" }
+          }
+        },
+        "hub": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "allowedChannels": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "web": {
+      "type": "object",
+      "description": "Web bundle output settings.",
+      "additionalProperties": false,
+      "properties": {
+        "base": { "type": "string", "default": "./" },
+        "outDir": { "type": "string", "default": "dist-web" }
+      }
+    }
+  }
+}

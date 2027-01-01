@@ -45,9 +45,24 @@ export type {
 export type {
   AudioBusChannel,
   AudioChannel,
+  AudioChannelFilterOptions,
+  AudioMixState,
+  AudioMixStatePatch,
   AudioPlayOptions,
   AudioPlaybackHandle,
   AudioService,
+  AudioSpriteRegion,
+  ProceduralEnvelopeOptions,
+  ProceduralFilterOptions,
+  ProceduralFilterType,
+  ProceduralNoiseColor,
+  ProceduralNoiseOptions,
+  ProceduralPresetName,
+  ProceduralPresetOptions,
+  ProceduralSequenceStep,
+  ProceduralSfxService,
+  ProceduralToneOptions,
+  ProceduralWaveType,
 } from '../shared/types';
 
 export {
@@ -60,8 +75,6 @@ export {
 export type {
   ProceduralSfx,
   ProceduralSfxOptions,
-  ProceduralToneOptions,
-  ProceduralWaveType,
 } from './procedural';
 
 /**

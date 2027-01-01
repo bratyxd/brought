@@ -1,31 +1,27 @@
-import type { AudioBusChannel, AudioService } from '../shared/types';
+import type {
+  AudioBusChannel,
+  AudioService,
+  ProceduralNoiseOptions,
+  ProceduralPresetName,
+  ProceduralPresetOptions,
+  ProceduralSequenceStep,
+  ProceduralSfxService,
+  ProceduralToneOptions,
+} from '../shared/types';
 
-/**
- * Oscillator waveforms supported by {@link createProceduralSfx}.
- */
-export type ProceduralWaveType = 'sine' | 'square' | 'sawtooth' | 'triangle';
-
-/**
- * Parameters for a single procedural Web Audio tone.
- */
-export interface ProceduralToneOptions {
-  /** Starting oscillator frequency in Hz (must be finite and > 0). */
-  readonly freq: number;
-  /** Optional ending frequency in Hz to ramp toward across `duration`. */
-  readonly endFreq?: number;
-  /** Tone duration in seconds (must be finite and > 0). */
-  readonly duration: number;
-  /** Oscillator waveform. Defaults to `'sine'`. */
-  readonly type?: ProceduralWaveType;
-  /** Peak output gain in `[0, 1]`. Defaults to `0.2`. */
-  readonly gain?: number;
-  /** Logical mixer bus channel (used when linked with an `AudioService`). Defaults to `'sfx'`. */
-  readonly channel?: AudioBusChannel;
-  /** Envelope attack ramp in seconds to avoid audible clicks. Defaults to `0.004`. */
-  readonly attack?: number;
-  /** Optional stereo pan in `[-1, 1]`. Defaults to `0`. */
-  readonly pan?: number;
-}
+export type {
+  ProceduralEnvelopeOptions,
+  ProceduralFilterOptions,
+  ProceduralFilterType,
+  ProceduralNoiseColor,
+  ProceduralNoiseOptions,
+  ProceduralPresetName,
+  ProceduralPresetOptions,
+  ProceduralSequenceStep,
+  ProceduralSfxService,
+  ProceduralToneOptions,
+  ProceduralWaveType,
+} from '../shared/types';
 
 /**
  * Options for {@link createProceduralSfx}.
@@ -47,23 +43,9 @@ export interface ProceduralSfxOptions {
 }
 
 /**
- * Zero-asset procedural Web Audio SFX synthesizer.
+ * Backward-compatible alias for {@link ProceduralSfxService}.
  */
-export interface ProceduralSfx {
-  /** `true` when an `AudioContext` is available in the current environment. */
-  readonly isSupported: boolean;
-  /** Attempt to resume a suspended `AudioContext` (typically inside a user gesture). */
-  unlock(): Promise<boolean>;
-  /**
-   * Synthesize and play a short tone.
-   *
-   * Returns `true` if the tone was scheduled, or `false` if Web Audio is unavailable,
-   * locked/suspended, muted, invalid, or disposed (never throws).
-   */
-  playTone(options: ProceduralToneOptions): boolean;
-  /** Close any `AudioContext` owned by this helper (never closes caller-supplied contexts). */
-  dispose(): void;
-}
+export type ProceduralSfx = ProceduralSfxService;
 
 type GlobalWithAudioContext = typeof globalThis & {
   AudioContext?: typeof AudioContext;
@@ -309,12 +291,41 @@ export function createProceduralSfx(
     }
   };
 
+  const playNoise = (_noise: ProceduralNoiseOptions): boolean => {
+    // Minimal contract stub; noise synthesis + Biquad filtering wired in audio add-ons.
+    return false;
+  };
+
+  const playSequence = (steps: readonly ProceduralSequenceStep[]): boolean => {
+    let anyPlayed = false;
+    for (const step of steps) {
+      if (step.kind === 'tone') {
+        anyPlayed = playTone(step) || anyPlayed;
+      } else {
+        anyPlayed = playNoise(step) || anyPlayed;
+      }
+    }
+    return anyPlayed;
+  };
+
+  const playPreset = (
+    _name: ProceduralPresetName,
+    _presetOptions?: ProceduralPresetOptions,
+  ): boolean => {
+    // Minimal contract stub; game-feel presets wired in audio add-ons.
+    return false;
+  };
+
   return {
+    isHeadless: false,
     get isSupported() {
       return hasSupport();
     },
     unlock,
     playTone,
+    playNoise,
+    playSequence,
+    playPreset,
     dispose,
   };
 }
