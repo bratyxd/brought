@@ -77,6 +77,21 @@
       "brought-dev": "./src/wall/sim.ts",
       "import": "./dist/wall/sim.js"
     },
+    "./logging": {
+      "types": "./dist/logging/index.d.ts",
+      "brought-dev": "./src/logging/index.ts",
+      "import": "./dist/logging/index.js"
+    },
+    "./save": {
+      "types": "./dist/save/index.d.ts",
+      "brought-dev": "./src/save/index.ts",
+      "import": "./dist/save/index.js"
+    },
+    "./liveops": {
+      "types": "./dist/liveops/index.d.ts",
+      "brought-dev": "./src/liveops/index.ts",
+      "import": "./dist/liveops/index.js"
+    },
     "./electron": {
       "types": "./dist/electron/index.d.ts",
       "brought-dev": "./src/electron/index.ts",

@@ -65,7 +65,28 @@ export * from './gameplay';
 export * from './tilemap';
 
 // Runtime-agnostic save stores (memory, web, desktop) & save slot manager
+// Note: For full 3-lane CRC32/gzip/chunked + `.bak` recovery in host/view/meta code, use `brought/save`.
 export * from './persistence';
+
+// Pure deterministic simulation log event schema & zero-side-effect no-op logger
+export {
+  SimLogEventSchema,
+  SimLogLevelSchema,
+  createNoopLogger,
+  type SimLogEvent,
+  type SimLogEventLike,
+} from '../logging/sim-bridge';
+export type {
+  ActiveLogLevel,
+  BroughtLogger,
+  LogData,
+  LogDataInput,
+  LogLevel,
+  LogQueryOptions,
+  LogRecord,
+  LogSink,
+  LogStats,
+} from '../logging/types';
 
 // Fixed-step clock, canonical config resolver, noop/recording audio spies, and safe desktop bridge helpers
 export * from './runtime';

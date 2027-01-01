@@ -13,7 +13,7 @@ import {
   sanitizeSaveKey,
 } from './paths';
 
-const SLOT_STORAGE_PREFIX = 'slot:';
+const SLOT_STORAGE_PREFIX = 'slots/';
 const BINARY_STRING_PREFIX = 'BSAV_B64:';
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
@@ -783,7 +783,12 @@ export function createDesktopBackupSaveStore(
   bridge: BroughtDesktopStorageBridge,
   options: DesktopBackupSaveStoreOptions = {},
 ): BackupSaveStore {
-  const manageBackupKeys = options.manageBackupKeys ?? true;
+  // When the Electron bridge natively manages `.bak` rotation (indicated by `readBackup`
+  // or `readWithMeta`), rely on Electron's atomic fsync `.bak` rotation rather than writing
+  // synthetic `.bak` keys (which Electron's path jail intentionally reserves).
+  const hasNativeBackup =
+    typeof bridge.readBackup === 'function' || typeof bridge.readWithMeta === 'function';
+  const manageBackupKeys = options.manageBackupKeys ?? !hasNativeBackup;
 
   const readRaw = (key: string): Promise<string | null> => bridge.read(key);
   const writeRaw = (key: string, data: string): Promise<void> =>
@@ -794,8 +799,18 @@ export function createDesktopBackupSaveStore(
     return filterPrimarySaveKeys(keys, prefix);
   };
 
-  const readBackup = (key: string): Promise<string | null> =>
-    bridge.read(getBackupSaveKey(key));
+  const readBackup = async (key: string): Promise<string | null> => {
+    if (typeof bridge.readBackup === 'function') {
+      return bridge.readBackup(key);
+    }
+    if (typeof bridge.readWithMeta === 'function') {
+      const meta = await bridge.readWithMeta(key);
+      if (meta.loadedFromBackup) {
+        return meta.data;
+      }
+    }
+    return bridge.read(getBackupSaveKey(key));
+  };
 
   const writeWithBackup = async (
     key: string,
@@ -816,7 +831,7 @@ export function createDesktopBackupSaveStore(
     removeBackup: boolean = true,
   ): Promise<void> => {
     await bridge.remove(key);
-    if (removeBackup) {
+    if (removeBackup && manageBackupKeys) {
       await bridge.remove(getBackupSaveKey(key));
     }
   };

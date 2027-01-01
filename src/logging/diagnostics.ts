@@ -172,8 +172,15 @@ export interface ExportDiagnosticBundleOptions {
   readonly renderer?: BroughtDiagnosticBundle['renderer'];
   /** Optional simulation diagnostics (tickStep, saveSchemaFingerprint, worldChecksum, snapshot). */
   readonly simulation?: BroughtDiagnosticBundle['simulation'];
-  /** Optional redacted LiveOps/meta summary. */
-  readonly liveops?: BroughtDiagnosticBundle['liveops'];
+  /** Optional redacted LiveOps/meta summary (directly accepts `LiveOpsHub.getDiagnosticSummary()`). */
+  readonly liveops?: {
+    readonly playerIdHash?: string;
+    readonly activeEvents?: readonly (string | { readonly id: string })[];
+    readonly configVersion?: string;
+    readonly flags?: Readonly<Record<string, unknown>>;
+    readonly recentLedger?: readonly unknown[];
+    readonly extra?: Readonly<Record<string, unknown>>;
+  };
   /** Optional save-system diagnostics (backend, slots, backup recoveries, corrupt slots). */
   readonly saves?: {
     readonly backend?: string;
@@ -401,7 +408,20 @@ export async function exportDiagnosticBundle(
     ...(options.simulation !== undefined
       ? { simulation: options.simulation }
       : {}),
-    ...(options.liveops !== undefined ? { liveops: options.liveops } : {}),
+    ...(options.liveops !== undefined
+      ? {
+          liveops: {
+            ...options.liveops,
+            ...(options.liveops.activeEvents !== undefined
+              ? {
+                  activeEvents: options.liveops.activeEvents.map((ev) =>
+                    typeof ev === 'string' ? ev : ev.id,
+                  ),
+                }
+              : {}),
+          },
+        }
+      : {}),
     ...(options.saves !== undefined ? { saves: options.saves } : {}),
     logs: {
       stats,
@@ -593,17 +613,25 @@ export async function saveDiagnosticBundleToDesktop(
   const jsonContent = JSON.stringify(bundle, null, 2);
 
   try {
-    if (typeof bridge.logs?.saveDiagnosticBundle === 'function') {
-      const savedPath = await bridge.logs.saveDiagnosticBundle(
-        fileName,
-        jsonContent,
-      );
+    const writeBundleFn =
+      typeof bridge.logs?.writeDiagnosticBundle === 'function'
+        ? bridge.logs.writeDiagnosticBundle.bind(bridge.logs)
+        : typeof bridge.logs?.saveDiagnosticBundle === 'function'
+          ? bridge.logs.saveDiagnosticBundle.bind(bridge.logs)
+          : null;
+
+    if (writeBundleFn !== null) {
+      const savedPath = await writeBundleFn(fileName, jsonContent);
       if (savedPath === null) {
         return { ok: false, reason: 'Desktop log bridge declined bundle write.' };
       }
       let revealed = false;
-      if (options?.reveal && typeof bridge.logs.revealDiagnosticsDir === 'function') {
-        revealed = await bridge.logs.revealDiagnosticsDir();
+      if (options?.reveal) {
+        if (typeof bridge.logs?.revealDiagnosticsDir === 'function') {
+          revealed = await bridge.logs.revealDiagnosticsDir();
+        } else if (typeof bridge.logs?.revealDir === 'function') {
+          revealed = await bridge.logs.revealDir('diagnostics');
+        }
       }
       return { ok: true, fileName, path: savedPath, revealed };
     }

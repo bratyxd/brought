@@ -421,6 +421,21 @@ describe('hardened brought doctor checks', () => {
     expect(driftCheck?.status).toBe('fail');
     expect(driftCheck?.summary).toContain('outDir drift');
 
+    // brought.config.json invalid logging / save / liveops sections fail.
+    const badSubCfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    badSubCfg.web = { base: './', outDir: 'dist-web' };
+    badSubCfg.logging = { level: 'verbose' };
+    badSubCfg.save = { defaultCompression: 'lzma' };
+    badSubCfg.liveops = { syncIntervalMs: 50 };
+    writeFileSync(cfgPath, JSON.stringify(badSubCfg, null, 2), 'utf8');
+    const badSubCheck = runDoctor(projectDir, { pnpmVersion: '12.31.0' }).checks.find(
+      (c) => c.id === 'brought-config',
+    );
+    expect(badSubCheck?.status).toBe('fail');
+    expect(badSubCheck?.summary).toContain('logging.level');
+    expect(badSubCheck?.summary).toContain('save.defaultCompression');
+    expect(badSubCheck?.summary).toContain('liveops.syncIntervalMs');
+
     // Skills linked inside .claude/skills/ are accepted alongside .agents/skills/.
     const claudeProject = scaffoldHealthyProject();
     const expected = resolveExpectedSkills(claudeProject);

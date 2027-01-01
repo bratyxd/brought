@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { IpcRendererEvent } from 'electron';
 import type {
   BroughtDesktopBridge,
+  BroughtDesktopLogEntry,
+  BroughtDesktopStorageReadMeta,
   BroughtDisplayInfo,
   BroughtDisplaySelector,
   BroughtHubMessage,
@@ -111,6 +113,17 @@ const desktopBridge: BroughtDesktopBridge = Object.freeze({
         string | null
       >;
     },
+    readWithMeta(key: string): Promise<BroughtDesktopStorageReadMeta> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.storageReadWithMeta,
+        String(key),
+      ) as Promise<BroughtDesktopStorageReadMeta>;
+    },
+    readBackup(key: string): Promise<string | null> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.storageReadBackup, String(key)) as Promise<
+        string | null
+      >;
+    },
     write(key: string, data: string): Promise<void> {
       return ipcRenderer.invoke(
         BROUGHT_IPC_CHANNELS.storageWrite,
@@ -129,6 +142,53 @@ const desktopBridge: BroughtDesktopBridge = Object.freeze({
     },
     revealDir(): Promise<boolean> {
       return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.storageRevealDir) as Promise<boolean>;
+    },
+  }),
+  logs: Object.freeze({
+    append(entries: readonly (BroughtDesktopLogEntry | string)[]): Promise<void> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.logsAppend,
+        Array.isArray(entries) ? entries : [],
+      ) as Promise<void>;
+    },
+    flush(): Promise<void> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.logsFlush) as Promise<void>;
+    },
+    readTail(fileName: string, maxLines?: number): Promise<readonly string[]> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.logsReadTail,
+        String(fileName),
+        maxLines,
+      ) as Promise<readonly string[]>;
+    },
+    writeDiagnosticBundle(fileName: string, jsonContent: string): Promise<string | null> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.logsWriteDiagnosticBundle,
+        String(fileName),
+        String(jsonContent),
+      ) as Promise<string | null>;
+    },
+    saveDiagnosticBundle(fileName: string, jsonContent: string): Promise<string | null> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.logsWriteDiagnosticBundle,
+        String(fileName),
+        String(jsonContent),
+      ) as Promise<string | null>;
+    },
+    revealDir(kind?: 'logs' | 'diagnostics'): Promise<boolean> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.logsRevealDir,
+        kind === 'diagnostics' ? 'diagnostics' : 'logs',
+      ) as Promise<boolean>;
+    },
+    revealLogsDir(): Promise<boolean> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.logsRevealDir, 'logs') as Promise<boolean>;
+    },
+    revealDiagnosticsDir(): Promise<boolean> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.logsRevealDir,
+        'diagnostics',
+      ) as Promise<boolean>;
     },
   }),
   tuio: Object.freeze({

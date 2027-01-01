@@ -30,6 +30,10 @@ import {
   type CrashLogger,
 } from './crash.js';
 import {
+  createElectronLogManager,
+  type ElectronLogManager,
+} from './logging.js';
+import {
   mountBroughtProtocol,
   normalizeScheme,
   registerBroughtScheme,
@@ -71,6 +75,15 @@ export {
   type CrashLogger,
   type CrashLoggerOptions,
 } from './crash.js';
+export {
+  createElectronLogManager,
+  createRotatingLineFileLogWriter,
+  sanitizeSingleLogLine,
+  type ElectronLogManager,
+  type ElectronLogManagerOptions,
+  type RotatingLineFileLogWriter,
+  type RotatingLineFileLogWriterOptions,
+} from './logging.js';
 export {
   extractSchemeHostname,
   getMimeTypeForPath,
@@ -722,6 +735,7 @@ export function createBroughtDesktopApp(
   let cursorVisible = !desktop.hideCursor;
   let cursorCssKey: string | null = null;
   let crashLogger: CrashLogger | null = null;
+  let logManager: ElectronLogManager | null = null;
   let storageManager: UserDataStorageManager | null = null;
   let activeSmokeErrors: string[] | null = null;
   let windowStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -749,6 +763,20 @@ export function createBroughtDesktopApp(
       });
     }
     return crashLogger;
+  };
+
+  const getLogManager = (): ElectronLogManager => {
+    if (logManager === null) {
+      logManager = createElectronLogManager(getUserDataDir(), {
+        engineMaxLines: config.logging?.maxFileLines,
+        crashMaxLines: config.logging?.crashLogMaxLines,
+        openDir: async (dirPath) => {
+          const result = await shell.openPath(dirPath);
+          return result === '';
+        },
+      });
+    }
+    return logManager;
   };
 
   const getStorageManager = (): UserDataStorageManager => {
@@ -1126,10 +1154,17 @@ export function createBroughtDesktopApp(
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.getDisplays);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.moveToDisplay);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageRead);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageReadWithMeta);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageReadBackup);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageWrite);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageRemove);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageList);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageRevealDir);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.logsAppend);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.logsFlush);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.logsReadTail);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.logsWriteDiagnosticBundle);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.logsRevealDir);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.tuioGetStatus);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.hubInvoke);
     ipcMain.removeAllListeners(BROUGHT_IPC_CHANNELS.hubSend);
@@ -1195,6 +1230,22 @@ export function createBroughtDesktopApp(
       return getStorageManager().read(key);
     });
 
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.storageReadWithMeta, async (event, key: unknown) => {
+      ensureSender(event.sender);
+      if (typeof key !== 'string') {
+        throw new Error('Storage key must be a string.');
+      }
+      return getStorageManager().readWithMeta(key);
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.storageReadBackup, async (event, key: unknown) => {
+      ensureSender(event.sender);
+      if (typeof key !== 'string') {
+        throw new Error('Storage key must be a string.');
+      }
+      return getStorageManager().readBackup(key);
+    });
+
     ipcMain.handle(BROUGHT_IPC_CHANNELS.storageWrite, async (event, key: unknown, data: unknown) => {
       ensureSender(event.sender);
       if (typeof key !== 'string') {
@@ -1225,6 +1276,50 @@ export function createBroughtDesktopApp(
     ipcMain.handle(BROUGHT_IPC_CHANNELS.storageRevealDir, async (event) => {
       ensureSender(event.sender);
       return getStorageManager().revealDir();
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.logsAppend, async (event, entries: unknown) => {
+      ensureSender(event.sender);
+      if (!Array.isArray(entries)) {
+        throw new Error('Log entries must be an array.');
+      }
+      await getLogManager().append(entries);
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.logsFlush, async (event) => {
+      ensureSender(event.sender);
+      await getLogManager().flush();
+    });
+
+    ipcMain.handle(
+      BROUGHT_IPC_CHANNELS.logsReadTail,
+      async (event, fileName: unknown, maxLines: unknown) => {
+        ensureSender(event.sender);
+        if (typeof fileName !== 'string') {
+          throw new Error('Log fileName must be a string.');
+        }
+        const limit = typeof maxLines === 'number' && Number.isFinite(maxLines) ? maxLines : 400;
+        return getLogManager().readTail(fileName, limit);
+      },
+    );
+
+    ipcMain.handle(
+      BROUGHT_IPC_CHANNELS.logsWriteDiagnosticBundle,
+      async (event, fileName: unknown, jsonContent: unknown) => {
+        ensureSender(event.sender);
+        if (typeof fileName !== 'string') {
+          throw new Error('Diagnostic bundle fileName must be a string.');
+        }
+        if (typeof jsonContent !== 'string') {
+          throw new Error('Diagnostic bundle content must be a UTF-8 string.');
+        }
+        return getLogManager().writeDiagnosticBundle(fileName, jsonContent);
+      },
+    );
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.logsRevealDir, async (event, kind: unknown) => {
+      ensureSender(event.sender);
+      return getLogManager().revealDir(kind === 'diagnostics' ? 'diagnostics' : 'logs');
     });
 
     ipcMain.handle(BROUGHT_IPC_CHANNELS.tuioGetStatus, (event) => {
@@ -1723,6 +1818,8 @@ export function createBroughtDesktopApp(
     process.off('unhandledRejection', onUnhandledRejection);
     void stopTuioServices();
     void opts.onWillQuit?.(lifecycleContext);
+    // Stop and flush rotating file logs LAST (Bring Engine shutdown discipline).
+    logManager?.dispose();
   });
 
   const ready = app.whenReady().then(async () => {

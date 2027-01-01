@@ -63,10 +63,16 @@ const REQUIRED_HEADLESS_PACKAGES = [
   'brought/render',
   'brought/audio',
   'brought/electron',
+  'brought/logging',
+  'brought/save',
+  'brought/liveops',
   'pixi.js',
   '@pixi/3d',
   '@pixi/sound',
 ] as const;
+
+const VALID_LOG_LEVELS = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'none']);
+const VALID_SAVE_COMPRESSIONS = new Set(['none', 'gzip', 'deflate']);
 
 const RITMO_PLUGIN_PACKAGE = '@typeonce/oxlint-plugin-ritmo';
 
@@ -1022,6 +1028,71 @@ function checkBroughtConfig(projectDir: string): DoctorCheckResult {
         if (!/^[a-z][a-z0-9+.-]*$/.test(cleaned)) {
           errors.push(`invalid desktop.scheme ${JSON.stringify(scheme)}`);
         }
+      }
+    }
+  }
+
+  if (parsed.logging !== undefined) {
+    if (!isRecord(parsed.logging)) {
+      errors.push('"logging" must be an object');
+    } else {
+      if (
+        parsed.logging.level !== undefined &&
+        (typeof parsed.logging.level !== 'string' || !VALID_LOG_LEVELS.has(parsed.logging.level))
+      ) {
+        errors.push(`invalid logging.level ${JSON.stringify(parsed.logging.level)}`);
+      }
+      for (const intKey of ['maxEntries', 'maxFileLines', 'crashLogMaxLines'] as const) {
+        const v = parsed.logging[intKey];
+        if (v !== undefined && (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0)) {
+          errors.push(`"logging.${intKey}" must be a positive integer`);
+        }
+      }
+    }
+  }
+
+  if (parsed.save !== undefined) {
+    if (!isRecord(parsed.save)) {
+      errors.push('"save" must be an object');
+    } else {
+      if (
+        parsed.save.defaultCompression !== undefined &&
+        (typeof parsed.save.defaultCompression !== 'string' ||
+          !VALID_SAVE_COMPRESSIONS.has(parsed.save.defaultCompression))
+      ) {
+        errors.push(
+          `invalid save.defaultCompression ${JSON.stringify(parsed.save.defaultCompression)}`,
+        );
+      }
+      if (
+        parsed.save.maxUncompressedBytes !== undefined &&
+        (typeof parsed.save.maxUncompressedBytes !== 'number' ||
+          !Number.isSafeInteger(parsed.save.maxUncompressedBytes) ||
+          parsed.save.maxUncompressedBytes < 1024)
+      ) {
+        errors.push('"save.maxUncompressedBytes" must be an integer >= 1024');
+      }
+    }
+  }
+
+  if (parsed.liveops !== undefined) {
+    if (!isRecord(parsed.liveops)) {
+      errors.push('"liveops" must be an object');
+    } else {
+      if (
+        parsed.liveops.storageKey !== undefined &&
+        (typeof parsed.liveops.storageKey !== 'string' ||
+          parsed.liveops.storageKey.trim().length === 0)
+      ) {
+        errors.push('"liveops.storageKey" must be a non-empty string');
+      }
+      if (
+        parsed.liveops.syncIntervalMs !== undefined &&
+        (typeof parsed.liveops.syncIntervalMs !== 'number' ||
+          !Number.isSafeInteger(parsed.liveops.syncIntervalMs) ||
+          parsed.liveops.syncIntervalMs < 1000)
+      ) {
+        errors.push('"liveops.syncIntervalMs" must be an integer >= 1000');
       }
     }
   }

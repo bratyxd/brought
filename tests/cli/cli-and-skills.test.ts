@@ -158,6 +158,9 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
         'brought/render',
         'brought/audio',
         'brought/electron',
+        'brought/logging',
+        'brought/save',
+        'brought/liveops',
         'pixi.js',
         '@pixi/3d',
         '@pixi/sound',
@@ -179,10 +182,16 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
         physics: true,
         audio: true,
         netcode: true,
+        liveops: true,
       });
 
       expect(result.template).toBe(template);
-      expect(result.features).toEqual({ physics: true, audio: true, netcode: true });
+      expect(result.features).toEqual({
+        physics: true,
+        audio: true,
+        netcode: true,
+        liveops: true,
+      });
       expect(existsSync(path.join(projectDir, 'pnpm-workspace.yaml'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'brought.config.json'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'electron-builder.yml'))).toBe(true);
@@ -192,6 +201,8 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
       expect(existsSync(path.join(projectDir, 'src', 'view', 'audio.ts'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'src', 'sim', 'physics.ts'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'src', 'sim', 'netcode.ts'))).toBe(true);
+      expect(existsSync(path.join(projectDir, 'src', 'meta', 'liveops.ts'))).toBe(true);
+      expect(existsSync(path.join(projectDir, 'tests', 'liveops.test.ts'))).toBe(true);
 
       const pkg = JSON.parse(readFileSync(path.join(projectDir, 'package.json'), 'utf8')) as {
         scripts: Record<string, string>;
@@ -210,6 +221,16 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
       expect(mainSrc).toContain('import.meta.hot.dispose');
       expect(mainSrc).toContain('frame.alpha');
       expect(mainSrc).toContain('config.targetFps');
+      expect(mainSrc).toContain('createBroughtLogger');
+      expect(mainSrc).toContain('createUnifiedSaveSystem');
+      expect(mainSrc).toContain('exportDiagnosticBundle');
+      expect(mainSrc).toContain('createGameLiveOps');
+
+      const agentsMd = readFileSync(path.join(projectDir, 'AGENTS.md'), 'utf8');
+      expect(agentsMd).toContain('brought/logging');
+      expect(agentsMd).toContain('brought/save');
+      expect(agentsMd).toContain('brought/liveops');
+      expect(agentsMd).toContain('exportDiagnosticBundle');
 
       const renderSrc = readFileSync(path.join(projectDir, 'src', 'view', 'render.ts'), 'utf8');
       expect(renderSrc).toContain('RenderSync.system');

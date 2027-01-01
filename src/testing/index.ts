@@ -36,6 +36,20 @@ export {
   Verify,
 };
 
+// ── Headless Spies & In-Memory Test Adapters ────────────────────────────
+
+export {
+  createNoopAudioService,
+  createNoopProceduralSfx,
+  createRecordingAudioService,
+  type RecordedAudioCall,
+  type RecordingAudioService,
+} from '../core/runtime';
+
+export { createMemorySaveStore } from '../core/persistence';
+
+export { createNoopLogger } from '../logging/sim-bridge';
+
 // ── Headless Deterministic Simulation Helpers ───────────────────────────
 
 /** Minimal structural runtime contract accepted by {@link stepFixedTicks}. */

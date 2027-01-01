@@ -169,6 +169,48 @@
         "base": { "type": "string", "default": "./" },
         "outDir": { "type": "string", "default": "dist-web" }
       }
+    },
+    "logging": {
+      "type": "object",
+      "description": "Unified logging defaults for brought/logging and Electron rotating file logs.",
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": ["trace", "debug", "info", "warn", "error", "fatal", "none"],
+          "default": "info"
+        },
+        "maxEntries": { "type": "integer", "minimum": 1, "default": 2000 },
+        "maxFileLines": { "type": "integer", "minimum": 100, "default": 10000 },
+        "crashLogMaxLines": { "type": "integer", "minimum": 100, "default": 2000 },
+        "redact": { "type": "boolean", "default": true }
+      }
+    },
+    "save": {
+      "type": "object",
+      "description": "Unified 3-lane save defaults for brought/save.",
+      "additionalProperties": false,
+      "properties": {
+        "namespace": { "type": "string", "minLength": 1 },
+        "defaultCompression": {
+          "type": "string",
+          "enum": ["none", "gzip", "deflate"],
+          "default": "gzip"
+        },
+        "maxUncompressedBytes": { "type": "integer", "minimum": 1024, "default": 16777216 },
+        "backupOnWrite": { "type": "boolean", "default": true }
+      }
+    },
+    "liveops": {
+      "type": "object",
+      "description": "OOP LiveOps / Meta layer defaults for brought/liveops.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "storageKey": { "type": "string", "minLength": 1, "default": "liveops-state" },
+        "remoteConfigUrl": { "type": "string", "format": "uri" },
+        "syncIntervalMs": { "type": "integer", "minimum": 1000 }
+      }
     }
   }
 }

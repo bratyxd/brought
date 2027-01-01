@@ -22,6 +22,8 @@ export interface CreateGameOptions {
   readonly audio?: boolean;
   /** Include starter `@typeonce/ritmo-netcode` rollback setup & `assertRollbackDeterminism` test. */
   readonly netcode?: boolean;
+  /** Include starter OOP LiveOps meta layer (`src/meta/liveops.ts`) & `FakeLiveOpsClock` test. */
+  readonly liveops?: boolean;
 }
 
 export interface CreateGameResult {
@@ -33,6 +35,7 @@ export interface CreateGameResult {
     readonly physics: boolean;
     readonly audio: boolean;
     readonly netcode: boolean;
+    readonly liveops: boolean;
   };
   readonly files: readonly string[];
 }
@@ -84,6 +87,9 @@ export function buildOxlintConfig(): Record<string, unknown> {
                 'brought/render',
                 'brought/audio',
                 'brought/electron',
+                'brought/logging',
+                'brought/save',
+                'brought/liveops',
                 'pixi.js',
                 '@pixi/3d',
                 '@pixi/sound',
@@ -194,7 +200,11 @@ function buildTsConfig(): Record<string, unknown> {
   };
 }
 
-function buildBroughtConfig(slug: string, title: string): Record<string, unknown> {
+function buildBroughtConfig(
+  slug: string,
+  title: string,
+  liveops: boolean,
+): Record<string, unknown> {
   return {
     $schema: './node_modules/brought/brought.config.schema.json',
     id: slug,
@@ -235,6 +245,26 @@ function buildBroughtConfig(slug: string, title: string): Record<string, unknown
       base: './',
       outDir: 'dist-web',
     },
+    logging: {
+      level: 'info',
+      maxEntries: 2000,
+      maxFileLines: 10000,
+      crashLogMaxLines: 2000,
+      redact: true,
+    },
+    save: {
+      namespace: slug,
+      defaultCompression: 'gzip',
+      backupOnWrite: true,
+    },
+    ...(liveops
+      ? {
+          liveops: {
+            enabled: true,
+            storageKey: 'liveops-profile',
+          },
+        }
+      : {}),
   };
 }
 
@@ -1311,7 +1341,135 @@ export const lintTarget = async () => {
 `;
 }
 
-function buildMainEntry(template: BroughtTemplate, hasAudioModule: boolean): string {
+function buildOptionalMetaLiveOps(): string {
+  return `import { z } from 'brought/core';
+import {
+  createLiveOpsHub,
+  type LiveOpsClock,
+  type LiveOpsHub,
+  type LiveOpsLoggerLike,
+  type LiveOpsPersistenceInput,
+} from 'brought/liveops';
+
+export const gameRemoteConfigSchema = z.object({
+  xpMultiplier: z.number().min(0.5).max(10),
+  dailyBonusCoins: z.int().min(0),
+});
+
+export type GameRemoteConfig = z.infer<typeof gameRemoteConfigSchema>;
+
+export interface CreateGameLiveOpsOptions {
+  readonly persistence?: LiveOpsPersistenceInput;
+  readonly logger?: LiveOpsLoggerLike;
+  readonly clock?: LiveOpsClock;
+}
+
+/**
+ * Traditional OOP LiveOps & Meta layer sitting ABOVE deterministic \`src/sim/\`.
+ *
+ * Cross the simulation boundary ONLY via \`hub.simBridge.prepareRun()\` (frozen plain
+ * \`RunLaunchContext\` in) and \`hub.simBridge.commitRunOutcome()\` (pure \`RunOutcome\`
+ * read via a Ritmo \`Game.Inspector\` out).
+ */
+export function createGameLiveOps(
+  options: CreateGameLiveOpsOptions = {},
+): LiveOpsHub<GameRemoteConfig> {
+  return createLiveOpsHub<GameRemoteConfig>({
+    clock: options.clock,
+    logger: options.logger,
+    persistence: options.persistence,
+    persistenceSlotId: 'liveops-profile',
+    profile: {
+      displayName: 'Player',
+    },
+    economy: {
+      currencies: [{ id: 'coins', name: 'Coins', initialBalance: 0 }],
+    },
+    inventory: {
+      catalog: [
+        {
+          id: 'starter-charm',
+          name: 'Starter Charm',
+          category: 'trinket',
+          stackable: false,
+          maxStack: 1,
+          equipSlot: 'trinket',
+        },
+      ],
+    },
+    remoteConfig: {
+      schema: gameRemoteConfigSchema,
+      defaults: {
+        xpMultiplier: 1,
+        dailyBonusCoins: 50,
+      },
+    },
+  });
+}
+`;
+}
+
+function buildOptionalLiveOpsTest(): string {
+  return `import { FakeLiveOpsClock } from 'brought/liveops';
+import { createMemoryBackupStore, createUnifiedSaveSystem } from 'brought/save';
+import { describe, expect, it } from 'vitest';
+import { createGameLiveOps } from '../src/meta/liveops.ts';
+
+describe('LiveOps meta layer (src/meta/liveops.ts)', () => {
+  it('prepares a frozen RunLaunchContext, commits RunOutcome idempotently, and persists via brought/save', async () => {
+    const clock = new FakeLiveOpsClock('2027-01-01T00:00:00.000Z');
+    const saveSystem = createUnifiedSaveSystem({
+      store: createMemoryBackupStore(),
+    });
+    const hub = createGameLiveOps({ clock, persistence: saveSystem });
+
+    const launch = hub.simBridge.prepareRun({ runId: 'run-001', seed: 42 });
+    expect(Object.isFrozen(launch)).toBe(true);
+    expect(launch.configValues.xpMultiplier).toBe(1);
+
+    const receipt = await hub.simBridge.commitRunOutcome({
+      runId: launch.runId,
+      completed: true,
+      durationTicks: 180,
+      score: 1200,
+      xpEarned: 50,
+      currencyDeltas: { coins: 75 },
+      itemGrants: [{ itemId: 'starter-charm', quantity: 1 }],
+    });
+    expect(receipt.alreadyCommitted).toBe(false);
+    expect(hub.economy.getBalance('coins')).toBe(75);
+    expect(hub.inventory.getCount('starter-charm')).toBe(1);
+
+    // Duplicate commit with the same runId is idempotent.
+    const duplicate = await hub.simBridge.commitRunOutcome({
+      runId: launch.runId,
+      completed: true,
+      durationTicks: 180,
+      score: 1200,
+      xpEarned: 50,
+      currencyDeltas: { coins: 75 },
+    });
+    expect(duplicate.alreadyCommitted).toBe(true);
+    expect(hub.economy.getBalance('coins')).toBe(75);
+
+    // Reloading into a fresh hub restores persisted LiveOps state cleanly.
+    const reloaded = createGameLiveOps({ clock, persistence: saveSystem });
+    const loaded = await reloaded.load();
+    expect(loaded.loaded).toBe(true);
+    expect(reloaded.economy.getBalance('coins')).toBe(75);
+
+    hub.dispose();
+    reloaded.dispose();
+  });
+});
+`;
+}
+
+function buildMainEntry(
+  template: BroughtTemplate,
+  hasAudioModule: boolean,
+  hasLiveOps: boolean,
+): string {
   const has2D = template === '2d' || template === 'mixed';
   const has3D = template === '3d' || template === 'mixed';
 
@@ -1346,10 +1504,21 @@ function buildMainEntry(template: BroughtTemplate, hasAudioModule: boolean): str
   FixedLoop,
   Inspector,
   Keyboard,
+  Snapshot,
   type BroughtGameConfig,
 } from 'brought/core';
 ${audioImport}
-import gameConfigJson from '../brought.config.json';
+import {
+  createBroughtLogger,
+  createConsoleSink,
+  createDesktopIpcSink,
+  exportDiagnosticBundle,
+  formatDiagnosticSummaryText,
+  installGlobalErrorCapture,
+  saveDiagnosticBundleToDesktop,
+} from 'brought/logging';
+import { createAutoSaveStore, createUnifiedSaveSystem } from 'brought/save';
+${hasLiveOps ? `import { createGameLiveOps } from './meta/liveops.ts';\n` : ''}import gameConfigJson from '../brought.config.json';
 import {
   Audio,
   bindGame,
@@ -1372,6 +1541,40 @@ async function bootstrap(): Promise<void> {
   }
 
   const config = defineGameConfig(gameConfigJson as unknown as BroughtGameConfig);
+
+  // 1. Unified structured logger + global error capture + 3-lane crash-safe save system.
+  const logger = createBroughtLogger({
+    level: import.meta.env.DEV ? 'debug' : (config.logging?.level ?? 'info'),
+    category: config.id,
+    maxEntries: config.logging?.maxEntries ?? 2000,
+    redact: config.logging?.redact ?? true,
+    sinks: [
+      createConsoleSink({ minLevel: import.meta.env.DEV ? 'debug' : 'warn' }),
+      createDesktopIpcSink(),
+    ],
+  });
+  const uninstallGlobalErrors = installGlobalErrorCapture(logger);
+
+  const saveStore = createAutoSaveStore({
+    namespace: config.save?.namespace ?? config.id,
+  });
+  const saveSystem = createUnifiedSaveSystem({
+    store: saveStore,
+    logger: logger.child('save'),
+    defaultCompression: config.save?.defaultCompression ?? 'gzip',
+    createBackupByDefault: config.save?.backupOnWrite ?? true,
+  });
+${
+  hasLiveOps
+    ? `
+  const liveops = createGameLiveOps({
+    persistence: saveSystem,
+    logger: logger.child('liveops'),
+  });
+  await liveops.load();
+`
+    : ''
+}
   const clock = createGameClock(config.targetFps);
   const Game = bindGame(clock);
   const { setup, update, InspectViewState } = createGameSystems(Game, clock);
@@ -1396,20 +1599,63 @@ ${audioInit}
       : undefined,
   });
   if (!made.ok) {
+    logger.fatal('Failed to create Brought ECS runtime');
     throw new Error('Failed to create Brought ECS runtime');
   }
   const runtime = made.value;
 
   const initialized = runtime.tick(setup);
   if (!initialized.ok) {
+    logger.fatal('Failed to run setup schedule');
     throw new Error('Failed to run setup schedule');
   }
+
+  logger.info('Game booted', {
+    backend: view.backend,
+    targetFps: config.targetFps,
+    saveBackend: saveStore.backend,
+  });
+
+  // Wire into in-game "Report Bug / Copy Diagnostics" UI for troubleshooting player feedback.
+  const exportPlayerFeedbackBundle = async (userNote?: string) => {
+    const state = Inspector.run(runtime, InspectViewState);
+    const checksum = Snapshot.checksum(runtime);
+    const bundle = await exportDiagnosticBundle({
+      game: {
+        id: config.id,
+        name: config.name,
+        version: config.version,
+        targetFps: config.targetFps,
+      },
+      logger,
+      renderer: { backend: view.backend },
+      simulation: {
+        tickStep: state.ticks,
+        hz: config.targetFps,
+        worldChecksum: checksum.ok ? checksum.value : undefined,
+      },
+      saves: await saveSystem.getDiagnosticSummary(),
+      ${hasLiveOps ? 'liveops: liveops.getDiagnosticSummary(),' : ''}
+      userNote,
+    });
+    const summaryText = formatDiagnosticSummaryText(bundle);
+    const desktopResult = await saveDiagnosticBundleToDesktop(bundle, undefined, {
+      reveal: false,
+    });
+    return { bundle, summaryText, desktopResult };
+  };
+
+  (
+    globalThis as {
+      __broughtExportDiagnostics?: typeof exportPlayerFeedbackBundle;
+    }
+  ).__broughtExportDiagnostics = exportPlayerFeedbackBundle;
 
   const renderFrame = (alpha: number): void => {
     view.prepareFrame(alpha);
     const rendered = runtime.tick(renderSchedule);
     if (!rendered.ok) {
-      console.error('Render schedule failed:', rendered.error);
+      logger.error('Render schedule failed', { error: String(rendered.error) });
     }
     const state = Inspector.run(runtime, InspectViewState);
     view.present(state.ticks);
@@ -1427,10 +1673,11 @@ ${audioInit}
       renderFrame(frame.alpha);
     },
     onFailure: (failure) => {
-      console.error('Simulation tick failed:', failure);
+      logger.error('Simulation tick failed', { error: String(failure) });
     },
   });
   if (!started.ok) {
+    logger.fatal('Failed to start Brought fixed-step loop');
     throw new Error('Failed to start Brought fixed-step loop');
   }
   const loop = started.value;
@@ -1446,6 +1693,9 @@ ${audioInit}
     controls.dispose();
 ${audioDispose}
     view.dispose();
+    ${hasLiveOps ? 'liveops.dispose();\n    ' : ''}saveStore.dispose?.();
+    uninstallGlobalErrors();
+    void logger.dispose();
   };
 
   activeCleanup = cleanup;
@@ -1691,16 +1941,22 @@ function buildIndexHtml(title: string): string {
 `;
 }
 
-function buildReadme(title: string, template: BroughtTemplate): string {
+function buildReadme(
+  title: string,
+  template: BroughtTemplate,
+  hasLiveOps: boolean,
+): string {
   return `# ${title}
 
 Deterministic ${template === 'mixed' ? '2D + 3D' : template.toUpperCase()} ECS game built with **Brought** (\`@typeonce/ritmo\` + \`pixi.js\` v8 + \`@pixi/3d\` WebGPU-first + Vite 8 + Electron 45).
 
-## Architecture & Headless Simulation Testing
+## Architecture & Core Systems
 
-- **\`src/sim/\`**: 100% headless deterministic Ritmo ECS simulation (\`createBroughtClock\` driven by \`brought.config.json\` \`targetFps\`, \`createTransform2DFragment\` / \`createTransform3DFragment\`, \`Controls\` / \`InputCapture\`, event-driven \`AudioService\`, and Rapier \`-compat\` physics — zero PixiJS, DOM, or GPU imports).
+- **\`src/sim/\`**: 100% headless deterministic Ritmo ECS simulation (\`createBroughtClock\` driven by \`brought.config.json\` \`targetFps\`, \`createTransform2DFragment\` / \`createTransform3DFragment\`, \`Controls\` / \`InputCapture\`, event-driven \`AudioService\`, \`SimLogEventSchema\`, and optional Rapier \`-compat\` physics — zero PixiJS, DOM, GPU, logging-sink, save-I/O, or LiveOps imports).
 - **\`src/view/\`**: WebGPU-first PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\` presentation using \`RenderSync.system\`, \`RenderSync.interpolate\`, \`PixiNodeRegistry\` / \`Pixi3DNodeRegistry\`, and \`FixedLoop\` \`alpha\` interpolation with Vite HMR teardown.
-- **\`tests/\` (Headless Regression Tests)**: Because \`src/sim/\` and \`src/view/\` are strictly split, AI agents and developers **can and should write or update headless Vitest tests** under \`tests/\` (using \`brought/testing\`: \`verifyDeterminism\`, \`assertSnapshotRoundTrip\`, \`stepFixedTicks\`, plus scripted inputs) whenever adding/changing mechanics, fixing bugs, or refactoring — catching gameplay, physics, save/restore, and determinism regressions immediately via \`pnpm run check\` without needing a browser or GPU.
+- **Unified Logging & Player-Feedback Diagnostics (\`brought/logging\`)**: \`src/main.ts\` wires \`createBroughtLogger\`, \`installGlobalErrorCapture\`, desktop rotating file logs (\`userData/logs/engine.log\`), and privacy-redacted \`exportDiagnosticBundle\` for troubleshooting player bug reports.
+- **Unified 3-Lane Saving (\`brought/save\`)**: \`src/main.ts\` wires \`createAutoSaveStore\` + \`createUnifiedSaveSystem\` (Raw JSON settings, CRC32+gzip envelopes, and BSAV chunked saves with atomic \`.bak\` corruption recovery — never use raw \`localStorage\` for game saves).
+${hasLiveOps ? '- **OOP LiveOps / Meta Layer (`src/meta/liveops.ts`, `brought/liveops`)**: Profile, inventory, safe-integer economy, live events, quests, and remote config sitting above `src/sim/`, crossing the boundary exclusively via `LiveOpsSimBridge` (`prepareRun` / `commitRunOutcome`).\n' : ''}- **\`tests/\` (Headless Regression Tests)**: Because \`src/sim/\` and \`src/view/\` are strictly split, AI agents and developers **can and should write or update headless Vitest tests** under \`tests/\` (using \`brought/testing\`: \`verifyDeterminism\`, \`assertSnapshotRoundTrip\`, \`stepFixedTicks\`, scripted inputs, and \`FakeLiveOpsClock\`) whenever adding/changing mechanics, fixing bugs, or refactoring — catching regressions immediately via \`pnpm run check\`.
 
 ## Quickstart
 
@@ -1730,38 +1986,43 @@ Read [\`AGENTS.md\`](./AGENTS.md) before modifying any code.
 `;
 }
 
-function buildAgentsMd(title: string): string {
+function buildAgentsMd(title: string, hasLiveOps: boolean): string {
   return `# ${title} — AI Agent Guide
 
-> **MANDATORY RULE FOR ALL AI AGENTS**: Before designing or implementing any game feature, mechanic, rendering effect, or audio change, you MUST read and follow the official linked agent skills in \`.agents/skills/\` (auto-linked via \`pnpm run sync-skills\`):
+> **MANDATORY RULE FOR ALL AI AGENTS**: Before designing or implementing any game feature, mechanic, rendering effect, save flow, LiveOps feature, or audio change, you MUST read and follow the official linked agent skills in \`.agents/skills/\` (auto-linked via \`pnpm run sync-skills\`):
 > 1. **Brought Engine**: \`.agents/skills/brought/SKILL.md\` and \`node_modules/brought/AGENTS.md\`
 > 2. **Ritmo ECS**: \`node_modules/@typeonce/ritmo/SETUP.md\` and \`.agents/skills/ritmo/SKILL.md\` (plus sibling \`ritmo-*\` skills)
 > 3. **PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\`**: \`.agents/skills/pixijs/SKILL.md\`, \`.agents/skills/pixijs-3d/SKILL.md\`, and \`.agents/skills/pixijs-sound/SKILL.md\`
 
 ## Non-Negotiable Architecture Rules
 
-1. **Strict ECS Simulation vs. View Split**
+1. **Strict 3-Layer Split (\`src/meta/\` -> \`src/sim/\` <- \`src/view/\`)**
    - Put ALL deterministic gameplay state, components, resources, events, and fixed-step systems inside \`src/sim/\`.
-   - \`src/sim/\` MUST remain 100% headless (NEVER import \`brought/render\`, \`brought/audio\`, \`brought/electron\`, \`pixi.js\`, \`@pixi/3d\`, \`@pixi/sound\`, or DOM globals).
-   - Use Ritmo \`Clock\` (never \`Date.now\` or float \`dt\` timers), \`Ops\` (never \`Math.sin\`/\`cos\`/\`**\`), \`Random\` (never \`Math.random\`), and Zod 4 schemas.
+   - \`src/sim/\` MUST remain 100% headless (NEVER import \`brought/render\`, \`brought/audio\`, \`brought/electron\`, \`brought/logging\`, \`brought/save\`, \`brought/liveops\`, \`pixi.js\`, \`@pixi/3d\`, \`@pixi/sound\`, or DOM/storage globals).
+   - Use Ritmo \`Clock\` (never \`Date.now\` or float \`dt\` timers), \`Ops\` + unified \`brought/core\` math (\`Vec2\`/\`Vec3\`/\`Quat\`/\`Box2\`/\`Box3\`, never \`Math.sin\`/\`cos\`/\`**\`), \`Random\` (never \`Math.random\`), and Zod 4 schemas.
    - Put ALL PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\` code strictly inside \`src/view/\`.
+   - Put OOP meta-progression, inventory, economy, live events, and remote config strictly inside \`src/meta/\` using \`brought/liveops\`, crossing into \`src/sim/\` ONLY via \`LiveOpsSimBridge\` (\`prepareRun\` / \`commitRunOutcome\`).
 
-2. **Headless Simulation Regression Tests (Write on Every Mechanic, Refactor & Bug Fix)**
+2. **Unified Logging, Saving & Diagnostic Bundles (MANDATORY)**
+   - **Logging (\`brought/logging\`)**: Always use \`createBroughtLogger\` (never raw \`console.log\` spam in hot loops). Log meaningful lifecycle/error milestones with structured data and wire \`exportDiagnosticBundle\` into in-game bug-report/support UI so player feedback includes privacy-redacted logs, renderer/GPU info, save stats, and simulation checksums. Emit sim-side milestones ONLY as \`SimLogEvent\` (\`SimLogEventSchema\` from \`brought/core\`) and drain in host/view via \`drainSimLogEvents\`.
+   - **Saving (\`brought/save\`)**: Always persist settings, profiles, and snapshots via \`createAutoSaveStore\` + \`createUnifiedSaveSystem\` / \`createGameSaveCoordinator\` (3-lane Raw / CRC32+gzip Envelope / BSAV Chunked with atomic \`.bak\` corruption recovery). **NEVER** write game saves directly to raw \`localStorage\`.
+   - **LiveOps (\`brought/liveops\`)**: ${hasLiveOps ? 'Extend `src/meta/liveops.ts` (`LiveOpsHub`) and test time-bounded events/quests deterministically with `FakeLiveOpsClock`.' : 'When adding profile/inventory/economy/events/quests/remote-config features, add `src/meta/liveops.ts` using `brought/liveops` (`LiveOpsHub` + `LiveOpsSimBridge` + `FakeLiveOpsClock`).'}
+
+3. **Headless Simulation Regression Tests (Write on Every Mechanic, Refactor & Bug Fix)**
    - Because \`src/sim/\` and \`src/view/\` are strictly split with zero browser or GPU dependencies, **always write or update headless Vitest tests under \`tests/\`** whenever adding/changing mechanics, refactoring simulation systems, or fixing bugs.
-   - Use \`brought/testing\` (\`verifyDeterminism\`, \`assertSnapshotRoundTrip\`, \`stepFixedTicks\`) with scripted inputs (and \`createNoopAudioService()\` from \`brought/core\` when testing audio events) to verify mechanics, physics, save/restore round-trips, and determinism — catching regressions immediately in Node without needing a browser or GPU.
+   - Use \`brought/testing\` (\`verifyDeterminism\`, \`assertSnapshotRoundTrip\`, \`stepFixedTicks\`, \`createRecordingAudioService\`, \`createMemorySaveStore\`, \`createNoopLogger\`) with scripted inputs to catch regressions immediately in Node without needing a browser or GPU.
 
-3. **WebGPU Top Priority & Desktop Defaults**
+4. **WebGPU Top Priority & Desktop Defaults**
    - WebGPU is top priority everywhere (\`preference: ['webgpu', 'webgl']\`, never \`'canvas'\`).
-   - Electron desktop always enables WebGPU out of the box with secure \`brought://\` serving and borderless fullscreen by default (\`F11\` toggles 1280×720 windowed mode).
-   - Mount 3D nodes under \`renderer.world3d\` (never clear/hide \`view3d.root\`) and mount 2D HUD under \`renderer.hudLayer\` after \`view3d\`.
-   - Use \`BitmapText\` for per-frame counters and pass \`autoUpdate: false\` on animated Pixi/\`@pixi/3d\` actors.
+   - Electron desktop always enables WebGPU out of the box with secure \`brought://\` serving, borderless fullscreen by default (\`F11\` toggles 1280×720 windowed mode), and VSync on by default.
+   - Mount 3D nodes under \`renderer.world3d\` (never clear/hide \`view3d.root\`), mount 2D HUD under \`renderer.hudLayer\` after \`view3d\`, use \`BitmapText\` for per-frame counters, and pass \`autoUpdate: false\` on animated Pixi/\`@pixi/3d\` actors.
 
-4. **Verification Gate (Run After Every Change)**
+5. **Verification Gate (Run After Every Change)**
    \`\`\`sh
    pnpm run sync-skills
    pnpm run check
    \`\`\`
-   \`pnpm run check\` enforces \`tsc --noEmit\`, flat \`.oxlintrc.json\` (all 22 \`ritmo/*\` rules), \`ritmo-devtools lint src/lint.ts\`, and headless Vitest simulation & determinism tests (\`tests/\`).
+   \`pnpm run check\` enforces \`tsc --noEmit\`, flat \`.oxlintrc.json\` (all 22 \`ritmo/*\` rules), \`ritmo-devtools lint src/lint.ts\`, and headless Vitest tests (\`tests/\`).
 `;
 }
 
@@ -1784,6 +2045,7 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
     physics: options.physics === true,
     audio: options.audio === true,
     netcode: options.netcode === true,
+    liveops: options.liveops === true,
   };
 
   if (existsSync(path.join(projectDir, 'package.json')) && !options.force) {
@@ -1822,7 +2084,7 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
   writeProjectFile(
     projectDir,
     'brought.config.json',
-    `${JSON.stringify(buildBroughtConfig(slug, title), null, 2)}\n`,
+    `${JSON.stringify(buildBroughtConfig(slug, title, features.liveops), null, 2)}\n`,
     files,
   );
   writeProjectFile(
@@ -1869,9 +2131,18 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
   if (features.audio) {
     writeProjectFile(projectDir, 'src/view/audio.ts', buildOptionalViewAudio(), files);
   }
+  if (features.liveops) {
+    writeProjectFile(projectDir, 'src/meta/liveops.ts', buildOptionalMetaLiveOps(), files);
+    writeProjectFile(projectDir, 'tests/liveops.test.ts', buildOptionalLiveOpsTest(), files);
+  }
   writeProjectFile(projectDir, 'src/view/index.ts', buildViewIndex(template, title), files);
   writeProjectFile(projectDir, 'src/lint.ts', buildLintEntry(), files);
-  writeProjectFile(projectDir, 'src/main.ts', buildMainEntry(template, features.audio), files);
+  writeProjectFile(
+    projectDir,
+    'src/main.ts',
+    buildMainEntry(template, features.audio, features.liveops),
+    files,
+  );
   writeProjectFile(projectDir, 'tests/sim.test.ts', buildSimTest(template, features), files);
   writeProjectFile(
     projectDir,
@@ -1879,8 +2150,8 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
     buildBrowserWebGpuTest(template),
     files,
   );
-  writeProjectFile(projectDir, 'README.md', buildReadme(title, template), files);
-  writeProjectFile(projectDir, 'AGENTS.md', buildAgentsMd(title), files);
+  writeProjectFile(projectDir, 'README.md', buildReadme(title, template, features.liveops), files);
+  writeProjectFile(projectDir, 'AGENTS.md', buildAgentsMd(title, features.liveops), files);
 
   return {
     projectDir,

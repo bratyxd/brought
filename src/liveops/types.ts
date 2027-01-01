@@ -7,7 +7,11 @@
  * without tight compile-time coupling.
  */
 
-import type { SaveSlotEnvelope, SaveStorageService } from '../shared/types';
+import type {
+  SaveSlotEnvelope,
+  SaveSlotMeta,
+  SaveStorageService,
+} from '../shared/types';
 import type { LiveOpsClock } from './clock';
 import type { LiveOpsStateEnvelope } from './schemas';
 
@@ -79,13 +83,14 @@ export interface UnifiedSaveSystemLike {
     options?: {
       readonly schemaVersion?: number;
       readonly label?: string;
+      readonly meta?: Partial<Omit<SaveSlotMeta, 'slotId' | 'savedAt'>>;
       readonly extra?: Readonly<Record<string, unknown>>;
     },
   ): Promise<unknown>;
   loadEnvelope?<T>(
     slotId: string,
   ): Promise<
-    | { readonly ok: true; readonly data: T }
+    | { readonly ok: true; readonly data: T | SaveSlotEnvelope<T> }
     | { readonly ok: true; readonly envelope: { readonly snapshot: T } }
     | { readonly ok: false; readonly error: unknown }
     | null
@@ -174,7 +179,17 @@ export function createUnifiedSaveLiveOpsAdapter(
           return null;
         }
         if ('data' in res) {
-          return res.data;
+          const payload = res.data;
+          if (
+            typeof payload === 'object' &&
+            payload !== null &&
+            'formatVersion' in payload &&
+            'meta' in payload &&
+            'snapshot' in payload
+          ) {
+            return (payload as SaveSlotEnvelope<unknown>).snapshot;
+          }
+          return payload;
         }
         if ('envelope' in res && res.envelope !== null && typeof res.envelope === 'object') {
           return res.envelope.snapshot;
@@ -196,7 +211,7 @@ export function createUnifiedSaveLiveOpsAdapter(
       if (typeof saveSystem.saveEnvelope === 'function') {
         await saveSystem.saveEnvelope(slotId, envelope, {
           schemaVersion: envelope.schemaVersion,
-          label,
+          meta: { label },
         });
         return;
       }

@@ -31,6 +31,11 @@ export const BROUGHT_DEDUPE_PACKAGES = [
   'zod',
   'brought',
   'brought/wall',
+  'brought/wall/sim',
+  'brought/audio/procedural',
+  'brought/logging',
+  'brought/save',
+  'brought/liveops',
 ] as const;
 
 /**

@@ -23,7 +23,7 @@ import { getBroughtPinnedVersions } from './utils.js';
 const USAGE = `brought — Deterministic 2D/3D ECS game engine CLI
 
 Usage:
-  brought create <dir> [--template mixed|2d|3d] [--engine <spec>] [--name <title>] [--physics] [--audio] [--netcode] [--force]
+  brought create <dir> [--template mixed|2d|3d] [--engine <spec>] [--name <title>] [--physics] [--audio] [--netcode] [--liveops] [--force]
   brought sync-skills [--dir <dir>] [--force]
   brought dev [--desktop] [--port <port>] [--host <host>] [--devtools] [--smoke <ms>] [--source] [--dir <dir>]
   brought build [--desktop] [--unpack] [--platform <win|mac|linux>] [--arch <x64|arm64|ia32|universal>] [--publish <policy>] [--zip] [--base <path>] [--sourcemap] [--dir <dir>]
@@ -51,6 +51,7 @@ Options:
   --physics                 Include Rapier -compat physics starter module & test
   --audio                   Include procedural + @pixi/sound audio bundle helper
   --netcode                 Include @typeonce/ritmo-netcode rollback starter & syncTest
+  --liveops                 Include OOP LiveOps meta starter (src/meta/liveops.ts & tests/liveops.test.ts)
   --force                   Overwrite existing files in target directory
   -h, --help                Show this help text
 `,
@@ -175,7 +176,7 @@ export type StrictParseResult =
 
 const COMMAND_FLAG_SPECS: Readonly<Record<string, CommandFlagSpec>> = {
   create: {
-    booleanFlags: new Set(['force', 'physics', 'audio', 'netcode']),
+    booleanFlags: new Set(['force', 'physics', 'audio', 'netcode', 'liveops']),
     valueFlags: new Set(['template', 'engine', 'name']),
   },
   'sync-skills': {
@@ -409,6 +410,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           physics: getBoolFlag(flags, 'physics'),
           audio: getBoolFlag(flags, 'audio'),
           netcode: getBoolFlag(flags, 'netcode'),
+          liveops: getBoolFlag(flags, 'liveops'),
         });
       }
 

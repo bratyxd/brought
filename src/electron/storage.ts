@@ -12,7 +12,10 @@ import {
   unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
-import type { BroughtDesktopStorageBridge } from '../shared/types.js';
+import type {
+  BroughtDesktopStorageBridge,
+  BroughtDesktopStorageReadMeta,
+} from '../shared/types.js';
 
 const RESERVED_WINDOWS_NAMES = new Set([
   'con',
@@ -62,6 +65,8 @@ export interface UserDataStorageManagerOptions {
  */
 export interface UserDataStorageManager extends BroughtDesktopStorageBridge {
   readonly rootDir: string;
+  readWithMeta(key: string): Promise<BroughtDesktopStorageReadMeta>;
+  readBackup(key: string): Promise<string | null>;
 }
 
 function isWithinDir(root: string, candidate: string): boolean {
@@ -288,6 +293,63 @@ export function createUserDataStorageManager(
     }
   };
 
+  const readBackup = async (rawKey: string): Promise<string | null> => {
+    const { fullPath } = resolveKeyPath(rawKey);
+    if (!existsSync(resolvedRoot)) {
+      return null;
+    }
+    const realRoot = realpathSync(resolvedRoot);
+    const bakPath = `${fullPath}${INTERNAL_BACKUP_SUFFIX}`;
+    await assertNoSymlinkEscape(bakPath, realRoot);
+
+    try {
+      return await readFile(bakPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    }
+  };
+
+  const readWithMeta = async (rawKey: string): Promise<BroughtDesktopStorageReadMeta> => {
+    const { fullPath } = resolveKeyPath(rawKey);
+    if (!existsSync(resolvedRoot)) {
+      return { data: null, loadedFromBackup: false, bytes: 0 };
+    }
+    const realRoot = realpathSync(resolvedRoot);
+    await assertNoSymlinkEscape(fullPath, realRoot);
+
+    try {
+      const primary = await readFile(fullPath, 'utf8');
+      return {
+        data: primary,
+        loadedFromBackup: false,
+        bytes: Buffer.byteLength(primary, 'utf8'),
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        // Primary read failed; attempt recovery from companion `.bak`.
+      }
+    }
+
+    const bakPath = `${fullPath}${INTERNAL_BACKUP_SUFFIX}`;
+    await assertNoSymlinkEscape(bakPath, realRoot);
+    try {
+      const backup = await readFile(bakPath, 'utf8');
+      return {
+        data: backup,
+        loadedFromBackup: true,
+        bytes: Buffer.byteLength(backup, 'utf8'),
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return { data: null, loadedFromBackup: false, bytes: 0 };
+      }
+      throw err;
+    }
+  };
+
   const write = async (rawKey: string, data: string): Promise<void> => {
     if (typeof data !== 'string') {
       throw new Error('Storage payload must be a UTF-8 string.');
@@ -401,6 +463,8 @@ export function createUserDataStorageManager(
   return {
     rootDir: resolvedRoot,
     read,
+    readWithMeta,
+    readBackup,
     write,
     remove,
     list,

@@ -1,4 +1,12 @@
-import type { BroughtDesktopBridge } from '../shared/types';
+import type {
+  BroughtDesktopBridge,
+  BroughtDesktopLogBridge,
+} from '../shared/types';
+
+export type {
+  BroughtDesktopLogBridge,
+  BroughtDesktopLogEntry,
+} from '../shared/types';
 
 /**
  * Log severity levels matching Bring Engine's `LogLevel` ladder (`Trace..Fatal, None`).
@@ -109,49 +117,12 @@ export interface LogSink {
 }
 
 /**
- * Wire payload sent from the renderer to an Electron desktop log bridge.
- */
-export interface BroughtDesktopLogEntry {
-  readonly timestampMs: number;
-  readonly level: ActiveLogLevel;
-  readonly category: string;
-  readonly message: string;
-  readonly formatted: string;
-  readonly data?: LogData;
-}
-
-/**
- * Optional desktop log bridge surface exposed on `window.broughtDesktop.logs`
- * when running inside a Brought Electron desktop shell with rotating file logging.
- */
-export interface BroughtDesktopLogBridge {
-  /** Append a batch of structured entries (or preformatted single lines) to `engine.log`. */
-  append?(entries: readonly BroughtDesktopLogEntry[]): Promise<void> | void;
-  /** Flush buffered log file writes to disk. */
-  flush?(): Promise<void> | void;
-  /** Read the last `maxLines` lines from a desktop log file (`'engine.log'`, `'crash.log'`, etc.). */
-  readTail?(
-    fileName: string,
-    maxLines?: number,
-  ): Promise<readonly string[] | string | null>;
-  /** Persist a diagnostic bundle JSON file into `userData/diagnostics/` and return its path. */
-  saveDiagnosticBundle?(
-    fileName: string,
-    jsonContent: string,
-  ): Promise<string | null>;
-  /** Open the OS file explorer at `userData/logs/`. */
-  revealLogsDir?(): Promise<boolean>;
-  /** Open the OS file explorer at `userData/diagnostics/`. */
-  revealDiagnosticsDir?(): Promise<boolean>;
-}
-
-/**
- * Structural extension of {@link BroughtDesktopBridge} accepting an optional
- * `logs` IPC bridge without modifying `src/shared/types.ts`.
+ * Structural extension of {@link BroughtDesktopBridge} accepting partial desktop bridges
+ * with an optional `logs` IPC surface (useful for headless mocks and tests).
  */
 export interface BroughtDesktopBridgeWithLogs
-  extends Partial<BroughtDesktopBridge> {
-  readonly logs?: BroughtDesktopLogBridge;
+  extends Partial<Omit<BroughtDesktopBridge, 'logs'>> {
+  readonly logs?: Partial<BroughtDesktopLogBridge>;
 }
 
 /**

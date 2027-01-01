@@ -350,6 +350,50 @@ export const DEFAULT_BROUGHT_DESKTOP_CONFIG = {
 >;
 
 /**
+ * Optional unified logging defaults in `brought.config.json` (consumed by `brought/logging` and `brought/electron`).
+ */
+export interface BroughtLoggingConfig {
+  /** Minimum severity level. Defaults to `'info'` in production and `'debug'` in dev. */
+  readonly level?: 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal' | 'none';
+  /** In-memory FIFO ring buffer capacity. Defaults to `2000`. */
+  readonly maxEntries?: number;
+  /** Desktop `engine.log` FIFO rolling line cap. Defaults to `10000`. */
+  readonly maxFileLines?: number;
+  /** Desktop `crash.log` FIFO rolling line cap. Defaults to `2000`. */
+  readonly crashLogMaxLines?: number;
+  /** Redact sensitive fields & OS home paths before writing sinks. Defaults to `true`. */
+  readonly redact?: boolean;
+}
+
+/**
+ * Optional unified 3-lane save defaults in `brought.config.json` (consumed by `brought/save`).
+ */
+export interface BroughtSaveConfig {
+  /** Storage namespace / IndexedDB database prefix. Defaults to the game `id`. */
+  readonly namespace?: string;
+  /** Default compression codec for envelope/chunked lanes. Defaults to `'gzip'`. */
+  readonly defaultCompression?: 'none' | 'gzip' | 'deflate';
+  /** Maximum decompressed payload size in bytes (zip-bomb guard). Defaults to `16777216` (16 MiB). */
+  readonly maxUncompressedBytes?: number;
+  /** Rotate prior primary saves into `.bak` before replacing. Defaults to `true`. */
+  readonly backupOnWrite?: boolean;
+}
+
+/**
+ * Optional LiveOps / Meta service defaults in `brought.config.json` (consumed by `brought/liveops`).
+ */
+export interface BroughtLiveOpsConfig {
+  /** Enable LiveOps meta layer wiring. Defaults to `false`. */
+  readonly enabled?: boolean;
+  /** Primary save key storing the `LiveOpsStateEnvelope`. Defaults to `'liveops-state'`. */
+  readonly storageKey?: string;
+  /** Optional HTTPS remote config endpoint (strictly offline-first when omitted). */
+  readonly remoteConfigUrl?: string;
+  /** Optional periodic remote config sync interval in ms. */
+  readonly syncIntervalMs?: number;
+}
+
+/**
  * Top-level Brought game configuration (consumed by CLI, Vite preset, Electron shell, and runtime).
  */
 export interface BroughtGameConfig {
@@ -370,6 +414,12 @@ export interface BroughtGameConfig {
     readonly base?: string;
     readonly outDir?: string;
   };
+  /** Optional unified logging settings (`brought/logging` + Electron rotating file logger). */
+  readonly logging?: BroughtLoggingConfig;
+  /** Optional unified 3-lane save settings (`brought/save`). */
+  readonly save?: BroughtSaveConfig;
+  /** Optional OOP LiveOps / Meta layer settings (`brought/liveops`). */
+  readonly liveops?: BroughtLiveOpsConfig;
 }
 
 /**
@@ -458,6 +508,18 @@ export type BroughtPowerEvent =
   | 'unlock-screen';
 
 /**
+ * Metadata-enriched read outcome returned by {@link BroughtDesktopStorageBridge.readWithMeta}.
+ */
+export interface BroughtDesktopStorageReadMeta {
+  /** UTF-8 file payload, or `null` when neither primary nor `.bak` exists. */
+  readonly data: string | null;
+  /** `true` when primary was missing/unreadable and data was recovered from `.bak`. */
+  readonly loadedFromBackup: boolean;
+  /** UTF-8 byte length of `data` (`0` when `data === null`). */
+  readonly bytes: number;
+}
+
+/**
  * Sandboxed atomic file storage bridge exposed on `window.broughtDesktop.storage`,
  * rooted inside Electron's `app.getPath('userData')` saves directory.
  *
@@ -466,6 +528,10 @@ export type BroughtPowerEvent =
 export interface BroughtDesktopStorageBridge {
   /** Read a stored UTF-8 payload by key, or `null` when missing. */
   read(key: string): Promise<string | null>;
+  /** Read a stored payload with `.bak` fallback metadata (`{ data, loadedFromBackup, bytes }`). */
+  readWithMeta?(key: string): Promise<BroughtDesktopStorageReadMeta>;
+  /** Read the companion `.bak` backup UTF-8 payload for `key`, or `null` when absent. */
+  readBackup?(key: string): Promise<string | null>;
   /** Atomically write a UTF-8 payload under `key` (temp-file + rename with backup protection). */
   write(key: string, data: string): Promise<void>;
   /** Delete a stored entry by key (resolves cleanly if already absent). */
@@ -474,6 +540,44 @@ export interface BroughtDesktopStorageBridge {
   list(prefix?: string): Promise<readonly string[]>;
   /** Reveal the game's `userData` storage directory in the OS file explorer. Returns `true` if opened. */
   revealDir(): Promise<boolean>;
+}
+
+/**
+ * Wire payload sent from renderer code to Electron's rotating file logger (`window.broughtDesktop.logs`).
+ */
+export interface BroughtDesktopLogEntry {
+  readonly timestampMs: number;
+  readonly level: 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal';
+  readonly category: string;
+  readonly message: string;
+  readonly formatted: string;
+  readonly data?: Readonly<Record<string, unknown>>;
+}
+
+/**
+ * Sandboxed rotating file-logging and diagnostic-bundle bridge exposed on
+ * `window.broughtDesktop.logs` inside Electron desktop shells.
+ */
+export interface BroughtDesktopLogBridge {
+  /** Append a batch of structured entries to `userData/logs/engine.log`. */
+  append(entries: readonly BroughtDesktopLogEntry[]): Promise<void> | void;
+  /** Flush buffered log file writes and enforce exact line caps on disk. */
+  flush(): Promise<void> | void;
+  /** Read the last `maxLines` lines from a desktop log file (`'engine.log'`, `'crash.log'`). */
+  readTail(
+    fileName: string,
+    maxLines?: number,
+  ): Promise<readonly string[] | string | null>;
+  /** Write a privacy-redacted diagnostic bundle JSON file into `userData/diagnostics/` and return its path. */
+  writeDiagnosticBundle(fileName: string, jsonContent: string): Promise<string | null>;
+  /** Alias for {@link writeDiagnosticBundle} used by `brought/logging` diagnostics helpers. */
+  saveDiagnosticBundle?(fileName: string, jsonContent: string): Promise<string | null>;
+  /** Reveal `userData/logs/` (default) or `userData/diagnostics/` in the OS file explorer. */
+  revealDir(kind?: 'logs' | 'diagnostics'): Promise<boolean>;
+  /** Reveal `userData/logs/` in the OS file explorer. */
+  revealLogsDir?(): Promise<boolean>;
+  /** Reveal `userData/diagnostics/` in the OS file explorer. */
+  revealDiagnosticsDir?(): Promise<boolean>;
 }
 
 /**
@@ -517,6 +621,8 @@ export interface BroughtDesktopBridge {
   moveToDisplay?(selector: BroughtDisplaySelector): Promise<BroughtDisplayInfo | null>;
   /** Sandboxed `userData` save/settings file storage bridge. */
   readonly storage?: BroughtDesktopStorageBridge;
+  /** Sandboxed `userData` rotating file logger & diagnostic bundle bridge. */
+  readonly logs?: BroughtDesktopLogBridge;
   /** Optional TUIO 1.1 frame & status bridge forwarded from the main-process UDP receiver. */
   readonly tuio?: BroughtDesktopTuioBridge;
   /** Optional generic hub IPC bridge for multi-game shells (such as SensorHub). */
