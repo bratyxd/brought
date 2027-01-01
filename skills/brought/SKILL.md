@@ -90,3 +90,9 @@ pnpm exec brought clean [--dry-run]   # Remove dist-web/, release/, .replays/
 ```
 
 For rendering changes, also run Playwright / `@vitest/browser-playwright` visual checks with `BROUGHT_WEBGPU_CHROMIUM_ARGS` (`800×600`, `isolate: false`) asserting `app.renderer.name` explicitly; for desktop changes, verify `brought dev --desktop --smoke 3000` exits `0` with `isSecureContext: true`, `hasNavigatorGpu: true`, `canvasCount >= 1`, and `errors: []`.
+
+## Step 5 — Git & Worktree Workflow for Game Development
+
+1. **Initialize Git Immediately**: Run `git init` immediately when starting a new standalone game (or work inside the target games repo) before making gameplay changes.
+2. **Small Milestone Commits**: Make small, meaningful, milestone commits as you progress after each passing `pnpm run check` (e.g. scaffold, core sim mechanics, view/rendering, audio/juice, UI/save/logging, QA fixes) so full history is preserved and regressions can always be bisected or reverted cleanly.
+3. **Parallel Feature Worktrees**: When building multiple independent features in parallel (or coordinating multiple agents), isolate each feature in its own **git worktree** (`git worktree add -b feat/<name> ../<game>-wt-<name> main`), commit cleanly in each worktree, merge or rebase back into `main` resolving any conflicts explicitly, re-run `pnpm run check`, and remove the merged temporary worktree (`git worktree remove ...`).

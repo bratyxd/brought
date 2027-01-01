@@ -173,6 +173,9 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
       'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
     );
     expect(defaultAgents).toContain('file:../../../../engines/brought');
+    expect(defaultAgents).toContain('Git & Worktree Workflow for Game Development');
+    expect(defaultAgents).toContain('git init');
+    expect(defaultAgents).toContain('git worktree add');
 
     const defaultReadme = readFileSync(path.join(defaultProjectDir, 'README.md'), 'utf8');
     expect(defaultReadme).toContain('## How to Get / Install Brought');

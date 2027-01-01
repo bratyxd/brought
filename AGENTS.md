@@ -170,6 +170,12 @@ No task is complete until the full verification pipeline passes cleanly:
 4. **Electron Desktop Smoke Check** (for desktop/Electron changes):
    - Launch with `BROUGHT_SMOKE_MS=3000` (or `pnpm exec brought dev --desktop --smoke 3000`) and verify `[BROUGHT_SMOKE]` reports `ok: true`, `isSecureContext: true`, `hasNavigatorGpu: true`, `hasWebGpuAdapter: true`, `hasBroughtDesktop: true`, `canvasCount >= 1`, and `errors: []`.
 
+### Git & Worktree Workflow for Game Development
+
+1. **Initialize Git Immediately**: Run `git init` immediately when starting a new standalone game (or work inside the target games repo) before making gameplay changes.
+2. **Small Milestone Commits**: Make small, meaningful, milestone commits as you progress after each passing `pnpm run check` (e.g. scaffold, core sim mechanics, view/rendering, audio/juice, UI/save/logging, QA fixes) so full history is preserved and regressions can always be bisected or reverted cleanly.
+3. **Parallel Worktrees**: When building multiple independent features in parallel (or coordinating multiple agents), isolate each feature in its own **git worktree** (`git worktree add -b feat/<name> ../<game>-wt-<name> main`), commit cleanly in each worktree, merge or rebase back into `main` resolving any conflicts explicitly, re-run `pnpm run check`, and remove the merged temporary worktree (`git worktree remove ...`).
+
 ---
 
 ## 7. Maintaining the Brought Engine Repository (`D:\personal\engines\brought`)

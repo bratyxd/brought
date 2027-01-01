@@ -2063,6 +2063,11 @@ function buildAgentsMd(title: string, hasLiveOps: boolean): string {
    pnpm run check
    \`\`\`
    \`pnpm run check\` enforces \`tsc --noEmit\`, flat \`.oxlintrc.json\` (all 22 \`ritmo/*\` rules), \`ritmo-devtools lint src/lint.ts\`, and headless Vitest tests (\`tests/\`).
+
+6. **Git & Worktree Workflow for Game Development**
+   - **Initialize Git Immediately**: Run \`git init\` immediately when starting a new standalone game (or work inside the target games repo) before making gameplay changes.
+   - **Small Milestone Commits**: Make small, meaningful, milestone commits as you progress after each passing \`pnpm run check\` (e.g. scaffold, core sim mechanics, view/rendering, audio/juice, UI/save/logging, QA fixes) so full history is preserved and regressions can always be bisected or reverted cleanly.
+   - **Parallel Feature Worktrees**: When building multiple independent features in parallel (or coordinating multiple agents), isolate each feature in its own **git worktree** (\`git worktree add -b feat/<name> ../<game>-wt-<name> main\`), commit cleanly in each worktree, merge or rebase back into \`main\` resolving any conflicts explicitly, re-run \`pnpm run check\`, and remove the merged temporary worktree (\`git worktree remove ...\`).
 `;
 }
 
