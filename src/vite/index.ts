@@ -1,8 +1,16 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { UserConfig } from 'vite';
+import * as ReplayVitePlugin from '@typeonce/ritmo-devtools/ReplayVitePlugin';
+import type { Plugin, PluginOption, UserConfig } from 'vite';
 
 /**
  * Core engine & ecosystem packages deduplicated by default so Vite 8 never
@@ -26,6 +34,60 @@ export const BROUGHT_DEDUPE_PACKAGES = [
 ] as const;
 
 /**
+ * Canonical self-hosted Draco 1.5.7 decoder filenames required by `@pixi/3d`.
+ */
+export const BROUGHT_DRACO_FILES = [
+  'draco_wasm_wrapper.js',
+  'draco_decoder.wasm',
+] as const;
+
+/**
+ * HTTP headers applied when `crossOriginIsolated: true` is enabled.
+ */
+export const BROUGHT_COOP_COEP_HEADERS = {
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cross-Origin-Embedder-Policy': 'require-corp',
+} as const;
+
+/**
+ * Options for {@link checkDracoSelfHosting} and {@link createBroughtDracoPlugin}.
+ */
+export interface BroughtDracoPluginOptions {
+  /** Game project root directory. Defaults to `process.cwd()`. */
+  readonly root?: string;
+  /** Vite public directory relative to `root`. Defaults to `'public'`. */
+  readonly publicDir?: string;
+  /**
+   * Directory holding self-hosted Draco decoders (`draco_wasm_wrapper.js`, `draco_decoder.wasm`).
+   * Relative values without a leading `public/` segment resolve under `<publicDir>/<dracoPublicDir>`
+   * (default: `'draco'` -> `<root>/public/draco`).
+   */
+  readonly dracoPublicDir?: string;
+  /**
+   * Optional local source directory containing Draco 1.5.7 decoder files to copy
+   * automatically into `dracoPublicDir` when missing.
+   */
+  readonly dracoSourceDir?: string;
+  /**
+   * Warn when decoder files are missing even if no Draco `.glb`/`.gltf` or
+   * `dracoDecoderPath` usage is detected in the project. Defaults to `false`.
+   */
+  readonly warnAlways?: boolean;
+}
+
+/**
+ * Result returned by {@link checkDracoSelfHosting}.
+ */
+export interface DracoSelfHostingCheckResult {
+  readonly targetDir: string;
+  readonly presentFiles: readonly string[];
+  readonly missingFiles: readonly string[];
+  readonly copiedFiles: readonly string[];
+  readonly usesDraco: boolean;
+  readonly warning: string | null;
+}
+
+/**
  * Options accepted by {@link broughtViteConfig}.
  */
 export interface BroughtViteConfigOptions {
@@ -47,6 +109,28 @@ export interface BroughtViteConfigOptions {
   readonly sourcemap?: boolean;
   /** Dev server port. Defaults to `5173`. */
   readonly port?: number;
+  /**
+   * Emit `Cross-Origin-Opener-Policy: same-origin` and
+   * `Cross-Origin-Embedder-Policy: require-corp` in both `server.headers` and
+   * `preview.headers` so `SharedArrayBuffer` works identically in dev, preview, and
+   * packaged Electron. Defaults to `brought.config.json`'s `desktop.crossOriginIsolated`
+   * (or `false`).
+   */
+  readonly crossOriginIsolated?: boolean;
+  /**
+   * Auto-wire `@typeonce/ritmo-devtools/ReplayVitePlugin` in dev (`apply: 'serve'`).
+   * Pass `false` to disable, or `{ directory: '.replays' }` to customize output directory.
+   * Defaults to `true`.
+   */
+  readonly replayPlugin?: boolean | { readonly directory?: string };
+  /**
+   * Self-hosted Draco decoder check/copy Vite plugin configuration.
+   * Pass a subdirectory/path string (e.g. `'draco'` or `'public/draco'`) to customize,
+   * or `false` to disable the Draco self-hosting check plugin. Defaults to `'draco'`.
+   */
+  readonly dracoPublicDir?: string | false;
+  /** Optional local directory to copy Draco 1.5.7 decoders from when missing. */
+  readonly dracoSourceDir?: string;
   /**
    * Enable the `brought-dev` export condition for instant HMR against local `brought`
    * TypeScript sources when linked via `file:`. Defaults to `process.env.BROUGHT_DEV_SOURCE === '1'`.
@@ -95,12 +179,13 @@ function uniquePaths(paths: readonly string[]): string[] {
   return out;
 }
 
-interface BroughtConfigWebSection {
+interface BroughtConfigDefaults {
   readonly base?: string;
   readonly outDir?: string;
+  readonly crossOriginIsolated?: boolean;
 }
 
-function readBroughtConfigWeb(projectRoot: string): BroughtConfigWebSection {
+function readBroughtConfigDefaults(projectRoot: string): BroughtConfigDefaults {
   const configPath = path.join(projectRoot, 'brought.config.json');
   if (!existsSync(configPath)) {
     return {};
@@ -108,27 +193,232 @@ function readBroughtConfigWeb(projectRoot: string): BroughtConfigWebSection {
   try {
     const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
       readonly web?: { readonly base?: unknown; readonly outDir?: unknown };
+      readonly desktop?: { readonly crossOriginIsolated?: unknown };
     };
     const web = parsed?.web;
-    if (!web || typeof web !== 'object') {
-      return {};
-    }
+    const desktop = parsed?.desktop;
     return {
-      base: typeof web.base === 'string' && web.base.trim().length > 0 ? web.base : undefined,
+      base:
+        web && typeof web.base === 'string' && web.base.trim().length > 0
+          ? web.base
+          : undefined,
       outDir:
-        typeof web.outDir === 'string' && web.outDir.trim().length > 0 ? web.outDir : undefined,
+        web && typeof web.outDir === 'string' && web.outDir.trim().length > 0
+          ? web.outDir
+          : undefined,
+      crossOriginIsolated:
+        desktop && typeof desktop.crossOriginIsolated === 'boolean'
+          ? desktop.crossOriginIsolated
+          : undefined,
     };
   } catch {
     return {};
   }
 }
 
+function resolveDracoTargetDir(
+  projectRoot: string,
+  publicDir: string,
+  dracoPublicDir: string,
+): string {
+  if (path.isAbsolute(dracoPublicDir)) {
+    return path.resolve(dracoPublicDir);
+  }
+  const normalized = dracoPublicDir.replace(/\\/g, '/').replace(/^\.\//, '');
+  const cleanPublic = publicDir.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (normalized === cleanPublic || normalized.startsWith(`${cleanPublic}/`)) {
+    return path.resolve(projectRoot, normalized);
+  }
+  return path.resolve(projectRoot, cleanPublic, normalized);
+}
+
+const DRACO_GLTF_MARKER = Buffer.from('KHR_draco_mesh_compression', 'ascii');
+const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs']);
+const IGNORED_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'dist-web', 'release']);
+
+function detectProjectDracoUsage(projectRoot: string, publicDir: string): boolean {
+  const dirsToScan = [
+    path.resolve(projectRoot, publicDir),
+    path.resolve(projectRoot, 'src'),
+  ];
+
+  const scanDir = (dir: string, depth: number): boolean => {
+    if (depth > 8 || !existsSync(dir)) {
+      return false;
+    }
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+
+    for (const entry of entries) {
+      if (IGNORED_SCAN_DIRS.has(entry.name)) {
+        continue;
+      }
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (scanDir(fullPath, depth + 1)) {
+          return true;
+        }
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      const ext = path.extname(entry.name).toLowerCase();
+      if (ext === '.glb' || ext === '.gltf') {
+        try {
+          const buf = readFileSync(fullPath);
+          if (buf.includes(DRACO_GLTF_MARKER)) {
+            return true;
+          }
+        } catch {
+          // Ignore unreadable asset file.
+        }
+      } else if (SOURCE_EXTENSIONS.has(ext)) {
+        try {
+          const text = readFileSync(fullPath, 'utf8');
+          if (text.includes('dracoDecoderPath') || text.includes('setDracoDecoderPath')) {
+            return true;
+          }
+        } catch {
+          // Ignore unreadable source file.
+        }
+      }
+    }
+    return false;
+  };
+
+  for (const dir of dirsToScan) {
+    if (scanDir(dir, 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether self-hosted Draco 1.5.7 decoders exist in `<publicDir>/<dracoPublicDir>`,
+ * optionally copies them from `dracoSourceDir`, and returns a clear diagnostic warning
+ * when Draco assets or `dracoDecoderPath` are configured without self-hosted decoders.
+ */
+export function checkDracoSelfHosting(
+  projectRoot: string,
+  options: Omit<BroughtDracoPluginOptions, 'root'> = {},
+): DracoSelfHostingCheckResult {
+  const resolvedRoot = path.resolve(projectRoot);
+  const publicDir = options.publicDir ?? 'public';
+  const dracoPublicDir = options.dracoPublicDir ?? 'draco';
+  const targetDir = resolveDracoTargetDir(resolvedRoot, publicDir, dracoPublicDir);
+
+  const copiedFiles: string[] = [];
+  if (options.dracoSourceDir) {
+    const resolvedSource = path.resolve(resolvedRoot, options.dracoSourceDir);
+    if (existsSync(resolvedSource)) {
+      for (const fileName of BROUGHT_DRACO_FILES) {
+        const dest = path.join(targetDir, fileName);
+        const src = path.join(resolvedSource, fileName);
+        if (!existsSync(dest) && existsSync(src)) {
+          mkdirSync(targetDir, { recursive: true });
+          copyFileSync(src, dest);
+          copiedFiles.push(fileName);
+        }
+      }
+    }
+  }
+
+  const presentFiles: string[] = [];
+  const missingFiles: string[] = [];
+  for (const fileName of BROUGHT_DRACO_FILES) {
+    if (existsSync(path.join(targetDir, fileName))) {
+      presentFiles.push(fileName);
+    } else {
+      missingFiles.push(fileName);
+    }
+  }
+
+  const usesDraco = detectProjectDracoUsage(resolvedRoot, publicDir);
+  let warning: string | null = null;
+  if (missingFiles.length > 0 && (usesDraco || options.warnAlways)) {
+    const relTarget = path.relative(resolvedRoot, targetDir).replace(/\\/g, '/') || dracoPublicDir;
+    warning =
+      `[brought] Draco usage detected without self-hosted decoders in "${relTarget}" ` +
+      `(missing: ${missingFiles.join(', ')}). ` +
+      `Electron and offline builds must self-host Draco 1.5.7 decoders instead of relying on CDN. ` +
+      `Run "pnpm exec brought draco" to install them into "${relTarget}".`;
+  }
+
+  return {
+    targetDir,
+    presentFiles,
+    missingFiles,
+    copiedFiles,
+    usesDraco,
+    warning,
+  };
+}
+
+/**
+ * Vite plugin verifying (and optionally copying) self-hosted Draco 1.5.7 decoders.
+ */
+export function createBroughtDracoPlugin(options: BroughtDracoPluginOptions = {}): Plugin {
+  let rootDir = path.resolve(options.root ?? process.cwd());
+  let publicDir = options.publicDir ?? 'public';
+  let warnFn: (message: string) => void = (message) => console.warn(message);
+
+  const runCheck = (): void => {
+    const result = checkDracoSelfHosting(rootDir, {
+      publicDir,
+      dracoPublicDir: options.dracoPublicDir,
+      dracoSourceDir: options.dracoSourceDir,
+      warnAlways: options.warnAlways,
+    });
+    if (result.warning) {
+      warnFn(result.warning);
+    }
+  };
+
+  return {
+    name: 'brought-draco',
+    configResolved(resolvedConfig) {
+      rootDir = path.resolve(options.root ?? resolvedConfig.root);
+      if (!options.publicDir && typeof resolvedConfig.publicDir === 'string') {
+        const rel = path.relative(rootDir, resolvedConfig.publicDir);
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+          publicDir = rel;
+        }
+      }
+      warnFn = (message) => resolvedConfig.logger.warn(message);
+    },
+    buildStart() {
+      runCheck();
+    },
+  };
+}
+
+function buildReplayPlugin(
+  option: BroughtViteConfigOptions['replayPlugin'],
+): Plugin | null {
+  if (option === false) {
+    return null;
+  }
+  const replayOpts = typeof option === 'object' && option !== null ? option : {};
+  return ReplayVitePlugin.plugin(replayOpts) as unknown as Plugin;
+}
+
 /**
  * Vite 8 configuration preset for Brought games (Web + Electron desktop).
  *
  * Configures:
- * - Reads `web.base` and `web.outDir` defaults from `<projectRoot>/brought.config.json`
- *   when present (defaulting to `base: './'` and `build.outDir: 'dist-web'`).
+ * - Reads `web.base`, `web.outDir`, and `desktop.crossOriginIsolated` defaults from
+ *   `<projectRoot>/brought.config.json` when present (defaulting to `base: './'` and
+ *   `build.outDir: 'dist-web'`).
+ * - Emits COOP/COEP headers in both `server.headers` and `preview.headers` when
+ *   `crossOriginIsolated: true`.
+ * - Auto-wires `@typeonce/ritmo-devtools/ReplayVitePlugin` in dev (unless `replayPlugin: false`).
+ * - Attaches the Draco self-hosting check/copy plugin (unless `dracoPublicDir: false`).
  * - `resolve.dedupe` for `pixi.js`, `@pixi/3d`, `@pixi/sound`, all `@typeonce/ritmo*`, `zod`, and `brought`.
  * - `server.fs.allow` including both the game project root and the resolved `brought` package root
  *   so local `file:` engine linking works cleanly.
@@ -137,11 +427,13 @@ function readBroughtConfigWeb(projectRoot: string): BroughtConfigWebSection {
 export function broughtViteConfig(options: BroughtViteConfigOptions = {}): UserConfig {
   const projectRoot = path.resolve(options.root ?? process.cwd());
   const broughtRoot = resolveBroughtPackageRoot(projectRoot);
-  const configWeb = readBroughtConfigWeb(projectRoot);
+  const configDefaults = readBroughtConfigDefaults(projectRoot);
   const resolvedTarget =
     options.target ?? (process.env.BROUGHT_TARGET === 'desktop' ? 'desktop' : 'web');
   const useSourceExports =
     options.useSourceExports ?? process.env.BROUGHT_DEV_SOURCE === '1';
+  const crossOriginIsolated =
+    options.crossOriginIsolated ?? configDefaults.crossOriginIsolated ?? false;
 
   const extra = options.vite;
 
@@ -170,9 +462,44 @@ export function broughtViteConfig(options: BroughtViteConfigOptions = {}): UserC
       )
     : extra?.resolve?.conditions;
 
+  const serverHeaders = crossOriginIsolated
+    ? {
+        ...BROUGHT_COOP_COEP_HEADERS,
+        ...extra?.server?.headers,
+      }
+    : extra?.server?.headers;
+
+  const previewHeaders = crossOriginIsolated
+    ? {
+        ...BROUGHT_COOP_COEP_HEADERS,
+        ...extra?.preview?.headers,
+      }
+    : extra?.preview?.headers;
+
+  const plugins: PluginOption[] = [];
+  const replay = buildReplayPlugin(options.replayPlugin);
+  if (replay !== null) {
+    plugins.push(replay);
+  }
+  if (options.dracoPublicDir !== false) {
+    plugins.push(
+      createBroughtDracoPlugin({
+        root: projectRoot,
+        dracoPublicDir:
+          typeof options.dracoPublicDir === 'string' ? options.dracoPublicDir : 'draco',
+        dracoSourceDir: options.dracoSourceDir,
+        warnAlways: typeof options.dracoPublicDir === 'string',
+      }),
+    );
+  }
+  if (extra?.plugins) {
+    plugins.push(...extra.plugins);
+  }
+
   return {
     ...extra,
-    base: options.base ?? extra?.base ?? configWeb.base ?? './',
+    base: options.base ?? extra?.base ?? configDefaults.base ?? './',
+    plugins,
     define: {
       __BROUGHT_TARGET__: JSON.stringify(resolvedTarget),
       ...extra?.define,
@@ -186,17 +513,26 @@ export function broughtViteConfig(options: BroughtViteConfigOptions = {}): UserC
       port: options.port ?? 5173,
       strictPort: false,
       ...extra?.server,
+      ...(serverHeaders ? { headers: serverHeaders } : {}),
       fs: {
         ...extra?.server?.fs,
         allow: fsAllow,
       },
     },
+    ...(extra?.preview || previewHeaders
+      ? {
+          preview: {
+            ...extra?.preview,
+            ...(previewHeaders ? { headers: previewHeaders } : {}),
+          },
+        }
+      : {}),
     build: {
       emptyOutDir: true,
       target: 'es2024',
       sourcemap: options.sourcemap ?? false,
       ...extra?.build,
-      outDir: options.outDir ?? extra?.build?.outDir ?? configWeb.outDir ?? 'dist-web',
+      outDir: options.outDir ?? extra?.build?.outDir ?? configDefaults.outDir ?? 'dist-web',
     },
   };
 }

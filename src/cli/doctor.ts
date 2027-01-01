@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { resolveExpectedSkills } from './sync-skills.js';
 import {
@@ -26,30 +27,183 @@ export interface DoctorReport {
   readonly checks: readonly DoctorCheckResult[];
 }
 
-const EXPECTED_RITMO_OXLINT_RULES = [
-  'ritmo/use-clock-for-time',
-  'ritmo/use-random-for-randomness',
-  'ritmo/use-ops-for-math',
-  'ritmo/keep-simulation-headless',
-  'ritmo/no-infinity-in-simulation-data',
-  'ritmo/no-float-timers',
-  'ritmo/no-brand-cast',
-  'ritmo/no-locale-in-simulation',
-  'ritmo/no-module-state-in-simulation',
-  'ritmo/no-mutate-after-write',
-  'ritmo/no-rows-in-system',
-  'ritmo/check-stream-lagged',
-  'ritmo/handle-runtime-result',
-  'ritmo/prefix-descriptor-and-system-names',
-  'ritmo/no-duplicate-name',
-  'ritmo/no-state-spread',
-  'ritmo/no-kept-query-values',
-  'ritmo/no-batch-count-as-entity-count',
-  'ritmo/no-row-index-past-count',
-  'ritmo/no-runtime-call-in-system',
-  'ritmo/no-object-values-on-input-snapshot',
-  'ritmo/use-keyboard-for-game-keys',
+export interface RunDoctorOptions {
+  /** Optional pnpm version override for deterministic unit tests. */
+  readonly pnpmVersion?: string | null;
+}
+
+type RitmoRuleScope = 'simulation' | 'everywhere';
+
+const FALLBACK_RITMO_RULE_SCOPES: Readonly<Record<string, RitmoRuleScope>> = {
+  'use-clock-for-time': 'simulation',
+  'use-random-for-randomness': 'simulation',
+  'use-ops-for-math': 'simulation',
+  'keep-simulation-headless': 'simulation',
+  'no-infinity-in-simulation-data': 'simulation',
+  'no-float-timers': 'simulation',
+  'no-brand-cast': 'simulation',
+  'no-locale-in-simulation': 'simulation',
+  'no-module-state-in-simulation': 'simulation',
+  'no-mutate-after-write': 'simulation',
+  'no-rows-in-system': 'simulation',
+  'check-stream-lagged': 'simulation',
+  'handle-runtime-result': 'everywhere',
+  'prefix-descriptor-and-system-names': 'everywhere',
+  'no-duplicate-name': 'everywhere',
+  'no-state-spread': 'everywhere',
+  'no-kept-query-values': 'everywhere',
+  'no-batch-count-as-entity-count': 'everywhere',
+  'no-row-index-past-count': 'everywhere',
+  'no-runtime-call-in-system': 'everywhere',
+  'no-object-values-on-input-snapshot': 'everywhere',
+  'use-keyboard-for-game-keys': 'everywhere',
+};
+
+const REQUIRED_HEADLESS_PACKAGES = [
+  'brought/render',
+  'brought/audio',
+  'brought/electron',
+  'pixi.js',
+  '@pixi/3d',
+  '@pixi/sound',
 ] as const;
+
+const RITMO_PLUGIN_PACKAGE = '@typeonce/oxlint-plugin-ritmo';
+
+/**
+ * Strips `//` line comments, `/* *\/` block comments (outside string literals),
+ * and trailing commas before `}` or `]` so JSONC configs like `.oxlintrc.json`
+ * and `tsconfig.json` parse cleanly.
+ */
+export function stripJsonc(text: string): string {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (ch === '"') {
+      let end = i + 1;
+      while (end < text.length && text[end] !== '"') {
+        end += text[end] === '\\' ? 2 : 1;
+      }
+      out += text.slice(i, end + 1);
+      i = end + 1;
+    } else if (ch === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') {
+        i++;
+      }
+    } else if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end === -1 ? text.length : end + 2;
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out.replace(
+    /("(?:[^"\\]|\\.)*")|,(\s*[}\]])/g,
+    (match, str: string | undefined, close: string | undefined) =>
+      str !== undefined ? match : close!,
+  );
+}
+
+function parseJsoncFile<T>(filePath: string): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: string } {
+  try {
+    const raw = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(stripJsonc(raw)) as T;
+    return { ok: true, value: parsed };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function loadExpectedRitmoRuleScopes(projectDir: string): Readonly<Record<string, RitmoRuleScope>> {
+  const ownRoot = resolveOwnBroughtRoot();
+  const pluginDir = resolvePackageDir(projectDir, RITMO_PLUGIN_PACKAGE, [ownRoot]);
+  if (!pluginDir) {
+    return FALLBACK_RITMO_RULE_SCOPES;
+  }
+
+  try {
+    const pkg = readJsonFile<{
+      readonly exports?: { readonly '.'?: string | { readonly import?: string } };
+      readonly main?: string;
+    }>(path.join(pluginDir, 'package.json'));
+    const rootExport = pkg?.exports?.['.'];
+    const relEntry =
+      typeof rootExport === 'string'
+        ? rootExport
+        : rootExport?.import ?? pkg?.main ?? './dist/index.js';
+    const entryPath = path.resolve(pluginDir, relEntry);
+    const req = createRequire(import.meta.url);
+    const loaded = req(entryPath) as {
+      readonly ruleScopes?: Record<string, unknown>;
+      readonly default?: { readonly rules?: Record<string, unknown> };
+    };
+
+    const scopes: Record<string, RitmoRuleScope> = {};
+    if (loaded?.ruleScopes && typeof loaded.ruleScopes === 'object') {
+      for (const [name, scope] of Object.entries(loaded.ruleScopes)) {
+        if (scope === 'simulation' || scope === 'everywhere') {
+          scopes[name] = scope;
+        }
+      }
+    }
+    if (Object.keys(scopes).length > 0) {
+      return scopes;
+    }
+  } catch {
+    // Fallback to static known rule scopes when plugin ESM cannot be synchronously loaded.
+  }
+
+  return FALLBACK_RITMO_RULE_SCOPES;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getRuleSeverity(value: unknown): 'on' | 'off' | 'invalid' {
+  const level = Array.isArray(value) ? value[0] : value;
+  if (level === 'error' || level === 'warn' || level === 1 || level === 2) {
+    return 'on';
+  }
+  if (level === 'off' || level === 0) {
+    return 'off';
+  }
+  return 'invalid';
+}
+
+function extractHeadlessPackages(value: unknown): readonly string[] {
+  if (!Array.isArray(value) || value.length < 2 || !isRecord(value[1])) {
+    return [];
+  }
+  const pkgs = value[1].packages;
+  if (!Array.isArray(pkgs)) {
+    return [];
+  }
+  return pkgs.filter((item): item is string => typeof item === 'string');
+}
+
+function overrideMatchesSimFiles(files: unknown): boolean {
+  if (!Array.isArray(files)) {
+    return false;
+  }
+  const patterns = files.filter((item): item is string => typeof item === 'string');
+  return patterns.some((pattern) => {
+    const normalized = pattern.replace(/\\/g, '/');
+    if (normalized === 'src/sim/**' || normalized === './src/sim/**') {
+      return true;
+    }
+    try {
+      return (
+        path.matchesGlob('src/sim/index.ts', normalized) &&
+        path.matchesGlob('src/sim/nested/system.ts', normalized)
+      );
+    } catch {
+      return false;
+    }
+  });
+}
 
 function checkNode(): DoctorCheckResult {
   const version = process.versions.node;
@@ -64,29 +218,94 @@ function checkNode(): DoctorCheckResult {
       };
 }
 
-function checkPnpm(): DoctorCheckResult {
-  const result =
-    process.platform === 'win32'
-      ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'pnpm --version'], {
-          encoding: 'utf8',
-          shell: false,
-        })
-      : spawnSync('pnpm', ['--version'], {
-          encoding: 'utf8',
-          shell: false,
-        });
-  if (result.status === 0 && result.stdout.trim()) {
+function checkPnpm(overrideVersion?: string | null): DoctorCheckResult {
+  let detectedVersion: string | null = null;
+
+  if (overrideVersion !== undefined) {
+    detectedVersion = overrideVersion;
+  } else {
+    const result =
+      process.platform === 'win32'
+        ? spawnSync('cmd.exe', ['/d', '/s', '/c', 'pnpm --version'], {
+            encoding: 'utf8',
+            shell: false,
+          })
+        : spawnSync('pnpm', ['--version'], {
+            encoding: 'utf8',
+            shell: false,
+          });
+    if (result.status === 0 && result.stdout.trim()) {
+      detectedVersion = result.stdout.trim();
+    }
+  }
+
+  if (detectedVersion === null) {
     return {
       id: 'pnpm',
-      status: 'pass',
-      summary: `pnpm ${result.stdout.trim()}`,
+      status: 'warn',
+      summary: 'pnpm not found on PATH',
+      fix: 'Enable pnpm >= 12 via `corepack enable pnpm --install-directory "$env:APPDATA\\npm"` (Windows) or `corepack enable pnpm`.',
     };
   }
+
+  if (!isVersionAtLeast(detectedVersion, '12.0.0')) {
+    return {
+      id: 'pnpm',
+      status: 'fail',
+      summary: `pnpm ${detectedVersion} is below Brought's required >= 12.0.0 floor`,
+      fix: 'Upgrade pnpm to 12.x (`corepack prepare pnpm@latest --activate`).',
+    };
+  }
+
   return {
     id: 'pnpm',
-    status: 'warn',
-    summary: 'pnpm not found on PATH',
-    fix: 'Enable pnpm via `corepack enable pnpm --install-directory "$env:APPDATA\\npm"` (Windows) or `corepack enable pnpm`.',
+    status: 'pass',
+    summary: `pnpm ${detectedVersion} (>= 12.0.0)`,
+  };
+}
+
+function checkPnpmWorkspace(projectDir: string): DoctorCheckResult {
+  const workspacePath = path.join(projectDir, 'pnpm-workspace.yaml');
+  const pkg = readJsonFile<PackageManifest>(path.join(projectDir, 'package.json'));
+  const isEngineRepo = pkg?.name === 'brought';
+
+  if (!existsSync(workspacePath)) {
+    return {
+      id: 'pnpm-workspace',
+      status: 'warn',
+      summary: 'No pnpm-workspace.yaml found (needed by pnpm 12 for Electron allowBuilds + nodeLinker: hoisted)',
+      fix: 'Create pnpm-workspace.yaml with `allowBuilds: { electron: true, electron-winstaller: true }` and `nodeLinker: hoisted`.',
+    };
+  }
+
+  const raw = readFileSync(workspacePath, 'utf8');
+  const hasAllowBuilds = /^\s*allowBuilds\s*:/m.test(raw);
+  const hasElectronBuild = /^\s*electron\s*:\s*true\b/m.test(raw);
+  const hasHoisted = /^\s*nodeLinker\s*:\s*['"]?hoisted['"]?\s*(?:#.*)?$/m.test(raw);
+
+  const missing: string[] = [];
+  if (!hasAllowBuilds || !hasElectronBuild) {
+    missing.push('allowBuilds.electron: true');
+  }
+  if (!isEngineRepo && !hasHoisted) {
+    missing.push('nodeLinker: hoisted');
+  }
+
+  if (missing.length > 0) {
+    return {
+      id: 'pnpm-workspace',
+      status: 'fail',
+      summary: `pnpm-workspace.yaml is missing required pnpm 12 setting(s): ${missing.join(', ')}`,
+      fix: 'Set `allowBuilds: { electron: true, electron-winstaller: true }` and `nodeLinker: hoisted` in pnpm-workspace.yaml.',
+    };
+  }
+
+  return {
+    id: 'pnpm-workspace',
+    status: 'pass',
+    summary: isEngineRepo
+      ? 'pnpm-workspace.yaml configures allowBuilds for Electron'
+      : 'pnpm-workspace.yaml configures allowBuilds + nodeLinker: hoisted',
   };
 }
 
@@ -112,33 +331,173 @@ function checkTypeScript(projectDir: string): DoctorCheckResult {
     };
   }
 
-  const tsconfig = readJsonFile<{ compilerOptions?: Record<string, unknown> }>(
-    path.join(projectDir, 'tsconfig.json'),
-  );
-  if (tsconfig?.compilerOptions) {
-    const opts = tsconfig.compilerOptions;
-    if (opts.strict !== true) {
+  const tsconfigPath = path.join(projectDir, 'tsconfig.json');
+  if (existsSync(tsconfigPath)) {
+    const parsed = parseJsoncFile<{ compilerOptions?: Record<string, unknown> }>(tsconfigPath);
+    if (!parsed.ok) {
       return {
         id: 'typescript',
         status: 'fail',
-        summary: `TypeScript ${version}, but tsconfig.json does not set "strict": true`,
-        fix: 'Enable `"strict": true` in tsconfig.json.',
+        summary: `tsconfig.json is not valid JSONC (${parsed.error})`,
+        fix: 'Fix JSON syntax in tsconfig.json.',
       };
     }
-    if (opts.noErrorTruncation === true) {
-      return {
-        id: 'typescript',
-        status: 'warn',
-        summary: `TypeScript ${version}, but tsconfig.json enables "noErrorTruncation": true`,
-        fix: 'Set `"noErrorTruncation": false` in tsconfig.json (per Ritmo SETUP.md).',
-      };
+
+    const opts = parsed.value?.compilerOptions;
+    if (opts) {
+      if (opts.strict !== true) {
+        return {
+          id: 'typescript',
+          status: 'fail',
+          summary: `TypeScript ${version}, but tsconfig.json does not set "strict": true`,
+          fix: 'Enable `"strict": true` in tsconfig.json.',
+        };
+      }
+      if (opts.noErrorTruncation === true) {
+        return {
+          id: 'typescript',
+          status: 'fail',
+          summary: `TypeScript ${version}, but tsconfig.json enables "noErrorTruncation": true`,
+          fix: 'Set `"noErrorTruncation": false` in tsconfig.json (per AGENTS.md and Ritmo SETUP.md).',
+        };
+      }
+
+      const libs = Array.isArray(opts.lib)
+        ? opts.lib.filter((item): item is string => typeof item === 'string').map((s) => s.toLowerCase())
+        : [];
+      const types = Array.isArray(opts.types)
+        ? opts.types.filter((item): item is string => typeof item === 'string')
+        : null;
+
+      if (libs.includes('dom') || libs.includes('dom.iterable')) {
+        return {
+          id: 'typescript',
+          status: 'fail',
+          summary: `tsconfig.json includes "dom" in compilerOptions.lib, which conflicts with @types/web / @webgpu/types on TS 6/7`,
+          fix: 'Use `"lib": ["ESNext"]` and `"types": ["@types/web", "node"]` in tsconfig.json.',
+        };
+      }
+
+      if (types !== null && !types.includes('@types/web')) {
+        return {
+          id: 'typescript',
+          status: 'warn',
+          summary: `tsconfig.json compilerOptions.types omits "@types/web"`,
+          fix: 'Include `"@types/web"` in `compilerOptions.types` for WebGPU & DOM typing without `"dom"` conflicts.',
+        };
+      }
     }
   }
 
   return {
     id: 'typescript',
     status: 'pass',
-    summary: `TypeScript ${version} (strict config verified)`,
+    summary: `TypeScript ${version} (strict config, noErrorTruncation: false, @types/web verified)`,
+  };
+}
+
+function checkZodVersion(projectDir: string): DoctorCheckResult {
+  const ownRoot = resolveOwnBroughtRoot();
+  const zodDir = resolvePackageDir(projectDir, 'zod', [ownRoot]);
+  if (!zodDir) {
+    return {
+      id: 'zod',
+      status: 'fail',
+      summary: 'zod is not installed (Brought requires Zod >= 4)',
+      fix: 'Run `pnpm add zod@^4`.',
+    };
+  }
+  const version = readJsonFile<PackageManifest>(path.join(zodDir, 'package.json'))?.version ?? '0.0.0';
+  if (!isVersionAtLeast(version, '4.0.0')) {
+    return {
+      id: 'zod',
+      status: 'fail',
+      summary: `zod@${version} is below Brought's required >= 4.0.0 floor`,
+      fix: 'Upgrade `zod` to version 4.x (`pnpm add zod@^4`).',
+    };
+  }
+  return {
+    id: 'zod',
+    status: 'pass',
+    summary: `zod@${version} (>= 4.0.0)`,
+  };
+}
+
+function checkRapierCompat(projectDir: string): DoctorCheckResult {
+  const pkg = readJsonFile<PackageManifest>(path.join(projectDir, 'package.json'));
+  const forbidden = ['@dimforge/rapier2d', '@dimforge/rapier3d'] as const;
+  const detected = new Set<string>();
+
+  for (const group of [
+    pkg?.dependencies,
+    pkg?.devDependencies,
+    pkg?.optionalDependencies,
+    pkg?.peerDependencies,
+  ]) {
+    if (!group) {
+      continue;
+    }
+    for (const name of forbidden) {
+      if (Object.prototype.hasOwnProperty.call(group, name)) {
+        detected.add(name);
+      }
+    }
+  }
+
+  for (const name of forbidden) {
+    const directDir = path.join(projectDir, 'node_modules', ...name.split('/'));
+    if (existsSync(path.join(directDir, 'package.json'))) {
+      detected.add(name);
+    }
+  }
+
+  if (detected.size > 0) {
+    return {
+      id: 'rapier-compat',
+      status: 'fail',
+      summary: `Forbidden non-compat Rapier package(s) detected: ${[...detected].join(', ')}`,
+      fix: 'Remove non-compat Rapier packages and use `@dimforge/rapier2d-compat` / `@dimforge/rapier3d-compat` via `brought/physics2d` or `brought/physics3d`.',
+    };
+  }
+
+  return {
+    id: 'rapier-compat',
+    status: 'pass',
+    summary: 'No forbidden non-compat @dimforge/rapier2d/3d packages detected',
+  };
+}
+
+function checkOxlintTools(projectDir: string): DoctorCheckResult {
+  const ownRoot = resolveOwnBroughtRoot();
+  const oxlintDir = resolvePackageDir(projectDir, 'oxlint', [ownRoot]);
+  const tsgolintDir = resolvePackageDir(projectDir, 'oxlint-tsgolint', [ownRoot]);
+
+  const missing: string[] = [];
+  if (!oxlintDir) {
+    missing.push('oxlint');
+  }
+  if (!tsgolintDir) {
+    missing.push('oxlint-tsgolint');
+  }
+
+  if (missing.length > 0) {
+    return {
+      id: 'oxlint-tools',
+      status: 'fail',
+      summary: `Missing type-aware linting tool(s): ${missing.join(', ')}`,
+      fix: `Install missing tool(s) with \`pnpm add -D ${missing.join(' ')}\` (required for \`oxlint --type-aware\`).`,
+    };
+  }
+
+  const oxlintVer =
+    readJsonFile<PackageManifest>(path.join(oxlintDir!, 'package.json'))?.version ?? 'unknown';
+  const tsgolintVer =
+    readJsonFile<PackageManifest>(path.join(tsgolintDir!, 'package.json'))?.version ?? 'unknown';
+
+  return {
+    id: 'oxlint-tools',
+    status: 'pass',
+    summary: `oxlint@${oxlintVer} + oxlint-tsgolint@${tsgolintVer} ready for --type-aware`,
   };
 }
 
@@ -314,7 +673,10 @@ function checkPixiCompatibility(projectDir: string): DoctorCheckResult {
 
 function checkSkillLinks(projectDir: string): DoctorCheckResult {
   const expected = resolveExpectedSkills(projectDir);
-  const skillsRoot = path.join(projectDir, '.agents', 'skills');
+  const candidateRoots = [
+    path.join(projectDir, '.agents', 'skills'),
+    path.join(projectDir, '.claude', 'skills'),
+  ];
 
   const missing: string[] = [];
   const copied: string[] = [];
@@ -322,31 +684,52 @@ function checkSkillLinks(projectDir: string): DoctorCheckResult {
   let linkedCount = 0;
 
   for (const spec of expected) {
-    const linkPath = path.join(skillsRoot, spec.name);
-    let stat: ReturnType<typeof lstatSync> | null = null;
-    try {
-      stat = lstatSync(linkPath);
-    } catch {
-      stat = null;
-    }
+    let status: 'linked' | 'copied' | 'broken' | 'missing' = 'missing';
 
-    if (stat === null) {
-      missing.push(spec.name);
-      continue;
-    }
-    if (!stat.isSymbolicLink()) {
-      copied.push(spec.name);
-      continue;
-    }
-    try {
-      const target = realpathSync(linkPath);
-      if (!existsSync(path.join(target, 'SKILL.md'))) {
-        broken.push(spec.name);
+    for (const root of candidateRoots) {
+      const linkPath = path.join(root, spec.name);
+      let stat: ReturnType<typeof lstatSync> | null = null;
+      try {
+        stat = lstatSync(linkPath);
+      } catch {
+        stat = null;
+      }
+
+      if (stat === null) {
         continue;
       }
+
+      if (!stat.isSymbolicLink()) {
+        if (status === 'missing') {
+          status = 'copied';
+        }
+        continue;
+      }
+
+      try {
+        const target = realpathSync(linkPath);
+        if (existsSync(path.join(target, 'SKILL.md'))) {
+          status = 'linked';
+          break;
+        }
+        if (status === 'missing') {
+          status = 'broken';
+        }
+      } catch {
+        if (status === 'missing') {
+          status = 'broken';
+        }
+      }
+    }
+
+    if (status === 'linked') {
       linkedCount++;
-    } catch {
+    } else if (status === 'copied') {
+      copied.push(spec.name);
+    } else if (status === 'broken') {
       broken.push(spec.name);
+    } else {
+      missing.push(spec.name);
     }
   }
 
@@ -372,7 +755,7 @@ function checkSkillLinks(projectDir: string): DoctorCheckResult {
   return {
     id: 'agent-skills',
     status: 'pass',
-    summary: `All ${linkedCount}/${expected.length} official agent skills linked cleanly in .agents/skills/`,
+    summary: `All ${linkedCount}/${expected.length} official agent skills linked cleanly (.agents/skills/ or .claude/skills/)`,
   };
 }
 
@@ -387,61 +770,297 @@ function checkOxlintConfig(projectDir: string): DoctorCheckResult {
     };
   }
 
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-  } catch (err) {
+  const parsedResult = parseJsoncFile<unknown>(configPath);
+  if (!parsedResult.ok) {
     return {
       id: 'oxlint-config',
       status: 'fail',
-      summary: `.oxlintrc.json is not valid JSON (${err instanceof Error ? err.message : String(err)})`,
-      fix: 'Fix JSON syntax in .oxlintrc.json.',
+      summary: `.oxlintrc.json is not valid JSONC (${parsedResult.error})`,
+      fix: 'Fix JSONC syntax in .oxlintrc.json.',
     };
   }
 
+  if (!isRecord(parsedResult.value)) {
+    return {
+      id: 'oxlint-config',
+      status: 'fail',
+      summary: '.oxlintrc.json must be a JSON object',
+      fix: 'Replace .oxlintrc.json with a valid flat oxlint configuration object.',
+    };
+  }
+
+  const parsed = parsedResult.value;
   if (parsed.extends !== undefined) {
     return {
       id: 'oxlint-config',
       status: 'fail',
       summary: '.oxlintrc.json uses "extends", which disables ritmo-devtools simulation coverage checks',
-      fix: 'Flatten .oxlintrc.json so all 22 ritmo/* rules are listed directly without "extends".',
+      fix: 'Flatten .oxlintrc.json so all ritmo/* rules are listed directly without "extends".',
     };
   }
 
-  const configured = new Set<string>();
-  const collectRules = (rulesObj: unknown): void => {
-    if (typeof rulesObj !== 'object' || rulesObj === null || Array.isArray(rulesObj)) {
-      return;
-    }
-    for (const key of Object.keys(rulesObj as Record<string, unknown>)) {
-      if (key.startsWith('ritmo/')) {
-        configured.add(key);
+  const jsPlugins = parsed.jsPlugins;
+  const hasPlugin =
+    Array.isArray(jsPlugins) &&
+    jsPlugins.some(
+      (entry) =>
+        entry === RITMO_PLUGIN_PACKAGE ||
+        (isRecord(entry) && entry.specifier === RITMO_PLUGIN_PACKAGE),
+    );
+  if (!hasPlugin) {
+    return {
+      id: 'oxlint-config',
+      status: 'fail',
+      summary: `.oxlintrc.json does not enable "${RITMO_PLUGIN_PACKAGE}" in "jsPlugins"`,
+      fix: `Add "${RITMO_PLUGIN_PACKAGE}" to "jsPlugins" in .oxlintrc.json.`,
+    };
+  }
+
+  const expectedScopes = loadExpectedRitmoRuleScopes(projectDir);
+  const topRules = isRecord(parsed.rules) ? parsed.rules : {};
+  const overrides = Array.isArray(parsed.overrides) ? parsed.overrides.filter(isRecord) : [];
+  const simOverrides = overrides.filter((ov) => overrideMatchesSimFiles(ov.files));
+
+  const missingRules: string[] = [];
+  const disabledRules: string[] = [];
+  const wrongScopeRules: string[] = [];
+
+  for (const [shortName, scope] of Object.entries(expectedScopes)) {
+    const fullName = `ritmo/${shortName}`;
+    if (scope === 'everywhere') {
+      if (!Object.prototype.hasOwnProperty.call(topRules, fullName)) {
+        // Check if accidentally placed only inside an override.
+        const inOverride = overrides.some(
+          (ov) => isRecord(ov.rules) && Object.prototype.hasOwnProperty.call(ov.rules, fullName),
+        );
+        if (inOverride) {
+          wrongScopeRules.push(fullName);
+        } else {
+          missingRules.push(fullName);
+        }
+        continue;
       }
-    }
-  };
-  collectRules(parsed.rules);
-  if (Array.isArray(parsed.overrides)) {
-    for (const override of parsed.overrides) {
-      if (typeof override === 'object' && override !== null) {
-        collectRules((override as Record<string, unknown>).rules);
+      if (getRuleSeverity(topRules[fullName]) !== 'on') {
+        disabledRules.push(fullName);
+      }
+    } else {
+      // Simulation rule: must be enabled at top level OR in a simulation override matching src/sim/**.
+      const topSet = Object.prototype.hasOwnProperty.call(topRules, fullName);
+      let effectiveState: 'missing' | 'on' | 'off' = topSet
+        ? getRuleSeverity(topRules[fullName]) === 'on'
+          ? 'on'
+          : 'off'
+        : 'missing';
+
+      for (const ov of simOverrides) {
+        if (isRecord(ov.rules) && Object.prototype.hasOwnProperty.call(ov.rules, fullName)) {
+          effectiveState = getRuleSeverity(ov.rules[fullName]) === 'on' ? 'on' : 'off';
+        }
+      }
+
+      if (effectiveState === 'missing') {
+        missingRules.push(fullName);
+      } else if (effectiveState === 'off') {
+        disabledRules.push(fullName);
       }
     }
   }
 
-  const missingRules = EXPECTED_RITMO_OXLINT_RULES.filter((rule) => !configured.has(rule));
+  if (simOverrides.length === 0) {
+    const allSimOnTop = Object.entries(expectedScopes)
+      .filter(([, scope]) => scope === 'simulation')
+      .every(([shortName]) => getRuleSeverity(topRules[`ritmo/${shortName}`]) === 'on');
+    if (!allSimOnTop) {
+      return {
+        id: 'oxlint-config',
+        status: 'fail',
+        summary: '.oxlintrc.json is missing an overrides entry covering "src/sim/**"',
+        fix: 'Add an overrides entry with `"files": ["src/sim/**"]` enabling all simulation ritmo/* rules.',
+      };
+    }
+  }
+
+  const issues: string[] = [];
   if (missingRules.length > 0) {
+    issues.push(`missing ${missingRules.length} rule(s): ${missingRules.join(', ')}`);
+  }
+  if (disabledRules.length > 0) {
+    issues.push(`disabled ("off"/0) rule(s): ${disabledRules.join(', ')}`);
+  }
+  if (wrongScopeRules.length > 0) {
+    issues.push(`global rule(s) scoped only to overrides: ${wrongScopeRules.join(', ')}`);
+  }
+
+  if (issues.length > 0) {
     return {
       id: 'oxlint-config',
       status: 'fail',
-      summary: `.oxlintrc.json is missing ${missingRules.length} ritmo/* rule(s): ${missingRules.join(', ')}`,
-      fix: 'Add every missing rule from @typeonce/oxlint-plugin-ritmo to .oxlintrc.json.',
+      summary: `.oxlintrc.json invalid: ${issues.join('; ')}`,
+      fix: 'Enable every required @typeonce/oxlint-plugin-ritmo rule with "error" in its proper scope (top-level or src/sim/** override).',
+    };
+  }
+
+  // Verify `ritmo/keep-simulation-headless` blocks Brought render/audio/electron + Pixi packages.
+  let headlessRuleValue: unknown = topRules['ritmo/keep-simulation-headless'];
+  for (const ov of simOverrides) {
+    if (
+      isRecord(ov.rules) &&
+      Object.prototype.hasOwnProperty.call(ov.rules, 'ritmo/keep-simulation-headless')
+    ) {
+      headlessRuleValue = ov.rules['ritmo/keep-simulation-headless'];
+    }
+  }
+  const blockedPackages = new Set(extractHeadlessPackages(headlessRuleValue));
+  const missingBlocked = REQUIRED_HEADLESS_PACKAGES.filter((pkg) => !blockedPackages.has(pkg));
+  if (missingBlocked.length > 0) {
+    return {
+      id: 'oxlint-config',
+      status: 'fail',
+      summary: `ritmo/keep-simulation-headless is missing blocked package(s): ${missingBlocked.join(', ')}`,
+      fix: `Include ${JSON.stringify(REQUIRED_HEADLESS_PACKAGES)} in ritmo/keep-simulation-headless options.packages.`,
+    };
+  }
+
+  const totalRules = Object.keys(expectedScopes).length;
+  return {
+    id: 'oxlint-config',
+    status: 'pass',
+    summary: `Flat .oxlintrc.json enables all ${totalRules} ritmo/* rules, src/sim/** overrides, and headless package blocks`,
+  };
+}
+
+function normalizeOutDir(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    return 'dist-web';
+  }
+  return raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+function checkBroughtConfig(projectDir: string): DoctorCheckResult {
+  const configPath = path.join(projectDir, 'brought.config.json');
+  if (!existsSync(configPath)) {
+    const pkg = readJsonFile<PackageManifest>(path.join(projectDir, 'package.json'));
+    if (pkg?.name === 'brought') {
+      return {
+        id: 'brought-config',
+        status: 'pass',
+        summary: 'Engine repository root (no game brought.config.json required)',
+      };
+    }
+    return {
+      id: 'brought-config',
+      status: 'warn',
+      summary: 'No brought.config.json found in project root',
+      fix: 'Create brought.config.json with id, name, targetFps, renderer, desktop, and web settings.',
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(configPath, 'utf8'));
+  } catch (err) {
+    return {
+      id: 'brought-config',
+      status: 'fail',
+      summary: `brought.config.json is not valid JSON (${err instanceof Error ? err.message : String(err)})`,
+      fix: 'Fix JSON syntax in brought.config.json.',
+    };
+  }
+
+  if (!isRecord(parsed)) {
+    return {
+      id: 'brought-config',
+      status: 'fail',
+      summary: 'brought.config.json must be a JSON object',
+      fix: 'Use a JSON object conforming to brought/config.schema.json.',
+    };
+  }
+
+  const errors: string[] = [];
+  if (typeof parsed.id !== 'string' || parsed.id.trim().length === 0) {
+    errors.push('missing non-empty string "id"');
+  }
+  if (typeof parsed.name !== 'string' || parsed.name.trim().length === 0) {
+    errors.push('missing non-empty string "name"');
+  }
+  if (
+    parsed.targetFps !== undefined &&
+    (typeof parsed.targetFps !== 'number' ||
+      !Number.isSafeInteger(parsed.targetFps) ||
+      parsed.targetFps <= 0)
+  ) {
+    errors.push('"targetFps" must be a positive integer');
+  }
+
+  if (parsed.renderer !== undefined) {
+    if (!isRecord(parsed.renderer)) {
+      errors.push('"renderer" must be an object');
+    } else if (parsed.renderer.preference !== undefined) {
+      if (!Array.isArray(parsed.renderer.preference) || parsed.renderer.preference.length === 0) {
+        errors.push('"renderer.preference" must be a non-empty array');
+      } else {
+        for (const item of parsed.renderer.preference) {
+          if (item !== 'webgpu' && item !== 'webgl') {
+            errors.push(`"renderer.preference" contains forbidden backend ${JSON.stringify(item)} (only "webgpu" and "webgl" are allowed)`);
+          }
+        }
+      }
+    }
+  }
+
+  if (parsed.desktop !== undefined) {
+    if (!isRecord(parsed.desktop)) {
+      errors.push('"desktop" must be an object');
+    } else {
+      const mode = parsed.desktop.windowMode;
+      if (mode !== undefined && mode !== 'borderless' && mode !== 'windowed' && mode !== 'fullscreen') {
+        errors.push(`invalid desktop.windowMode ${JSON.stringify(mode)}`);
+      }
+      const scheme = parsed.desktop.scheme;
+      if (scheme !== undefined) {
+        const cleaned = typeof scheme === 'string' ? scheme.trim().toLowerCase().replace(/:+$/, '') : '';
+        if (!/^[a-z][a-z0-9+.-]*$/.test(cleaned)) {
+          errors.push(`invalid desktop.scheme ${JSON.stringify(scheme)}`);
+        }
+      }
+    }
+  }
+
+  // Check outDir drift across web.outDir, desktop.distWebDir, and electron-builder.yml.
+  const webOutDir = normalizeOutDir(isRecord(parsed.web) ? parsed.web.outDir : undefined);
+  const desktopDistWebDir = normalizeOutDir(
+    isRecord(parsed.desktop) ? parsed.desktop.distWebDir : undefined,
+  );
+  if (webOutDir !== desktopDistWebDir) {
+    errors.push(
+      `outDir drift: web.outDir ("${webOutDir}") !== desktop.distWebDir ("${desktopDistWebDir}")`,
+    );
+  }
+
+  const builderPath = path.join(projectDir, 'electron-builder.yml');
+  if (existsSync(builderPath)) {
+    const builderRaw = readFileSync(builderPath, 'utf8');
+    const expectedGlob = `${webOutDir}/**/*`;
+    if (!builderRaw.includes(expectedGlob) && !builderRaw.includes(`${webOutDir}/`)) {
+      errors.push(
+        `outDir drift: electron-builder.yml does not include "${expectedGlob}" matching web.outDir`,
+      );
+    }
+  }
+
+  if (errors.length > 0) {
+    return {
+      id: 'brought-config',
+      status: 'fail',
+      summary: `brought.config.json validation failed: ${errors.join('; ')}`,
+      fix: 'Align brought.config.json with brought/config.schema.json and keep web.outDir, desktop.distWebDir, and electron-builder.yml in sync.',
     };
   }
 
   return {
-    id: 'oxlint-config',
+    id: 'brought-config',
     status: 'pass',
-    summary: 'Flat .oxlintrc.json configures all 22 ritmo/* rules',
+    summary: `brought.config.json valid (outDir="${webOutDir}" synced across web, desktop, and electron-builder)`,
   };
 }
 
@@ -473,16 +1092,24 @@ function checkElectronReadiness(projectDir: string): DoctorCheckResult {
 /**
  * Runs all Brought environment and project health checks.
  */
-export function runDoctor(projectDir: string = process.cwd()): DoctorReport {
+export function runDoctor(
+  projectDir: string = process.cwd(),
+  options: RunDoctorOptions = {},
+): DoctorReport {
   const resolved = path.resolve(projectDir);
   const checks: DoctorCheckResult[] = [
     checkNode(),
-    checkPnpm(),
+    checkPnpm(options.pnpmVersion),
+    checkPnpmWorkspace(resolved),
     checkTypeScript(resolved),
+    checkZodVersion(resolved),
+    checkRapierCompat(resolved),
     checkRitmoVersions(resolved),
     checkPixiCompatibility(resolved),
+    checkOxlintTools(resolved),
     checkSkillLinks(resolved),
     checkOxlintConfig(resolved),
+    checkBroughtConfig(resolved),
     checkElectronReadiness(resolved),
   ];
 

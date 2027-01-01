@@ -16,6 +16,12 @@ export interface CreateGameOptions {
   readonly name?: string;
   /** Overwrite existing files if target directory already exists. Defaults to `false`. */
   readonly force?: boolean;
+  /** Include starter Rapier `-compat` physics module (`brought/physics2d` or `brought/physics3d`). */
+  readonly physics?: boolean;
+  /** Include starter procedural + `@pixi/sound` audio helper module (`src/view/audio.ts`). */
+  readonly audio?: boolean;
+  /** Include starter `@typeonce/ritmo-netcode` rollback setup & `assertRollbackDeterminism` test. */
+  readonly netcode?: boolean;
 }
 
 export interface CreateGameResult {
@@ -23,6 +29,11 @@ export interface CreateGameResult {
   readonly slug: string;
   readonly title: string;
   readonly template: BroughtTemplate;
+  readonly features: {
+    readonly physics: boolean;
+    readonly audio: boolean;
+    readonly netcode: boolean;
+  };
   readonly files: readonly string[];
 }
 
@@ -32,9 +43,9 @@ export interface CreateGameResult {
  * `save-schema-unpinned` on the very first run!
  */
 export const TEMPLATE_SAVE_FINGERPRINTS: Readonly<Record<BroughtTemplate, string>> = {
-  mixed: '5bdc43c119d938c4',
-  '2d': 'ea7bf54e9c8dc61f',
-  '3d': '562704613a29b0f7',
+  mixed: '7beae17a81be2178',
+  '2d': '76c94b182c4c7df5',
+  '3d': 'b54381e9f572d03c',
 };
 
 /**
@@ -97,8 +108,17 @@ function buildPackageJson(
   slug: string,
   title: string,
   engineSpec: string | undefined,
+  netcode: boolean,
 ): Record<string, unknown> {
   const v = getBroughtPinnedVersions();
+  const dependencies: Record<string, string> = {
+    '@typeonce/ritmo': v.ritmo,
+    '@typeonce/ritmo-browser': v.ritmo,
+    ...(netcode ? { '@typeonce/ritmo-netcode': v.ritmo } : {}),
+    brought: engineSpec ?? `^${v.brought}`,
+    zod: v.zod,
+  };
+
   return {
     name: slug,
     version: '0.1.0',
@@ -110,8 +130,11 @@ function buildPackageJson(
       node: '>=22.19.0',
     },
     scripts: {
+      prepare: 'brought sync-skills',
       dev: 'brought dev',
       'dev:desktop': 'brought dev --desktop',
+      preview: 'brought preview',
+      clean: 'brought clean',
       build: 'brought build',
       'build:desktop': 'brought build --desktop',
       'build:desktop:unpack': 'brought build --desktop --unpack',
@@ -121,17 +144,15 @@ function buildPackageJson(
       lint: 'oxlint --type-aware',
       'lint:ritmo': 'ritmo-devtools lint src/lint.ts',
       test: 'vitest run',
+      'test:browser': 'vitest run --config vitest.browser.config.ts',
+      'test:smoke': 'brought dev --desktop --smoke 3000',
       check: 'pnpm run typecheck && pnpm run lint && pnpm run lint:ritmo && pnpm run test',
     },
-    dependencies: {
-      '@typeonce/ritmo': v.ritmo,
-      '@typeonce/ritmo-browser': v.ritmo,
-      brought: engineSpec ?? `^${v.brought}`,
-      zod: v.zod,
-    },
+    dependencies,
     devDependencies: {
       '@typeonce/oxlint-plugin-ritmo': v.ritmo,
       '@typeonce/ritmo-devtools': v.ritmo,
+      '@typeonce/ritmo-tools': v.ritmoTools,
       '@types/node': v.typesNode,
       '@types/web': v.typesWeb,
       '@vitest/browser-playwright': v.vitestBrowserPlaywright,
@@ -175,6 +196,7 @@ function buildTsConfig(): Record<string, unknown> {
 
 function buildBroughtConfig(slug: string, title: string): Record<string, unknown> {
   return {
+    $schema: './node_modules/brought/brought.config.schema.json',
     id: slug,
     name: title,
     version: '0.1.0',
@@ -204,6 +226,10 @@ function buildBroughtConfig(slug: string, title: string): Record<string, unknown
       webgpuUnsafe: false,
       scheme: 'brought',
       distWebDir: 'dist-web',
+      backgroundThrottling: true,
+      allowedPermissions: ['fullscreen', 'pointerLock'],
+      persistWindowState: true,
+      singleInstance: true,
     },
     web: {
       base: './',
@@ -215,6 +241,7 @@ function buildBroughtConfig(slug: string, title: string): Record<string, unknown
 function buildElectronBuilderYml(slug: string, title: string): string {
   return `appId: com.brought.${slug}
 productName: ${JSON.stringify(title)}
+artifactName: "\${productName}-\${version}-\${os}-\${arch}.\${ext}"
 directories:
   output: release
 asar: true
@@ -227,16 +254,29 @@ files:
   - "!.agents/**/*"
   - "!node_modules/**/*"
   - node_modules/brought/package.json
-  - node_modules/brought/dist/electron/**/*
+  - node_modules/brought/dist/electron/**/*.js
+  - node_modules/brought/dist/electron/**/*.cjs
+  - "!node_modules/brought/dist/electron/index.js"
+  - "!node_modules/brought/dist/electron/**/*.d.ts"
+  - "!node_modules/brought/dist/electron/**/*.d.cts"
+  - "!node_modules/brought/dist/electron/**/*.map"
 win:
   target:
     - nsis
     - zip
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
 mac:
+  category: public.app-category.games
+  hardenedRuntime: true
   target:
     - dmg
     - zip
 linux:
+  category: Game
   target:
     - AppImage
     - tar.gz
@@ -247,19 +287,40 @@ function buildSimSchema(template: BroughtTemplate): string {
   const has2D = template === '2d' || template === 'mixed';
   const has3D = template === '3d' || template === 'mixed';
 
+  const coreImports: string[] = [
+    'Controls',
+    'createBroughtClock',
+    'Descriptor',
+    'InputCapture',
+    'Keyboard',
+    'Schema',
+    'z',
+    'type AudioService',
+  ];
+  if (has2D) {
+    coreImports.push('createTransform2DFragment');
+  }
+  if (has3D) {
+    coreImports.push('createTransform3DFragment');
+  }
+
+  const fragmentDecls: string[] = [];
   const componentDecls: string[] = [
     `export const Actor = Descriptor.ConstructedComponent(`,
     `  z.object({ label: z.string() }),`,
     `)('Game/Actor');`,
   ];
   const componentKeys = ['Actor'];
+  const bindArgs: string[] = [];
 
   if (has2D) {
+    fragmentDecls.push(`export const transform2D = createTransform2DFragment('Game');`);
+    bindArgs.push('transform2D');
     componentDecls.push(
       '',
-      `export const Position2D = Descriptor.ConstructedComponent(`,
-      `  z.object({ x: z.number(), y: z.number() }),`,
-      `)('Game/Position2D');`,
+      `export const Renderable2D = Descriptor.ConstructedComponent(`,
+      `  z.object({ kind: z.enum(['beacon-2d']) }),`,
+      `)('Game/Renderable2D');`,
       '',
       `export const Orbit2D = Descriptor.ConstructedComponent(`,
       `  z.object({`,
@@ -271,15 +332,17 @@ function buildSimSchema(template: BroughtTemplate): string {
       `  }),`,
       `)('Game/Orbit2D');`,
     );
-    componentKeys.push('Position2D', 'Orbit2D');
+    componentKeys.push('Renderable2D', 'Orbit2D');
   }
 
   if (has3D) {
+    fragmentDecls.push(`export const transform3D = createTransform3DFragment('Game');`);
+    bindArgs.push('transform3D');
     componentDecls.push(
       '',
-      `export const Position3D = Descriptor.ConstructedComponent(`,
-      `  z.object({ x: z.number(), y: z.number(), z: z.number() }),`,
-      `)('Game/Position3D');`,
+      `export const Renderable3D = Descriptor.ConstructedComponent(`,
+      `  z.object({ kind: z.enum(['beacon-3d']) }),`,
+      `)('Game/Renderable3D');`,
       '',
       `export const Orbit3D = Descriptor.ConstructedComponent(`,
       `  z.object({`,
@@ -289,36 +352,95 @@ function buildSimSchema(template: BroughtTemplate): string {
       `  }),`,
       `)('Game/Orbit3D');`,
     );
-    componentKeys.push('Position3D', 'Orbit3D');
+    componentKeys.push('Renderable3D', 'Orbit3D');
   }
 
-  return `import { Clock, Descriptor, Schema } from '@typeonce/ritmo';
-import { z } from 'zod';
+  const bindSpread =
+    bindArgs.length > 0 ? `${bindArgs.join(', ')}, ` : '';
 
-export const STEP = Clock.hz(60);
+  return `import {
+  ${coreImports.sort().join(',\n  ')},
+} from 'brought/core';
 
-export const Time = Clock.resource('Game/Time', STEP);
+export const DEFAULT_TARGET_FPS = 60 as const;
+
+export const Actions = Controls.actions({
+  buttons: ['pulse'],
+  vectors: ['move'],
+});
+
+export const keyBindings = {
+  move: Keyboard.vector({
+    up: ['ArrowUp', 'w'],
+    down: ['ArrowDown', 's'],
+    left: ['ArrowLeft', 'a'],
+    right: ['ArrowRight', 'd'],
+  }),
+  pulse: [' '],
+} as const;
+
+export function makeControls(devices: {
+  readonly keyboard: Keyboard.Actions<typeof keyBindings>;
+}) {
+  return Actions.merge(devices);
+}
+
+export function createIdleControlsSnapshot() {
+  return Actions.idle({
+    keyboard: Keyboard.idle(keyBindings),
+  });
+}
+
+export const ControlsInput = Descriptor.Service<
+  InputCapture.SourceOf<ReturnType<typeof makeControls>>
+>()('Game/Controls');
+
+export const Audio = Descriptor.Service<AudioService>()('Game/Audio');
+
+export const Input = Descriptor.TransientResource<
+  InputCapture.SnapshotOf<typeof ControlsInput>
+>()('Game/Input');
+
 export const TickCount = Descriptor.ConstructedResource(z.int().min(0))('Game/TickCount');
+export const Offset = Descriptor.ConstructedResource(
+  z.object({ x: z.number(), y: z.number() }),
+)('Game/Offset');
+
+export const SfxEvent = Descriptor.Event<{ readonly cue: string }>()('Game/SfxEvent');
+
+${fragmentDecls.join('\n')}
 
 ${componentDecls.join('\n')}
 
-const Root = Schema.defineRoot('Game');
+export const Root = Schema.defineRoot('Game');
 
-const schema = Schema.fragment({
-  components: {
-    ${componentKeys.join(',\n    ')},
-  },
-  resources: {
-    Time,
-    TickCount,
-  },
-});
+export function createGameClock(targetFps: number = DEFAULT_TARGET_FPS) {
+  return createBroughtClock(targetFps, 'Game/Time');
+}
 
-type SchemaOf = typeof schema;
+export type GameClock = ReturnType<typeof createGameClock>;
+
+export function bindGame(clock: GameClock) {
+  const coreFragment = Schema.fragment({
+    components: {
+      ${componentKeys.join(',\n      ')},
+    },
+    resources: {
+      Time: clock.Time,
+      TickCount,
+      Offset,
+      Input,
+    },
+    events: {
+      SfxEvent,
+    },
+  });
+  return Schema.bind(${bindSpread}coreFragment, Root);
+}
+
+export type BoundGame = ReturnType<typeof bindGame>;
+type SchemaOf = BoundGame['schema'];
 export interface GameSchema extends SchemaOf {}
-
-const named: GameSchema = schema;
-export const Game = Schema.bind(named, Root);
 `;
 }
 
@@ -326,255 +448,723 @@ function buildSimSystems(template: BroughtTemplate): string {
   const has2D = template === '2d' || template === 'mixed';
   const has3D = template === '3d' || template === 'mixed';
 
-  const imports: string[] = ['Actor', 'Game', 'TickCount', 'Time'];
+  const coreImports: string[] = ['Clock', 'Command', 'InputCapture', 'Ops'];
+  if (has3D) {
+    coreImports.push('quatFromAxisAngle');
+  }
+
+  const schemaImports: string[] = [
+    'Actor',
+    'ControlsInput',
+    'Input',
+    'Offset',
+    'SfxEvent',
+    'TickCount',
+    'type BoundGame',
+    'type GameClock',
+  ];
   if (has2D) {
-    imports.push('Orbit2D', 'Position2D');
+    schemaImports.push('Orbit2D', 'Renderable2D', 'transform2D');
   }
   if (has3D) {
-    imports.push('Orbit3D', 'Position3D');
+    schemaImports.push('Orbit3D', 'Renderable3D', 'transform3D');
   }
 
   const spawnComponents: string[] = ['Actor'];
   const spawnCalls: string[] = [];
 
   if (has2D) {
-    spawnComponents.push('Position2D', 'Orbit2D');
+    spawnComponents.push(
+      'Renderable2D',
+      'transform2D.Transform',
+      'transform2D.PreviousTransform',
+      'Orbit2D',
+    );
     spawnCalls.push(
-      `    commands.spawn(`,
-      `      Game.Command.spawn(`,
-      `        [Actor, { label: 'beacon-2d' }],`,
-      `        [Position2D, { x: 140, y: 0 }],`,
-      `        [Orbit2D, { centerX: 0, centerY: 0, radius: 140, speed: 1.5, phase: 0 }],`,
-      `      ),`,
-      `    );`,
+      `      const initial2D = { x: 140, y: 0, rotation: 0, scaleX: 1, scaleY: 1 };`,
+      `      commands.spawn(`,
+      `        Game.Command.spawn(`,
+      `          [Actor, { label: 'beacon-2d' }],`,
+      `          [Renderable2D, { kind: 'beacon-2d' }],`,
+      `          [transform2D.Transform, initial2D],`,
+      `          [transform2D.PreviousTransform, initial2D],`,
+      `          [Orbit2D, { centerX: 0, centerY: 0, radius: 140, speed: 1.5, phase: 0 }],`,
+      `        ),`,
+      `      );`,
     );
   }
 
   if (has3D) {
-    spawnComponents.push('Position3D', 'Orbit3D');
+    spawnComponents.push(
+      'Renderable3D',
+      'transform3D.Transform',
+      'transform3D.PreviousTransform',
+      'Orbit3D',
+    );
     spawnCalls.push(
-      `    commands.spawn(`,
-      `      Game.Command.spawn(`,
-      `        [Actor, { label: 'beacon-3d' }],`,
-      `        [Position3D, { x: 2.2, y: 0.6, z: 0 }],`,
-      `        [Orbit3D, { radius: 2.2, speed: 1.1, phase: 0 }],`,
-      `      ),`,
-      `    );`,
+      `      const initial3D = {`,
+      `        position: { x: 2.2, y: 0.6, z: 0 },`,
+      `        rotation: { x: 0, y: 0, z: 0, w: 1 },`,
+      `        scale: { x: 1, y: 1, z: 1 },`,
+      `      };`,
+      `      commands.spawn(`,
+      `        Game.Command.spawn(`,
+      `          [Actor, { label: 'beacon-3d' }],`,
+      `          [Renderable3D, { kind: 'beacon-3d' }],`,
+      `          [transform3D.Transform, initial3D],`,
+      `          [transform3D.PreviousTransform, initial3D],`,
+      `          [Orbit3D, { radius: 2.2, speed: 1.1, phase: 0 }],`,
+      `        ),`,
+      `      );`,
     );
   }
 
-  const orbitSystems: string[] = [];
-  const updateSteps: string[] = ['AdvanceTime', 'IncrementTick'];
+  const systemsBody: string[] = [];
+  const updateSteps: string[] = ['CaptureInput', 'AdvanceTime', 'IncrementTick', 'ApplyControls'];
 
   if (has2D) {
-    orbitSystems.push(`export const StepOrbit2D = Game.System(
-  'Game/StepOrbit2D',
-  {
-    resources: {
-      time: Game.System.readResource(Time),
+    systemsBody.push(`  const SnapshotPrevTransform2D = Game.System(
+    'Game/SnapshotPrevTransform2D',
+    {
+      queries: {
+        actors: Game.Query({
+          selection: {
+            prev: Game.Query.write(transform2D.PreviousTransform),
+            current: Game.Query.read(transform2D.Transform),
+          },
+        }),
+      },
     },
-    queries: {
-      orbiters: Game.Query({
-        selection: {
-          position: Game.Query.write(Position2D),
-          orbit: Game.Query.read(Orbit2D),
-        },
-        with: [Actor],
-      }),
-    },
-  },
-  ({ resources, queries }) => {
-    const elapsed = Clock.elapsed(resources.time.get());
-    for (const { count, position, orbit } of queries.orbiters.each()) {
-      for (let i = 0; i < count; i++) {
-        const cfg = orbit[i]!;
-        const angle = cfg.phase + elapsed * cfg.speed;
-        position[i] = {
-          x: cfg.centerX + Ops.cos(angle) * cfg.radius,
-          y: cfg.centerY + Ops.sin(angle) * cfg.radius,
-        };
+    ({ queries }) => {
+      for (const { count, prev, current } of queries.actors.each()) {
+        for (let i = 0; i < count; i++) {
+          prev[i] = current[i]!;
+        }
       }
-    }
-  },
-);`);
-    updateSteps.push('StepOrbit2D');
+    },
+  );
+
+  const StepOrbit2D = Game.System(
+    'Game/StepOrbit2D',
+    {
+      resources: {
+        time: Game.System.readResource(clock.Time),
+        offset: Game.System.readResource(Offset),
+      },
+      queries: {
+        orbiters: Game.Query({
+          selection: {
+            transform: Game.Query.write(transform2D.Transform),
+            orbit: Game.Query.read(Orbit2D),
+          },
+          with: [Actor],
+        }),
+      },
+    },
+    ({ resources, queries }) => {
+      const elapsed = Clock.elapsed(resources.time.get());
+      const offset = resources.offset.get();
+      for (const { count, transform, orbit } of queries.orbiters.each()) {
+        for (let i = 0; i < count; i++) {
+          const cfg = orbit[i]!;
+          const angle = cfg.phase + elapsed * cfg.speed;
+          transform[i] = {
+            x: cfg.centerX + offset.x + Ops.cos(angle) * cfg.radius,
+            y: cfg.centerY + offset.y + Ops.sin(angle) * cfg.radius,
+            rotation: angle,
+            scaleX: 1,
+            scaleY: 1,
+          };
+        }
+      }
+    },
+  );`);
+    updateSteps.push('SnapshotPrevTransform2D', 'StepOrbit2D');
   }
 
   if (has3D) {
-    orbitSystems.push(`export const StepOrbit3D = Game.System(
-  'Game/StepOrbit3D',
-  {
-    resources: {
-      time: Game.System.readResource(Time),
+    systemsBody.push(`  const SnapshotPrevTransform3D = Game.System(
+    'Game/SnapshotPrevTransform3D',
+    {
+      queries: {
+        actors: Game.Query({
+          selection: {
+            prev: Game.Query.write(transform3D.PreviousTransform),
+            current: Game.Query.read(transform3D.Transform),
+          },
+        }),
+      },
     },
-    queries: {
-      orbiters: Game.Query({
-        selection: {
-          position: Game.Query.write(Position3D),
-          orbit: Game.Query.read(Orbit3D),
-        },
-        with: [Actor],
-      }),
-    },
-  },
-  ({ resources, queries }) => {
-    const elapsed = Clock.elapsed(resources.time.get());
-    for (const { count, position, orbit } of queries.orbiters.each()) {
-      for (let i = 0; i < count; i++) {
-        const cfg = orbit[i]!;
-        const angle = cfg.phase + elapsed * cfg.speed;
-        position[i] = {
-          x: Ops.cos(angle) * cfg.radius,
-          y: 0.6 + Ops.sin(angle * 2) * 0.25,
-          z: Ops.sin(angle) * cfg.radius,
-        };
+    ({ queries }) => {
+      for (const { count, prev, current } of queries.actors.each()) {
+        for (let i = 0; i < count; i++) {
+          prev[i] = current[i]!;
+        }
       }
-    }
-  },
-);`);
-    updateSteps.push('StepOrbit3D');
+    },
+  );
+
+  const StepOrbit3D = Game.System(
+    'Game/StepOrbit3D',
+    {
+      resources: {
+        time: Game.System.readResource(clock.Time),
+        offset: Game.System.readResource(Offset),
+      },
+      queries: {
+        orbiters: Game.Query({
+          selection: {
+            transform: Game.Query.write(transform3D.Transform),
+            orbit: Game.Query.read(Orbit3D),
+          },
+          with: [Actor],
+        }),
+      },
+    },
+    ({ resources, queries }) => {
+      const elapsed = Clock.elapsed(resources.time.get());
+      const offset = resources.offset.get();
+      for (const { count, transform, orbit } of queries.orbiters.each()) {
+        for (let i = 0; i < count; i++) {
+          const cfg = orbit[i]!;
+          const angle = cfg.phase + elapsed * cfg.speed;
+          transform[i] = {
+            position: {
+              x: offset.x * 0.02 + Ops.cos(angle) * cfg.radius,
+              y: 0.6 + Ops.sin(angle * 2) * 0.25,
+              z: offset.y * 0.02 + Ops.sin(angle) * cfg.radius,
+            },
+            rotation: quatFromAxisAngle({ x: 0, y: 1, z: 0 }, angle),
+            scale: { x: 1, y: 1, z: 1 },
+          };
+        }
+      }
+    },
+  );`);
+    updateSteps.push('SnapshotPrevTransform3D', 'StepOrbit3D');
   }
 
   const snapshotQueries: string[] = [];
   const snapshotBody: string[] = [];
-  const snapshotFields: string[] = ['ticks: resources.ticks.get()', 'elapsed: Clock.elapsed(resources.time.get())'];
+  const snapshotFields: string[] = [
+    'ticks: resources.ticks.get()',
+    'elapsed: Clock.elapsed(resources.time.get())',
+    'offset: resources.offset.get()',
+  ];
 
   if (has2D) {
-    snapshotQueries.push(`      actors2D: Game.Query({
-        selection: {
-          actor: Game.Query.read(Actor),
-          position: Game.Query.read(Position2D),
-        },
-      }),`);
-    snapshotBody.push(`    const actors2D: Array<{ readonly label: string; readonly x: number; readonly y: number }> = [];
-    for (const { count, actor, position } of queries.actors2D.each()) {
-      for (let i = 0; i < count; i++) {
-        const pos = position[i]!;
-        actors2D.push({ label: actor[i]!.label, x: pos.x, y: pos.y });
-      }
-    }`);
+    snapshotQueries.push(`        actors2D: Game.Query({
+          selection: {
+            actor: Game.Query.read(Actor),
+            transform: Game.Query.read(transform2D.Transform),
+          },
+        }),`);
+    snapshotBody.push(`      const actors2D: Array<{ readonly label: string; readonly x: number; readonly y: number }> = [];
+      for (const { count, actor, transform } of queries.actors2D.each()) {
+        for (let i = 0; i < count; i++) {
+          const t = transform[i]!;
+          actors2D.push({ label: actor[i]!.label, x: t.x, y: t.y });
+        }
+      }`);
     snapshotFields.push('actors2D');
   }
 
   if (has3D) {
-    snapshotQueries.push(`      actors3D: Game.Query({
-        selection: {
-          actor: Game.Query.read(Actor),
-          position: Game.Query.read(Position3D),
-        },
-      }),`);
-    snapshotBody.push(`    const actors3D: Array<{ readonly label: string; readonly x: number; readonly y: number; readonly z: number }> = [];
-    for (const { count, actor, position } of queries.actors3D.each()) {
-      for (let i = 0; i < count; i++) {
-        const pos = position[i]!;
-        actors3D.push({ label: actor[i]!.label, x: pos.x, y: pos.y, z: pos.z });
-      }
-    }`);
+    snapshotQueries.push(`        actors3D: Game.Query({
+          selection: {
+            actor: Game.Query.read(Actor),
+            transform: Game.Query.read(transform3D.Transform),
+          },
+        }),`);
+    snapshotBody.push(`      const actors3D: Array<{ readonly label: string; readonly x: number; readonly y: number; readonly z: number }> = [];
+      for (const { count, actor, transform } of queries.actors3D.each()) {
+        for (let i = 0; i < count; i++) {
+          const pos = transform[i]!.position;
+          actors3D.push({ label: actor[i]!.label, x: pos.x, y: pos.y, z: pos.z });
+        }
+      }`);
     snapshotFields.push('actors3D');
   }
 
-  return `import { Clock, Command, Ops } from '@typeonce/ritmo';
+  return `import { ${coreImports.sort().join(', ')} } from 'brought/core';
 import {
-  ${imports.sort().join(',\n  ')},
+  ${schemaImports.sort().join(',\n  ')},
 } from './schema.ts';
 
-export const AdvanceTime = Clock.system(Game, {
-  name: 'Game/AdvanceTime',
-  resource: Time,
-});
+export function createGameSystems(Game: BoundGame, clock: GameClock) {
+  const CaptureInput = InputCapture.system(Game, {
+    name: 'Game/CaptureInput',
+    source: ControlsInput,
+    resource: Input,
+  });
 
-export const IncrementTick = Game.System(
-  'Game/IncrementTick',
-  {
-    resources: {
-      ticks: Game.System.writeResource(TickCount),
+  const AdvanceTime = Clock.system(Game, {
+    name: 'Game/AdvanceTime',
+    resource: clock.Time,
+  });
+
+  const IncrementTick = Game.System(
+    'Game/IncrementTick',
+    {
+      resources: {
+        ticks: Game.System.writeResource(TickCount),
+      },
     },
-  },
-  ({ resources }) => {
-    resources.ticks.update((value) => value + 1);
-  },
-);
+    ({ resources }) => {
+      resources.ticks.update((value) => value + 1);
+    },
+  );
 
-export const SpawnStarter = Game.System(
-  'Game/SpawnStarter',
-  {
-    commands: Command.allow(Command.spawns(${spawnComponents.join(', ')})),
-  },
-  ({ commands }) => {
+  const ApplyControls = Game.System(
+    'Game/ApplyControls',
+    {
+      resources: {
+        time: Game.System.readResource(clock.Time),
+        input: Game.System.readResource(Input),
+        offset: Game.System.writeResource(Offset),
+      },
+      events: {
+        sfx: Game.System.writeEvent(SfxEvent),
+      },
+    },
+    ({ resources, events }) => {
+      const snapshot = resources.input.get();
+      const move = snapshot.vectors.move;
+      const dt = resources.time.get().dt;
+      if (move.x !== 0 || move.y !== 0) {
+        const current = resources.offset.get();
+        const speed = 160;
+        resources.offset.set({
+          x: current.x + move.x * speed * dt,
+          y: current.y + move.y * speed * dt,
+        });
+      }
+      if (snapshot.actions.pulse.pressed) {
+        events.sfx.emit({ cue: 'pulse' });
+      }
+    },
+  );
+
+  const SpawnStarter = Game.System(
+    'Game/SpawnStarter',
+    {
+      commands: Command.allow(Command.spawns(${spawnComponents.join(', ')})),
+    },
+    ({ commands }) => {
 ${spawnCalls.join('\n')}
-  },
-);
-
-${orbitSystems.join('\n\n')}
-
-export const InspectViewState = Game.Inspector(
-  'Game/InspectViewState',
-  {
-    resources: {
-      time: Game.System.readResource(Time),
-      ticks: Game.System.readResource(TickCount),
     },
-    queries: {
+  );
+
+${systemsBody.join('\n\n')}
+
+  const InspectViewState = Game.Inspector(
+    'Game/InspectViewState',
+    {
+      resources: {
+        time: Game.System.readResource(clock.Time),
+        ticks: Game.System.readResource(TickCount),
+        offset: Game.System.readResource(Offset),
+      },
+      queries: {
 ${snapshotQueries.join('\n')}
+      },
     },
-  },
-  ({ resources, queries }) => {
+    ({ resources, queries }) => {
 ${snapshotBody.join('\n')}
-    return {
-      ${snapshotFields.join(',\n      ')},
-    };
-  },
-);
+      return {
+        ${snapshotFields.join(',\n        ')},
+      };
+    },
+  );
 
-export const setup = Game.Schedule(SpawnStarter, Game.Schedule.applyDeferred());
-export const update = Game.Schedule(${updateSteps.join(', ')});
+  const setup = Game.Schedule(SpawnStarter, Game.Schedule.applyDeferred());
+  const update = Game.Schedule(${updateSteps.join(', ')});
+
+  return {
+    setup,
+    update,
+    InspectViewState,
+  };
+}
 `;
 }
 
 function buildSimIndex(template: BroughtTemplate): string {
   const fingerprint = TEMPLATE_SAVE_FINGERPRINTS[template];
-  return `import { Clock, type Debug, Snapshot } from '@typeonce/ritmo';
-import { Game, STEP } from './schema.ts';
+  return `import {
+  createNoopAudioService,
+  Snapshot,
+  type AudioService,
+  type Debug,
+  type InputCapture,
+} from 'brought/core';
+import {
+  Audio,
+  bindGame,
+  ControlsInput,
+  createGameClock,
+  createIdleControlsSnapshot,
+  DEFAULT_TARGET_FPS,
+  type GameClock,
+  type makeControls,
+} from './schema.ts';
+import { createGameSystems } from './systems.ts';
 
 export * from './schema.ts';
 export * from './systems.ts';
 
 export const SAVE_FINGERPRINT = '${fingerprint}' as const;
 
+export function createInitialResources(clock: GameClock) {
+  return {
+    Time: clock.start(),
+    TickCount: 0,
+    Offset: { x: 0, y: 0 },
+    Input: createIdleControlsSnapshot(),
+  };
+}
+
+export function createSaveMigrations() {
+  return Snapshot.migrations(SAVE_FINGERPRINT);
+}
+
 export interface MakeSimulationOptions {
+  /** Fixed simulation tick rate in Hz (driven by \`brought.config.json\` \`targetFps\`). */
+  readonly targetFps?: number;
+  /** Input source service (live browser controls or scripted headless test controls). */
+  readonly controls: InputCapture.SourceOf<ReturnType<typeof makeControls>>;
+  /** Audio service (real \`createBroughtAudioService()\` in view, \`createNoopAudioService()\` in tests). */
+  readonly audio?: AudioService;
+  /** Dev/test debug instrumentation handle (omit in production builds). */
   readonly debug?: Debug.Enabled;
 }
 
-export function makeSimulation(options: MakeSimulationOptions = {}) {
+export function createSimulation(options: MakeSimulationOptions) {
+  const clock = createGameClock(options.targetFps ?? DEFAULT_TARGET_FPS);
+  const Game = bindGame(clock);
+  const { setup, update, InspectViewState } = createGameSystems(Game, clock);
+
   const made = Game.Runtime.make({
-    services: Game.Runtime.services(),
-    resources: {
-      Time: Clock.start(STEP),
-      TickCount: 0,
-    },
-    saves: Snapshot.migrations(SAVE_FINGERPRINT),
+    services: Game.Runtime.services(
+      Game.Runtime.service(ControlsInput, options.controls),
+      Game.Runtime.service(Audio, options.audio ?? createNoopAudioService()),
+    ),
+    resources: createInitialResources(clock),
+    saves: createSaveMigrations(),
     debug: options.debug,
   });
+
   if (!made.ok) {
     throw new Error('Failed to create Brought ECS runtime');
   }
-  return made.value;
+
+  return {
+    clock,
+    Game,
+    runtime: made.value,
+    setup,
+    update,
+    InspectViewState,
+  };
 }
 
-export type GameRuntime = ReturnType<typeof makeSimulation>;
+export type GameSimulation = ReturnType<typeof createSimulation>;
 `;
 }
 
-function buildLintEntry(): string {
-  return `import { Debug, HostClock } from '@typeonce/ritmo';
-import { makeSimulation, setup, update } from './sim/index.ts';
+function buildOptionalSimPhysics(template: BroughtTemplate): string {
+  const is3D = template === '3d';
+  if (is3D) {
+    return `import { initPhysics3D } from 'brought/physics3d';
 
-export const lintTarget = () => ({
-  runtime: makeSimulation({
-    debug: Debug.enable({ hostClock: HostClock.test() }),
-  }),
-  schedules: { setup, update },
+export async function createStarterPhysicsWorld3D(targetFps: number = 60) {
+  const RAPIER = await initPhysics3D();
+  const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+  world.timestep = 1 / targetFps;
+  const body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(0, 4, 0));
+  world.createCollider(RAPIER.ColliderDesc.cuboid(0.5, 0.5, 0.5), body);
+  return { RAPIER, world, body };
+}
+`;
+  }
+
+  return `import { initPhysics2D } from 'brought/physics2d';
+
+export async function createStarterPhysicsWorld2D(targetFps: number = 60) {
+  const RAPIER = await initPhysics2D();
+  const world = new RAPIER.World({ x: 0, y: 9.81 });
+  world.timestep = 1 / targetFps;
+  const body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(0, -4));
+  world.createCollider(RAPIER.ColliderDesc.cuboid(0.5, 0.5), body);
+  return { RAPIER, world, body };
+}
+`;
+}
+
+function buildOptionalSimNetcode(): string {
+  return `import { Clock, Descriptor, InputCapture, Netcode, Schema, z } from 'brought/core';
+
+export const netInputSchema = z.object({
+  dx: z.number().min(-1).max(1),
+  dy: z.number().min(-1).max(1),
 });
+
+export type NetInput = z.infer<typeof netInputSchema>;
+
+const netSeatsResult = Netcode.seats(netInputSchema, {
+  count: 2,
+  idle: { dx: 0, dy: 0 },
+});
+if (!netSeatsResult.ok) {
+  throw new Error(\`Invalid netcode seat definition: \${netSeatsResult.error.reason}\`);
+}
+export const NetSeats = netSeatsResult.value;
+
+export const NetInputService = Descriptor.Service<Netcode.Source<NetInput>>()('Game/NetInput');
+export const NetInputs = Descriptor.TransientResource<
+  InputCapture.SnapshotOf<typeof NetInputService>
+>()('Game/NetInputs');
+export const NetPos = Descriptor.ConstructedResource(
+  z.object({ x: z.number(), y: z.number() }),
+)('Game/NetPos');
+export const NET_STEP = Clock.hz(60);
+export const NetTime = Clock.resource('Game/NetTime', NET_STEP);
+
+const NetRoot = Schema.defineRoot('GameNet');
+export const NetGame = Schema.bind(
+  Schema.fragment({
+    resources: { NetTime, NetInputs, NetPos },
+  }),
+  NetRoot,
+);
+
+const CaptureNetInputs = InputCapture.system(NetGame, {
+  name: 'GameNet/CaptureInputs',
+  source: NetInputService,
+  resource: NetInputs,
+});
+
+const AdvanceNetTime = Clock.system(NetGame, {
+  name: 'GameNet/AdvanceTime',
+  resource: NetTime,
+});
+
+const StepNetMove = NetGame.System(
+  'GameNet/StepMove',
+  {
+    resources: {
+      inputs: NetGame.System.readResource(NetInputs),
+      pos: NetGame.System.writeResource(NetPos),
+    },
+  },
+  ({ resources }) => {
+    const inputs = resources.inputs.get();
+    const p0 = inputs[0] ?? { dx: 0, dy: 0 };
+    const p1 = inputs[1] ?? { dx: 0, dy: 0 };
+    const current = resources.pos.get();
+    resources.pos.set({
+      x: current.x + p0.dx + p1.dx,
+      y: current.y + p0.dy + p1.dy,
+    });
+  },
+);
+
+export const netSimulate = NetGame.Schedule(CaptureNetInputs, AdvanceNetTime, StepNetMove);
+
+export function makeNetRuntime(source: Netcode.Source<NetInput>) {
+  return NetGame.Runtime.make({
+    services: NetGame.Runtime.services(NetGame.Runtime.service(NetInputService, source)),
+    resources: {
+      NetTime: Clock.start(NET_STEP),
+      NetInputs: [],
+      NetPos: { x: 0, y: 0 },
+    },
+  });
+}
+`;
+}
+
+function buildViewRender(template: BroughtTemplate): string {
+  const has2D = template === '2d' || template === 'mixed';
+  const has3D = template === '3d' || template === 'mixed';
+
+  const renderImports: string[] = ['RenderSync', 'type NodeRegistry'];
+  if (has2D) {
+    renderImports.push('PIXI');
+  }
+  if (has3D) {
+    renderImports.push('PIXI3D', 'applyTransform3D', 'blendTransform3D');
+  }
+
+  const simImports: string[] = ['Audio', 'SfxEvent', 'type BoundGame'];
+  if (has2D) {
+    simImports.push('Renderable2D', 'transform2D');
+  }
+  if (has3D) {
+    simImports.push('Renderable3D', 'transform3D');
+  }
+
+  const serviceDecls: string[] = [
+    `export const RenderClock = Descriptor.Service<{ readonly alpha: number }>()('Game/RenderClock');`,
+  ];
+  if (has2D) {
+    serviceDecls.push(
+      `export const Nodes2D = Descriptor.Service<NodeRegistry.HierarchicalNodeRegistry<PIXI.Container>>()('Game/Nodes2D');`,
+    );
+  }
+  if (has3D) {
+    serviceDecls.push(
+      `export const Nodes3D = Descriptor.Service<NodeRegistry.HierarchicalNodeRegistry<PIXI3D.Container3D>>()('Game/Nodes3D');`,
+    );
+  }
+
+  const scheduleSystems: string[] = [];
+  const systemDecls: string[] = [];
+
+  if (has2D) {
+    systemDecls.push(`  const Sync2D = RenderSync.system(Game, {
+    name: 'Game/Sync2D',
+    renderable: Renderable2D,
+    registry: Nodes2D,
+    create: () => {
+      const container = new PIXI.Container();
+      const dot = new PIXI.Graphics()
+        .circle(0, 0, 18)
+        .fill(0x38bdf8)
+        .stroke({ width: 3, color: 0xe0f2fe });
+      container.addChild(dot);
+      return container;
+    },
+    apply: () => {},
+  });
+
+  const Interpolate2D = RenderSync.interpolate(Game, {
+    name: 'Game/Interpolate2D',
+    registry: Nodes2D,
+    previous: transform2D.PreviousTransform,
+    current: transform2D.Transform,
+    clock: RenderClock,
+    blend: (from, to, alpha) => ({
+      x: from.x + (to.x - from.x) * alpha,
+      y: from.y + (to.y - from.y) * alpha,
+      rotation: from.rotation + (to.rotation - from.rotation) * alpha,
+      scaleX: from.scaleX + (to.scaleX - from.scaleX) * alpha,
+      scaleY: from.scaleY + (to.scaleY - from.scaleY) * alpha,
+    }),
+    place: (node, transform) => {
+      node.position.set(transform.x, transform.y);
+      node.rotation = transform.rotation;
+      node.scale.set(transform.scaleX, transform.scaleY);
+    },
+  });`);
+    scheduleSystems.push('Sync2D', 'Interpolate2D');
+  }
+
+  if (has3D) {
+    systemDecls.push(`  const Sync3D = RenderSync.system(Game, {
+    name: 'Game/Sync3D',
+    renderable: Renderable3D,
+    registry: Nodes3D,
+    create: () =>
+      new PIXI3D.Mesh3D({
+        geometry: new PIXI3D.CubeGeometry({ width: 1.1, height: 1.1, depth: 1.1 }),
+        material: new PIXI3D.Material3D({
+          baseColor: 0x38bdf8,
+          metallic: 0.2,
+          roughness: 0.35,
+        }),
+      }),
+    apply: () => {},
+  });
+
+  const Interpolate3D = RenderSync.interpolate(Game, {
+    name: 'Game/Interpolate3D',
+    registry: Nodes3D,
+    previous: transform3D.PreviousTransform,
+    current: transform3D.Transform,
+    clock: RenderClock,
+    blend: blendTransform3D,
+    place: (node, transform) => {
+      applyTransform3D(node, transform);
+    },
+  });`);
+    scheduleSystems.push('Sync3D', 'Interpolate3D');
+  }
+
+  systemDecls.push(`  const PlayAudioEvents = Game.System(
+    'Game/PlayAudioEvents',
+    {
+      events: {
+        sfx: Game.System.readEvent(SfxEvent),
+      },
+      services: {
+        audio: Game.System.service(Audio),
+      },
+    },
+    ({ events, services }) => {
+      for (const evt of events.sfx.all()) {
+        services.audio.play(evt.cue, { channel: 'sfx' });
+      }
+    },
+  );`);
+  scheduleSystems.push('PlayAudioEvents');
+
+  return `import { Descriptor } from 'brought/core';
+import {
+  ${renderImports.sort().join(',\n  ')},
+} from 'brought/render';
+import {
+  ${simImports.sort().join(',\n  ')},
+} from '../sim/schema.ts';
+
+${serviceDecls.join('\n')}
+
+export function createRenderSchedule(Game: BoundGame) {
+${systemDecls.join('\n\n')}
+
+  return Game.Schedule(${scheduleSystems.join(', ')});
+}
+`;
+}
+
+function buildOptionalViewAudio(): string {
+  return `import { createBroughtAudioService, createProceduralSfx } from 'brought/audio';
+import type { AudioService } from 'brought/core';
+
+export interface GameAudioBundle {
+  readonly service: AudioService;
+  readonly procedural: ReturnType<typeof createProceduralSfx>;
+  dispose(): void;
+}
+
+/**
+ * View-only audio bundle backed by \`@pixi/sound\` with procedural Web Audio fallback
+ * for starter SFX cues (\`'pulse'\`).
+ */
+export function createGameAudio(): GameAudioBundle {
+  const base = createBroughtAudioService();
+  const procedural = createProceduralSfx();
+
+  const service: AudioService = {
+    ...base,
+    play(alias, options) {
+      const handle = base.play(alias, options);
+      if (handle === null && alias === 'pulse') {
+        procedural.playPreset('coin');
+      }
+      return handle;
+    },
+  };
+
+  return {
+    service,
+    procedural,
+    dispose(): void {
+      procedural.dispose();
+      base.dispose();
+    },
+  };
+}
 `;
 }
 
@@ -582,21 +1172,42 @@ function buildViewIndex(template: BroughtTemplate, title: string): string {
   const has2D = template === '2d' || template === 'mixed';
   const has3D = template === '3d' || template === 'mixed';
 
-  return `import { Inspector } from '@typeonce/ritmo';
-import { createBroughtRenderer, PIXI${has3D ? ', PIXI3D' : ''} } from 'brought/render';
-import type { BroughtGameConfig } from 'brought';
-import { InspectViewState, type GameRuntime } from '../sim/index.ts';
+  const renderImports: string[] = ['createBroughtRenderer', 'PIXI'];
+  if (has2D) {
+    renderImports.push('PixiNodeRegistry');
+  }
+  if (has3D) {
+    renderImports.push('PIXI3D', 'Pixi3DNodeRegistry');
+  }
 
-export interface GameViewHandle {
-  readonly backend: 'webgpu' | 'webgl';
-  sync(runtime: GameRuntime): void;
-  dispose(): void;
-}
+  const registrySetup: string[] = [];
+  const exposedFields: string[] = ['renderClock'];
+  const clearCalls: string[] = [];
+
+  if (has2D) {
+    registrySetup.push(`  const nodes2D = PixiNodeRegistry.make(renderer.world2d);`);
+    exposedFields.push('nodes2D');
+    clearCalls.push(`      nodes2D.clear();`);
+  }
+  if (has3D) {
+    registrySetup.push(
+      `  if (!renderer.world3d) {\n    throw new Error('Expected 3D world container when enable3D is true');\n  }\n  const nodes3D = Pixi3DNodeRegistry.make(renderer.world3d);`,
+    );
+    exposedFields.push('nodes3D');
+    clearCalls.push(`      nodes3D.clear();`);
+  }
+
+  return `import type { BroughtGameConfig } from 'brought/core';
+import {
+  ${renderImports.sort().join(',\n  ')},
+} from 'brought/render';
+
+export { createRenderSchedule, RenderClock${has2D ? ', Nodes2D' : ''}${has3D ? ', Nodes3D' : ''} } from './render.ts';
 
 export async function createGameView(
   container: HTMLElement,
   config: BroughtGameConfig,
-): Promise<GameViewHandle> {
+) {
   const renderer = await createBroughtRenderer({
     ...config.renderer,
     mount: container,
@@ -617,25 +1228,12 @@ export async function createGameView(
 
     const ambient = new PIXI3D.AmbientLight({ color: 0x6b8cff, intensity: 0.7 });
     renderer.world3d.addChild(ambient);
-  }
-
-  const beacon3D = new PIXI3D.Mesh3D({
-    geometry: new PIXI3D.CubeGeometry({ width: 1.1, height: 1.1, depth: 1.1 }),
-    material: new PIXI3D.Material3D({ baseColor: 0x38bdf8, metallic: 0.2, roughness: 0.35 }),
-  });
-  renderer.world3d?.addChild(beacon3D);`
+  }`
       : ''
   }
 
-  ${
-    has2D
-      ? `const beacon2D = new PIXI.Graphics()
-    .circle(0, 0, 18)
-    .fill(0x38bdf8)
-    .stroke({ width: 3, color: 0xe0f2fe });
-  renderer.world2d.addChild(beacon2D);`
-      : ''
-  }
+  const renderClock = { alpha: 0 };
+${registrySetup.join('\n')}
 
   const hudLabel = new PIXI.BitmapText({
     text: ${JSON.stringify(title)},
@@ -650,31 +1248,24 @@ export async function createGameView(
 
   return {
     backend: renderer.backend,
-    sync(runtime: GameRuntime): void {
-      const state = Inspector.run(runtime, InspectViewState);
+    ${exposedFields.join(',\n    ')},
+    prepareFrame(alpha: number): void {
+      renderClock.alpha = alpha;
       ${
         has2D
-          ? `const first2D = state.actors2D[0];
-      if (first2D) {
-        beacon2D.position.set(
-          renderer.app.screen.width * 0.5 + first2D.x,
-          renderer.app.screen.height * 0.5 + first2D.y,
-        );
-      }`
+          ? `renderer.world2d.position.set(
+        renderer.app.screen.width * 0.5,
+        renderer.app.screen.height * 0.5,
+      );`
           : ''
       }
-      ${
-        has3D
-          ? `const first3D = state.actors3D[0];
-      if (first3D) {
-        beacon3D.position.set(first3D.x, first3D.y, first3D.z);
-      }`
-          : ''
-      }
-      hudLabel.text = \`${title} | \${renderer.backend.toUpperCase()} | tick \${state.ticks}\`;
+    },
+    present(ticks: number): void {
+      hudLabel.text = \`${title} | \${renderer.backend.toUpperCase()} | tick \${ticks}\`;
       renderer.renderFrame();
     },
     dispose(): void {
+${clearCalls.join('\n')}
       renderer.dispose();
     },
   };
@@ -682,13 +1273,97 @@ export async function createGameView(
 `;
 }
 
-function buildMainEntry(): string {
-  return `import { Debug, FixedLoop } from '@typeonce/ritmo';
-import { BrowserHostClock, BrowserTickSource } from '@typeonce/ritmo-browser';
-import { defineGameConfig, type BroughtGameConfig } from 'brought';
+function buildLintEntry(): string {
+  return `import {
+  createNoopAudioService,
+  Debug,
+  defineGameConfig,
+  HostClock,
+  Keyboard,
+  type BroughtGameConfig,
+} from 'brought/core';
+import { createSimulation, keyBindings, makeControls } from './sim/index.ts';
+
+export const lintTarget = async () => {
+  const configMod = (await import('../brought.config.json', {
+    with: { type: 'json' },
+  })) as { readonly default: BroughtGameConfig };
+  const config = defineGameConfig(configMod.default);
+
+  const sim = createSimulation({
+    targetFps: config.targetFps,
+    controls: makeControls({
+      keyboard: Keyboard.scripted(keyBindings, []),
+    }),
+    audio: createNoopAudioService(),
+    debug: Debug.enable({ hostClock: HostClock.test() }),
+  });
+
+  const { createRenderSchedule } = await import('./view/render.ts');
+  const render = createRenderSchedule(sim.Game);
+
+  return {
+    runtime: sim.runtime,
+    schedules: { setup: sim.setup, update: sim.update },
+    describe: { render },
+  };
+};
+`;
+}
+
+function buildMainEntry(template: BroughtTemplate, hasAudioModule: boolean): string {
+  const has2D = template === '2d' || template === 'mixed';
+  const has3D = template === '3d' || template === 'mixed';
+
+  const audioImport = hasAudioModule
+    ? `import { createGameAudio } from './view/audio.ts';`
+    : `import { createBroughtAudioService } from 'brought/audio';`;
+
+  const audioInit = hasAudioModule
+    ? `  const audioBundle = createGameAudio();\n  const audio = audioBundle.service;`
+    : `  const audio = createBroughtAudioService();`;
+
+  const audioDispose = hasAudioModule
+    ? `    audioBundle.dispose();`
+    : `    audio.dispose();`;
+
+  const viewImports = ['createGameView', 'createRenderSchedule', 'RenderClock'];
+  const viewServices = [`Game.Runtime.service(RenderClock, view.renderClock)`];
+  if (has2D) {
+    viewImports.push('Nodes2D');
+    viewServices.push(`Game.Runtime.service(Nodes2D, view.nodes2D)`);
+  }
+  if (has3D) {
+    viewImports.push('Nodes3D');
+    viewServices.push(`Game.Runtime.service(Nodes3D, view.nodes3D)`);
+  }
+
+  return `import {
+  BrowserHostClock,
+  BrowserTickSource,
+  Debug,
+  defineGameConfig,
+  FixedLoop,
+  Inspector,
+  Keyboard,
+  type BroughtGameConfig,
+} from 'brought/core';
+${audioImport}
 import gameConfigJson from '../brought.config.json';
-import { makeSimulation, setup, STEP, update } from './sim/index.ts';
-import { createGameView } from './view/index.ts';
+import {
+  Audio,
+  bindGame,
+  ControlsInput,
+  createGameClock,
+  createGameSystems,
+  createInitialResources,
+  createSaveMigrations,
+  keyBindings,
+  makeControls,
+} from './sim/index.ts';
+import { ${viewImports.sort().join(', ')} } from './view/index.ts';
+
+let activeCleanup: (() => void) | null = null;
 
 async function bootstrap(): Promise<void> {
   const container = document.getElementById('app');
@@ -697,28 +1372,59 @@ async function bootstrap(): Promise<void> {
   }
 
   const config = defineGameConfig(gameConfigJson as unknown as BroughtGameConfig);
-  const runtime = makeSimulation({
+  const clock = createGameClock(config.targetFps);
+  const Game = bindGame(clock);
+  const { setup, update, InspectViewState } = createGameSystems(Game, clock);
+  const renderSchedule = createRenderSchedule(Game);
+
+  const view = await createGameView(container, config);
+${audioInit}
+  const controls = makeControls({
+    keyboard: Keyboard.actions(window, keyBindings),
+  });
+
+  const made = Game.Runtime.make({
+    services: Game.Runtime.services(
+      Game.Runtime.service(ControlsInput, controls),
+      Game.Runtime.service(Audio, audio),
+      ${viewServices.join(',\n      ')},
+    ),
+    resources: createInitialResources(clock),
+    saves: createSaveMigrations(),
     debug: import.meta.env.DEV
       ? Debug.enable({ hostClock: BrowserHostClock.make(window) })
       : undefined,
   });
+  if (!made.ok) {
+    throw new Error('Failed to create Brought ECS runtime');
+  }
+  const runtime = made.value;
 
   const initialized = runtime.tick(setup);
   if (!initialized.ok) {
     throw new Error('Failed to run setup schedule');
   }
 
-  const view = await createGameView(container, config);
-  view.sync(runtime);
+  const renderFrame = (alpha: number): void => {
+    view.prepareFrame(alpha);
+    const rendered = runtime.tick(renderSchedule);
+    if (!rendered.ok) {
+      console.error('Render schedule failed:', rendered.error);
+    }
+    const state = Inspector.run(runtime, InspectViewState);
+    view.present(state.ticks);
+  };
+
+  renderFrame(0);
 
   const started = FixedLoop.start({
     source: BrowserTickSource.make(window),
-    step: STEP,
+    step: clock.step,
     maxFrameSeconds: 0.25,
     maxStepsPerFrame: 5,
     update: () => runtime.tick(update),
-    render: () => {
-      view.sync(runtime);
+    render: (frame) => {
+      renderFrame(frame.alpha);
     },
     onFailure: (failure) => {
       console.error('Simulation tick failed:', failure);
@@ -729,9 +1435,27 @@ async function bootstrap(): Promise<void> {
   }
   const loop = started.value;
 
-  window.addEventListener('beforeunload', () => {
+  let disposed = false;
+  const cleanup = (): void => {
+    if (disposed) {
+      return;
+    }
+    disposed = true;
+    window.removeEventListener('beforeunload', cleanup);
     loop.stop();
+    controls.dispose();
+${audioDispose}
     view.dispose();
+  };
+
+  activeCleanup = cleanup;
+  window.addEventListener('beforeunload', cleanup);
+}
+
+if (import.meta.hot) {
+  import.meta.hot.dispose(() => {
+    activeCleanup?.();
+    activeCleanup = null;
   });
 }
 
@@ -739,66 +1463,200 @@ void bootstrap();
 `;
 }
 
-function buildSimTest(template: BroughtTemplate): string {
+function buildSimTest(
+  template: BroughtTemplate,
+  features: { readonly physics: boolean; readonly netcode: boolean },
+): string {
   const has2D = template === '2d' || template === 'mixed';
   const has3D = template === '3d' || template === 'mixed';
 
-  return `import { Debug, HostClock, Inspector, Snapshot } from '@typeonce/ritmo';
-import { describe, expect, it } from 'vitest';
-import { InspectViewState, makeSimulation, setup, update } from '../src/sim/index.ts';
+  const testingImports = [
+    'assertDeterministicRun',
+    'assertSnapshotRoundTrip',
+    'stepFixedTicks',
+    'verifyDeterminism',
+  ];
+  if (features.netcode) {
+    testingImports.push('assertRollbackDeterminism');
+  }
 
-function runHeadless(ticks: number) {
-  const runtime = makeSimulation({
+  const extraImports: string[] = [];
+  const extraTests: string[] = [];
+
+  if (features.physics) {
+    if (template === '3d') {
+      extraImports.push(`import { createStarterPhysicsWorld3D } from '../src/sim/physics.ts';`);
+      extraTests.push(`
+  it('steps headless Rapier 3D-compat physics deterministically', async () => {
+    const { world, body } = await createStarterPhysicsWorld3D(60);
+    const startY = body.translation().y;
+    for (let i = 0; i < 30; i++) {
+      world.step();
+    }
+    expect(body.translation().y).toBeLessThan(startY);
+    world.free();
+  });`);
+    } else {
+      extraImports.push(`import { createStarterPhysicsWorld2D } from '../src/sim/physics.ts';`);
+      extraTests.push(`
+  it('steps headless Rapier 2D-compat physics deterministically', async () => {
+    const { world, body } = await createStarterPhysicsWorld2D(60);
+    const startY = body.translation().y;
+    for (let i = 0; i < 30; i++) {
+      world.step();
+    }
+    expect(body.translation().y).toBeGreaterThan(startY);
+    world.free();
+  });`);
+    }
+  }
+
+  if (features.netcode) {
+    extraImports.push(
+      `import { makeNetRuntime, NetSeats, netSimulate } from '../src/sim/netcode.ts';`,
+    );
+    extraTests.push(`
+  it('verifies rollback netcode determinism via assertRollbackDeterminism', () => {
+    const report = assertRollbackDeterminism({
+      makeRuntime: makeNetRuntime,
+      seats: NetSeats,
+      simulate: netSimulate,
+      rewind: 4,
+      ticks: 30,
+      inputForTick: (tick) => ({ dx: tick % 2 === 0 ? 1 : 0, dy: 0 }),
+    });
+    expect(report.ticksExecuted).toBe(30);
+    expect(report.status.rollbacks).toBeGreaterThan(0);
+  });`);
+  }
+
+  return `import {
+  createNoopAudioService,
+  Debug,
+  HostClock,
+  Inspector,
+  Keyboard,
+} from 'brought/core';
+import {
+  ${testingImports.sort().join(',\n  ')},
+} from 'brought/testing';
+import { describe, expect, it } from 'vitest';
+import { createSimulation, keyBindings, makeControls } from '../src/sim/index.ts';
+${extraImports.join('\n')}
+
+function makeHeadlessSim(
+  timeline: Parameters<typeof Keyboard.scripted<typeof keyBindings>>[1] = [],
+  targetFps: number = 60,
+) {
+  const sim = createSimulation({
+    targetFps,
+    controls: makeControls({
+      keyboard: Keyboard.scripted(keyBindings, timeline),
+    }),
+    audio: createNoopAudioService(),
     debug: Debug.enable({ hostClock: HostClock.test() }),
   });
-  const init = runtime.tick(setup);
+  const init = sim.runtime.tick(sim.setup);
   expect(init.ok).toBe(true);
-
-  for (let i = 0; i < ticks; i++) {
-    const stepped = runtime.tick(update);
-    expect(stepped.ok).toBe(true);
-  }
-  return runtime;
+  return sim;
 }
 
 describe('simulation determinism and snapshot round-trip', () => {
-  it('produces identical checksums across independent headless runs', () => {
-    const runA = runHeadless(120);
-    const runB = runHeadless(120);
+  it('produces identical checksums across independent headless runs with scripted controls', () => {
+    const timeline = [
+      { frame: 5, press: ['move.right', 'pulse'] as const },
+      { frame: 20, release: ['move.right', 'pulse'] as const },
+    ];
+    const sharedUpdate = makeHeadlessSim().update;
 
-    const hashA = Snapshot.checksum(runA);
-    const hashB = Snapshot.checksum(runB);
-    expect(hashA.ok).toBe(true);
-    expect(hashB.ok).toBe(true);
-    if (hashA.ok && hashB.ok) {
-      expect(hashA.value).toBe(hashB.value);
-    }
+    const report = assertDeterministicRun({
+      createRuntime: () => makeHeadlessSim(timeline).runtime,
+      ticks: 120,
+      step: (runtime) => runtime.tick(sharedUpdate),
+    });
+    expect(report.deterministic).toBe(true);
+    expect(report.ticksExecuted).toBe(120);
 
-    const view = Inspector.run(runA, InspectViewState);
+    const sim = makeHeadlessSim(timeline);
+    const stepped = stepFixedTicks(sim.runtime, sim.update, 120);
+    expect(stepped).toEqual({ ok: true, ticksExecuted: 120 });
+
+    const view = Inspector.run(sim.runtime, sim.InspectViewState);
     expect(view.ticks).toBe(120);
     expect(view.elapsed).toBe(2);
+    expect(view.offset.x).toBeGreaterThan(0);
     ${has2D ? 'expect(view.actors2D.length).toBe(1);' : ''}
     ${has3D ? 'expect(view.actors3D.length).toBe(1);' : ''}
   });
 
-  it('saves and restores cleanly through JSON', () => {
-    const original = runHeadless(60);
-    const saved = Snapshot.save(original);
-    expect(saved.ok).toBe(true);
-    if (!saved.ok) {
-      return;
-    }
+  it('saves and restores cleanly through JSON and verifies determinism report shape', () => {
+    const sim = makeHeadlessSim();
+    const stepped = stepFixedTicks(sim.runtime, sim.update, 60);
+    expect(stepped.ok).toBe(true);
 
-    const serialized = JSON.parse(JSON.stringify(saved.value)) as unknown;
-    const restoredRuntime = makeSimulation();
-    const restored = Snapshot.restore(restoredRuntime, serialized);
-    expect(restored.ok).toBe(true);
+    const roundTrip = assertSnapshotRoundTrip(sim.runtime);
+    expect(roundTrip.checksumAfter).toBe(roundTrip.checksumBefore);
 
-    const beforeHash = Snapshot.checksum(original);
-    const afterHash = Snapshot.checksum(restoredRuntime);
-    expect(beforeHash.ok && afterHash.ok).toBe(true);
-    if (beforeHash.ok && afterHash.ok) {
-      expect(afterHash.value).toBe(beforeHash.value);
+    const check = verifyDeterminism({
+      createRuntime: () => makeHeadlessSim().runtime,
+      ticks: 30,
+      step: (runtime) => runtime.tick(sim.update),
+    });
+    expect(check.deterministic).toBe(true);
+  });${extraTests.join('\n')}
+});
+`;
+}
+
+function buildVitestBrowserConfig(): string {
+  return `import { playwright } from '@vitest/browser-playwright';
+import { createBroughtBrowserTestOptions } from 'brought/testing';
+import { defineConfig } from 'vitest/config';
+
+const browserOpts = createBroughtBrowserTestOptions({
+  ci: Boolean(process.env.CI),
+  providerFactory: playwright,
+});
+
+export default defineConfig({
+  test: {
+    include: ['tests/**/*.browser.test.ts'],
+    isolate: browserOpts.isolate,
+    browser: {
+      ...browserOpts.browser,
+      instances: [...browserOpts.browser.instances],
+    },
+  },
+});
+`;
+}
+
+function buildBrowserWebGpuTest(template: BroughtTemplate): string {
+  const has3D = template === '3d' || template === 'mixed';
+  return `import { createBroughtRenderer } from 'brought/render';
+import { describe, expect, it } from 'vitest';
+
+describe('WebGPU-first browser renderer smoke test', () => {
+  it('initializes a hardware-accelerated renderer backend and mounts a canvas', async () => {
+    const container = document.createElement('div');
+    container.style.width = '800px';
+    container.style.height = '600px';
+    document.body.appendChild(container);
+
+    const renderer = await createBroughtRenderer({
+      mount: container,
+      resizeTo: container,
+      enable3D: ${has3D ? 'true' : 'false'},
+    });
+
+    try {
+      expect(['webgpu', 'webgl']).toContain(renderer.backend);
+      expect(renderer.app.renderer.name).toBe(renderer.backend);
+      expect(container.querySelectorAll('canvas').length).toBeGreaterThan(0);
+      renderer.renderFrame();
+    } finally {
+      renderer.dispose();
+      container.remove();
     }
   });
 });
@@ -840,8 +1698,8 @@ Deterministic ${template === 'mixed' ? '2D + 3D' : template.toUpperCase()} ECS g
 
 ## Architecture & Headless Simulation Testing
 
-- **\`src/sim/\`**: 100% headless deterministic Ritmo ECS simulation (schemas, components, resources, events, fixed-step \`Clock\`, \`Ops\`, \`Random\`, and Rapier \`-compat\` physics — zero PixiJS, DOM, or GPU imports).
-- **\`src/view/\`**: WebGPU-first PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\` presentation and input capture. Reads simulation state & events without mutating gameplay truth.
+- **\`src/sim/\`**: 100% headless deterministic Ritmo ECS simulation (\`createBroughtClock\` driven by \`brought.config.json\` \`targetFps\`, \`createTransform2DFragment\` / \`createTransform3DFragment\`, \`Controls\` / \`InputCapture\`, event-driven \`AudioService\`, and Rapier \`-compat\` physics — zero PixiJS, DOM, or GPU imports).
+- **\`src/view/\`**: WebGPU-first PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\` presentation using \`RenderSync.system\`, \`RenderSync.interpolate\`, \`PixiNodeRegistry\` / \`Pixi3DNodeRegistry\`, and \`FixedLoop\` \`alpha\` interpolation with Vite HMR teardown.
 - **\`tests/\` (Headless Regression Tests)**: Because \`src/sim/\` and \`src/view/\` are strictly split, AI agents and developers **can and should write or update headless Vitest tests** under \`tests/\` (using \`brought/testing\`: \`verifyDeterminism\`, \`assertSnapshotRoundTrip\`, \`stepFixedTicks\`, plus scripted inputs) whenever adding/changing mechanics, fixing bugs, or refactoring — catching gameplay, physics, save/restore, and determinism regressions immediately via \`pnpm run check\` without needing a browser or GPU.
 
 ## Quickstart
@@ -856,11 +1714,14 @@ pnpm run check
 
 - \`pnpm run dev\` — Start Vite 8 web dev server (WebGPU-first, WebGL2 fallback)
 - \`pnpm run dev:desktop\` — Launch Electron 45 desktop shell (borderless fullscreen by default, \`F11\` toggles 1280×720 windowed mode)
-- \`pnpm run build\` — Build standalone Web bundle to \`dist-web/\`
+- \`pnpm run preview\` — Preview \`dist-web/\` locally (supports \`--coop\` and \`--base /subpath/\`)
+- \`pnpm run build\` — Build standalone Web bundle to \`dist-web/\` (add \`--zip\` for itch.io)
 - \`pnpm run build:desktop\` — Build Web bundle + package desktop app with \`electron-builder\`
 - \`pnpm run build:desktop:unpack\` — Build unpacked desktop directory (\`--dir\`) for fast local smoke verification
+- \`pnpm run test:browser\` — Run Vitest + Playwright WebGPU/WebGL browser smoke tests
+- \`pnpm run test:smoke\` — Launch Electron desktop smoke harness (\`BROUGHT_SMOKE_MS=3000\`)
 - \`pnpm run sync-skills\` — Link official Ritmo, PixiJS / \`@pixi/3d\` / \`@pixi/sound\`, and Brought skills into \`.agents/skills/\`
-- \`pnpm run doctor\` — Validate Node, pnpm, TypeScript, locked Ritmo versions, skill links, \`.oxlintrc.json\`, and Electron readiness
+- \`pnpm run doctor\` — Validate Node, pnpm >= 12, TypeScript, locked Ritmo versions, skill links, \`.oxlintrc.json\`, and Electron readiness
 - \`pnpm run check\` — Run \`tsc --noEmit\`, \`oxlint --type-aware\`, \`ritmo-devtools lint src/lint.ts\`, and \`vitest run\`
 
 ## AI Agents
@@ -919,6 +1780,11 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
   const template: BroughtTemplate = options.template ?? 'mixed';
   const slug = toSlug(options.name ?? path.basename(projectDir));
   const title = options.name?.trim() || toTitle(slug);
+  const features = {
+    physics: options.physics === true,
+    audio: options.audio === true,
+    netcode: options.netcode === true,
+  };
 
   if (existsSync(path.join(projectDir, 'package.json')) && !options.force) {
     throw new Error(
@@ -932,7 +1798,7 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
   writeProjectFile(
     projectDir,
     'package.json',
-    `${JSON.stringify(buildPackageJson(slug, title, options.engine), null, 2)}\n`,
+    `${JSON.stringify(buildPackageJson(slug, title, options.engine, features.netcode), null, 2)}\n`,
     files,
   );
   writeProjectFile(
@@ -968,7 +1834,13 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
   writeProjectFile(
     projectDir,
     'vitest.config.ts',
-    `import { defineConfig } from 'vitest/config';\n\nexport default defineConfig({\n  test: {\n    environment: 'node',\n    pool: 'forks',\n    include: ['tests/**/*.test.ts'],\n  },\n});\n`,
+    `import { defineConfig } from 'vitest/config';\n\nexport default defineConfig({\n  test: {\n    environment: 'node',\n    pool: 'forks',\n    include: ['tests/**/*.test.ts'],\n    exclude: ['tests/**/*.browser.test.ts'],\n  },\n});\n`,
+    files,
+  );
+  writeProjectFile(
+    projectDir,
+    'vitest.browser.config.ts',
+    buildVitestBrowserConfig(),
     files,
   );
   writeProjectFile(
@@ -987,10 +1859,26 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
   writeProjectFile(projectDir, 'src/sim/schema.ts', buildSimSchema(template), files);
   writeProjectFile(projectDir, 'src/sim/systems.ts', buildSimSystems(template), files);
   writeProjectFile(projectDir, 'src/sim/index.ts', buildSimIndex(template), files);
+  if (features.physics) {
+    writeProjectFile(projectDir, 'src/sim/physics.ts', buildOptionalSimPhysics(template), files);
+  }
+  if (features.netcode) {
+    writeProjectFile(projectDir, 'src/sim/netcode.ts', buildOptionalSimNetcode(), files);
+  }
+  writeProjectFile(projectDir, 'src/view/render.ts', buildViewRender(template), files);
+  if (features.audio) {
+    writeProjectFile(projectDir, 'src/view/audio.ts', buildOptionalViewAudio(), files);
+  }
   writeProjectFile(projectDir, 'src/view/index.ts', buildViewIndex(template, title), files);
   writeProjectFile(projectDir, 'src/lint.ts', buildLintEntry(), files);
-  writeProjectFile(projectDir, 'src/main.ts', buildMainEntry(), files);
-  writeProjectFile(projectDir, 'tests/sim.test.ts', buildSimTest(template), files);
+  writeProjectFile(projectDir, 'src/main.ts', buildMainEntry(template, features.audio), files);
+  writeProjectFile(projectDir, 'tests/sim.test.ts', buildSimTest(template, features), files);
+  writeProjectFile(
+    projectDir,
+    'tests/webgpu.browser.test.ts',
+    buildBrowserWebGpuTest(template),
+    files,
+  );
   writeProjectFile(projectDir, 'README.md', buildReadme(title, template), files);
   writeProjectFile(projectDir, 'AGENTS.md', buildAgentsMd(title), files);
 
@@ -999,6 +1887,7 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
     slug,
     title,
     template,
+    features,
     files,
   };
 }

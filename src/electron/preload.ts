@@ -5,6 +5,7 @@ import type {
   BroughtDisplayInfo,
   BroughtDisplaySelector,
   BroughtHubMessage,
+  BroughtPowerEvent,
   BroughtWindowMode,
   TuioBridgeStatus,
   TuioFrame,
@@ -57,6 +58,36 @@ const desktopBridge: BroughtDesktopBridge = Object.freeze({
       ipcRenderer.removeListener(BROUGHT_IPC_CHANNELS.windowModeChanged, handler);
     };
   },
+  onFocusChange(listener: (focused: boolean) => void): () => void {
+    if (typeof listener !== 'function') {
+      return () => {};
+    }
+    const handler = (_event: IpcRendererEvent, focused: boolean): void => {
+      listener(Boolean(focused));
+    };
+    ipcRenderer.on(BROUGHT_IPC_CHANNELS.focusChanged, handler);
+    return () => {
+      ipcRenderer.removeListener(BROUGHT_IPC_CHANNELS.focusChanged, handler);
+    };
+  },
+  onPowerEvent(listener: (event: BroughtPowerEvent) => void): () => void {
+    if (typeof listener !== 'function') {
+      return () => {};
+    }
+    const handler = (_event: IpcRendererEvent, powerEvent: BroughtPowerEvent): void => {
+      listener(powerEvent);
+    };
+    ipcRenderer.on(BROUGHT_IPC_CHANNELS.powerEvent, handler);
+    return () => {
+      ipcRenderer.removeListener(BROUGHT_IPC_CHANNELS.powerEvent, handler);
+    };
+  },
+  openExternal(url: string): Promise<boolean> {
+    return ipcRenderer.invoke(
+      BROUGHT_IPC_CHANNELS.openExternal,
+      String(url),
+    ) as Promise<boolean>;
+  },
   setCursorVisible(visible: boolean): Promise<boolean> {
     return ipcRenderer.invoke(
       BROUGHT_IPC_CHANNELS.setCursorVisible,
@@ -74,6 +105,32 @@ const desktopBridge: BroughtDesktopBridge = Object.freeze({
       selector,
     ) as Promise<BroughtDisplayInfo | null>;
   },
+  storage: Object.freeze({
+    read(key: string): Promise<string | null> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.storageRead, String(key)) as Promise<
+        string | null
+      >;
+    },
+    write(key: string, data: string): Promise<void> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.storageWrite,
+        String(key),
+        String(data),
+      ) as Promise<void>;
+    },
+    remove(key: string): Promise<void> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.storageRemove, String(key)) as Promise<void>;
+    },
+    list(prefix?: string): Promise<readonly string[]> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.storageList,
+        prefix === undefined ? undefined : String(prefix),
+      ) as Promise<readonly string[]>;
+    },
+    revealDir(): Promise<boolean> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.storageRevealDir) as Promise<boolean>;
+    },
+  }),
   tuio: Object.freeze({
     onFrame(listener: (frame: TuioFrame) => void): () => void {
       if (typeof listener !== 'function') {
@@ -93,7 +150,11 @@ const desktopBridge: BroughtDesktopBridge = Object.freeze({
   }),
   hub: Object.freeze({
     invoke<T = unknown>(channel: string, payload?: unknown): Promise<T> {
-      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.hubInvoke, String(channel), payload) as Promise<T>;
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.hubInvoke,
+        String(channel),
+        payload,
+      ) as Promise<T>;
     },
     send(channel: string, payload?: unknown): void {
       ipcRenderer.send(BROUGHT_IPC_CHANNELS.hubSend, String(channel), payload);

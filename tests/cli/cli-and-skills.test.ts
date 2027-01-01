@@ -4,6 +4,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -30,6 +31,24 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
+function linkEngineNodeModules(projectDir: string, engineRoot: string): void {
+  const targetNm = path.join(projectDir, 'node_modules');
+  mkdirSync(targetNm, { recursive: true });
+  const sourceNm = path.join(engineRoot, 'node_modules');
+  for (const entry of readdirSync(sourceNm)) {
+    symlinkSync(
+      path.join(sourceNm, entry),
+      path.join(targetNm, entry),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+  }
+  symlinkSync(
+    engineRoot,
+    path.join(targetNm, 'brought'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -42,7 +61,6 @@ describe('syncSkills', () => {
     const engineRoot = resolveOwnBroughtRoot();
     const projectDir = makeTempDir('brought-skills-test-');
 
-    // Create a fake engine root fixture that mirrors brought's node_modules + guarantees skills/brought/SKILL.md exists.
     const fixtureEngine = makeTempDir('brought-engine-fixture-');
     writeFileSync(
       path.join(fixtureEngine, 'package.json'),
@@ -56,7 +74,6 @@ describe('syncSkills', () => {
       'utf8',
     );
 
-    // Link node_modules into fixtureEngine so @typeonce/ritmo, pixi.js, @pixi/3d, @pixi/sound resolve cleanly.
     const engineNodeModules = path.join(engineRoot, 'node_modules');
     symlinkSync(
       engineNodeModules,
@@ -117,7 +134,7 @@ describe('syncSkills', () => {
   });
 });
 
-describe('createGameProject + oxlint + ritmo-devtools lint', () => {
+describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () => {
   it('generates a flat .oxlintrc.json with all 22 ritmo/* rules and headless package blocks', () => {
     const cfg = buildOxlintConfig();
     expect(cfg.extends).toBeUndefined();
@@ -151,7 +168,7 @@ describe('createGameProject + oxlint + ritmo-devtools lint', () => {
   const templates: readonly BroughtTemplate[] = ['mixed', '2d', '3d'];
 
   for (const template of templates) {
-    it(`scaffolds a valid "${template}" game that passes oxlint and ritmo-devtools lint on the first try`, () => {
+    it(`scaffolds a real "${template}" game wiring RenderSync, HMR, Controls, Audio, ritmo-tools, and brought/testing`, () => {
       const engineRoot = resolveOwnBroughtRoot();
       const projectDir = makeTempDir(`brought-create-${template}-`);
       const result = createGameProject({
@@ -159,30 +176,73 @@ describe('createGameProject + oxlint + ritmo-devtools lint', () => {
         template,
         engine: `file:${engineRoot}`,
         name: `Test ${template.toUpperCase()} Game`,
+        physics: true,
+        audio: true,
+        netcode: true,
       });
 
       expect(result.template).toBe(template);
+      expect(result.features).toEqual({ physics: true, audio: true, netcode: true });
       expect(existsSync(path.join(projectDir, 'pnpm-workspace.yaml'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'brought.config.json'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'electron-builder.yml'))).toBe(true);
-      expect(existsSync(path.join(projectDir, 'AGENTS.md'))).toBe(true);
-      expect(readFileSync(path.join(projectDir, 'README.md'), 'utf8')).toContain('brought/testing');
-      expect(readFileSync(path.join(projectDir, 'README.md'), 'utf8')).toContain('verifyDeterminism');
-      expect(readFileSync(path.join(projectDir, 'AGENTS.md'), 'utf8')).toContain('pixijs-3d');
-      expect(readFileSync(path.join(projectDir, 'AGENTS.md'), 'utf8')).toContain('assertSnapshotRoundTrip');
-      expect(readFileSync(path.join(projectDir, '.gitignore'), 'utf8')).toContain('.agents/skills/');
-      const scaffoldPkg = JSON.parse(
-        readFileSync(path.join(projectDir, 'package.json'), 'utf8'),
-      ) as { scripts: Record<string, string> };
-      expect(scaffoldPkg.scripts.lint).toBe('oxlint --type-aware');
+      expect(existsSync(path.join(projectDir, 'vitest.browser.config.ts'))).toBe(true);
+      expect(existsSync(path.join(projectDir, 'tests', 'webgpu.browser.test.ts'))).toBe(true);
+      expect(existsSync(path.join(projectDir, 'src', 'view', 'render.ts'))).toBe(true);
+      expect(existsSync(path.join(projectDir, 'src', 'view', 'audio.ts'))).toBe(true);
+      expect(existsSync(path.join(projectDir, 'src', 'sim', 'physics.ts'))).toBe(true);
+      expect(existsSync(path.join(projectDir, 'src', 'sim', 'netcode.ts'))).toBe(true);
 
-      // Link engine node_modules so oxlint --type-aware and ritmo-devtools lint run directly against the scaffold.
-      symlinkSync(
-        path.join(engineRoot, 'node_modules'),
-        path.join(projectDir, 'node_modules'),
-        process.platform === 'win32' ? 'junction' : 'dir',
-      );
+      const pkg = JSON.parse(readFileSync(path.join(projectDir, 'package.json'), 'utf8')) as {
+        scripts: Record<string, string>;
+        dependencies: Record<string, string>;
+        devDependencies: Record<string, string>;
+      };
+      expect(pkg.scripts.prepare).toBe('brought sync-skills');
+      expect(pkg.scripts['test:browser']).toContain('vitest.browser.config.ts');
+      expect(pkg.scripts['test:smoke']).toContain('--smoke');
+      expect(pkg.scripts.lint).toBe('oxlint --type-aware');
+      expect(pkg.devDependencies['@typeonce/ritmo-tools']).toBeDefined();
+      expect(pkg.dependencies['@typeonce/ritmo-netcode']).toBeDefined();
+
+      const mainSrc = readFileSync(path.join(projectDir, 'src', 'main.ts'), 'utf8');
+      expect(mainSrc).toContain('import.meta.hot');
+      expect(mainSrc).toContain('import.meta.hot.dispose');
+      expect(mainSrc).toContain('frame.alpha');
+      expect(mainSrc).toContain('config.targetFps');
+
+      const renderSrc = readFileSync(path.join(projectDir, 'src', 'view', 'render.ts'), 'utf8');
+      expect(renderSrc).toContain('RenderSync.system');
+      expect(renderSrc).toContain('RenderSync.interpolate');
+
+      const lintSrc = readFileSync(path.join(projectDir, 'src', 'lint.ts'), 'utf8');
+      expect(lintSrc).toContain('describe: { render }');
+
+      const simTestSrc = readFileSync(path.join(projectDir, 'tests', 'sim.test.ts'), 'utf8');
+      expect(simTestSrc).toContain('brought/testing');
+      expect(simTestSrc).toContain('verifyDeterminism');
+      expect(simTestSrc).toContain('assertSnapshotRoundTrip');
+      expect(simTestSrc).toContain('assertRollbackDeterminism');
+
+      const builderYml = readFileSync(path.join(projectDir, 'electron-builder.yml'), 'utf8');
+      expect(builderYml).toContain('!node_modules/brought/dist/electron/**/*.d.ts');
+      expect(builderYml).toContain('!node_modules/brought/dist/electron/**/*.map');
+      expect(builderYml).toContain('public.app-category.games');
+      expect(builderYml).toContain('category: Game');
+
+      linkEngineNodeModules(projectDir, engineRoot);
       syncSkills({ dir: projectDir, engineRoot });
+
+      const tscBin = resolvePackageBin(projectDir, 'typescript', 'tsc', [engineRoot]);
+      expect(tscBin).not.toBeNull();
+      const tscRes = spawnSync(process.execPath, [tscBin!, '--noEmit'], {
+        cwd: projectDir,
+        encoding: 'utf8',
+      });
+      expect(
+        tscRes.status,
+        `tsc failed for ${template}:\n${tscRes.stdout}\n${tscRes.stderr}`,
+      ).toBe(0);
 
       const oxlintBin = resolvePackageBin(projectDir, 'oxlint', 'oxlint', [engineRoot]);
       expect(oxlintBin).not.toBeNull();

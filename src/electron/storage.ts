@@ -1,0 +1,409 @@
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  unlink,
+} from 'node:fs/promises';
+import path from 'node:path';
+import type { BroughtDesktopStorageBridge } from '../shared/types.js';
+
+const RESERVED_WINDOWS_NAMES = new Set([
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'com1',
+  'com2',
+  'com3',
+  'com4',
+  'com5',
+  'com6',
+  'com7',
+  'com8',
+  'com9',
+  'lpt1',
+  'lpt2',
+  'lpt3',
+  'lpt4',
+  'lpt5',
+  'lpt6',
+  'lpt7',
+  'lpt8',
+  'lpt9',
+]);
+
+const INTERNAL_BACKUP_SUFFIX = '.bak';
+const INTERNAL_TMP_MARKER = '.brought-tmp.';
+const MAX_KEY_LENGTH = 256;
+const DEFAULT_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024;
+
+let tmpCounter = 0;
+
+/**
+ * Options for {@link createUserDataStorageManager}.
+ */
+export interface UserDataStorageManagerOptions {
+  /** Maximum UTF-8 byte length permitted per write. Defaults to 32 MiB. */
+  readonly maxBytes?: number;
+  /** Optional OS directory-opener callback for {@link BroughtDesktopStorageBridge.revealDir}. */
+  readonly openDir?: (dirPath: string) => Promise<boolean> | boolean;
+}
+
+/**
+ * Pure Node storage manager backing `window.broughtDesktop.storage` inside Electron's
+ * `userData` directory.
+ */
+export interface UserDataStorageManager extends BroughtDesktopStorageBridge {
+  readonly rootDir: string;
+}
+
+function isWithinDir(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false;
+  }
+  return true;
+}
+
+function isWithinOrEqualDir(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate);
+  if (rel === '') {
+    return true;
+  }
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+function isInternalSidecarName(fileName: string): boolean {
+  return (
+    fileName.endsWith(INTERNAL_BACKUP_SUFFIX) || fileName.includes(INTERNAL_TMP_MARKER)
+  );
+}
+
+/**
+ * Validates and normalizes a storage key for sandboxed `userData` file storage.
+ *
+ * Rejects empty keys, leading/trailing slashes, empty segments (`//`), backslashes,
+ * null bytes, control chars, `.` / `..` traversal, Windows drive prefixes, reserved
+ * Windows device names, and internal `.bak` / `.brought-tmp.` sidecar names.
+ */
+export function validateStorageKey(key: unknown): string {
+  if (typeof key !== 'string') {
+    throw new Error('Storage key must be a string.');
+  }
+  if (key.length === 0 || key.length > MAX_KEY_LENGTH) {
+    throw new Error(`Storage key length must be between 1 and ${MAX_KEY_LENGTH} characters.`);
+  }
+  if (key.includes('\\') || key.includes(':') || key.startsWith('/') || key.endsWith('/')) {
+    throw new Error(`Invalid storage key "${key}".`);
+  }
+  for (let i = 0; i < key.length; i++) {
+    const code = key.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      throw new Error(`Storage key "${key}" contains forbidden control characters.`);
+    }
+  }
+
+  const segments = key.split('/');
+  for (const segment of segments) {
+    if (segment.length === 0) {
+      throw new Error(`Storage key "${key}" contains an empty path segment.`);
+    }
+    if (segment === '.' || segment === '..') {
+      throw new Error(`Storage key "${key}" cannot contain relative path segments.`);
+    }
+    if (segment.endsWith('.') || segment.endsWith(' ')) {
+      throw new Error(`Storage key "${key}" has a trailing dot or space in segment "${segment}".`);
+    }
+    if (!/^[a-zA-Z0-9._-]+$/.test(segment)) {
+      throw new Error(`Storage key "${key}" contains unsupported characters in "${segment}".`);
+    }
+    if (isInternalSidecarName(segment)) {
+      throw new Error(`Storage key "${key}" uses a reserved internal suffix.`);
+    }
+    const baseName = segment.split('.')[0]!.toLowerCase();
+    if (RESERVED_WINDOWS_NAMES.has(baseName)) {
+      throw new Error(`Storage key "${key}" uses reserved OS device name "${segment}".`);
+    }
+  }
+
+  return segments.join('/');
+}
+
+function validateListPrefix(prefix: unknown): string {
+  if (prefix === undefined || prefix === '') {
+    return '';
+  }
+  if (typeof prefix !== 'string') {
+    throw new Error('Storage list prefix must be a string.');
+  }
+  if (prefix.includes('\\') || prefix.includes(':') || prefix.startsWith('/')) {
+    throw new Error(`Invalid storage prefix "${prefix}".`);
+  }
+  for (let i = 0; i < prefix.length; i++) {
+    const code = prefix.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      throw new Error('Storage list prefix contains forbidden control characters.');
+    }
+  }
+  const parts = prefix.split('/');
+  for (const part of parts) {
+    if (part === '.' || part === '..') {
+      throw new Error(`Storage list prefix "${prefix}" cannot contain relative traversal.`);
+    }
+  }
+  return prefix;
+}
+
+async function renameWithWindowsRetry(src: string, dest: string): Promise<void> {
+  const maxAttempts = process.platform === 'win32' ? 6 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await rename(src, dest);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (
+        attempt + 1 < maxAttempts &&
+        (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY')
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+async function writeAndSyncFile(filePath: string, payload: string): Promise<void> {
+  const handle = await open(filePath, 'w');
+  try {
+    await handle.writeFile(payload, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Creates a sandboxed, atomic file storage manager rooted inside `rootDir`
+ * (typically `path.join(app.getPath('userData'), 'storage')`).
+ *
+ * Durability & safety guarantees:
+ * - Strict key validation preventing path traversal, backslash/drive escapes, and symlink escapes.
+ * - Atomic writes: writes to a sibling `.brought-tmp.<pid>.<n>` file, `fsync`s, rotates
+ *   any previous file into `<file>.bak`, and atomically renames the temp file into place.
+ * - Per-key async write serialization so concurrent writes never race.
+ */
+export function createUserDataStorageManager(
+  rootDir: string,
+  options: UserDataStorageManagerOptions = {},
+): UserDataStorageManager {
+  const resolvedRoot = path.resolve(rootDir);
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
+  const keyLocks = new Map<string, Promise<void>>();
+
+  const ensureRootRealPath = (): string => {
+    mkdirSync(resolvedRoot, { recursive: true });
+    return realpathSync(resolvedRoot);
+  };
+
+  const resolveKeyPath = (rawKey: string): { readonly key: string; readonly fullPath: string } => {
+    const key = validateStorageKey(rawKey);
+    const fullPath = path.resolve(resolvedRoot, ...key.split('/'));
+    if (!isWithinDir(resolvedRoot, fullPath)) {
+      throw new Error(`Storage key "${rawKey}" escapes storage root.`);
+    }
+    return { key, fullPath };
+  };
+
+  const assertNoSymlinkEscape = async (targetPath: string, realRoot: string): Promise<void> => {
+    let cursor = path.dirname(targetPath);
+    while (isWithinOrEqualDir(resolvedRoot, cursor)) {
+      if (existsSync(cursor)) {
+        const realCursor = await realpath(cursor);
+        if (!isWithinOrEqualDir(realRoot, realCursor)) {
+          throw new Error('Storage path resolves outside sandboxed userData root.');
+        }
+        break;
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        break;
+      }
+      cursor = parent;
+    }
+
+    if (existsSync(targetPath)) {
+      const stat = await lstat(targetPath);
+      if (stat.isSymbolicLink()) {
+        const realTarget = await realpath(targetPath);
+        if (!isWithinDir(realRoot, realTarget)) {
+          throw new Error('Storage symlink escapes sandboxed userData root.');
+        }
+      }
+    }
+  };
+
+  const withKeyLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const previous = keyLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    keyLocks.set(key, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (keyLocks.get(key) === tail) {
+        keyLocks.delete(key);
+      }
+    }
+  };
+
+  const read = async (rawKey: string): Promise<string | null> => {
+    const { fullPath } = resolveKeyPath(rawKey);
+    if (!existsSync(resolvedRoot)) {
+      return null;
+    }
+    const realRoot = realpathSync(resolvedRoot);
+    await assertNoSymlinkEscape(fullPath, realRoot);
+
+    try {
+      return await readFile(fullPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    }
+  };
+
+  const write = async (rawKey: string, data: string): Promise<void> => {
+    if (typeof data !== 'string') {
+      throw new Error('Storage payload must be a UTF-8 string.');
+    }
+    const byteLength = Buffer.byteLength(data, 'utf8');
+    if (byteLength > maxBytes) {
+      throw new Error(`Storage payload (${byteLength} bytes) exceeds maximum (${maxBytes} bytes).`);
+    }
+
+    const { key, fullPath } = resolveKeyPath(rawKey);
+    await withKeyLock(key, async () => {
+      const realRoot = ensureRootRealPath();
+      const parentDir = path.dirname(fullPath);
+      await mkdir(parentDir, { recursive: true });
+      await assertNoSymlinkEscape(fullPath, realRoot);
+
+      const nonce = `${process.pid}.${++tmpCounter}`;
+      const tmpPath = `${fullPath}${INTERNAL_TMP_MARKER}${nonce}`;
+      const bakPath = `${fullPath}${INTERNAL_BACKUP_SUFFIX}`;
+      const bakTmpPath = `${bakPath}${INTERNAL_TMP_MARKER}${nonce}`;
+
+      try {
+        // 1. Write and fsync new payload into sibling temp file first.
+        await writeAndSyncFile(tmpPath, data);
+
+        // 2. Rotate existing valid file into `.bak` atomically before replacing target.
+        if (existsSync(fullPath)) {
+          await copyFile(fullPath, bakTmpPath);
+          await renameWithWindowsRetry(bakTmpPath, bakPath);
+        }
+
+        // 3. Atomically replace target with the fsync'd temp file.
+        await renameWithWindowsRetry(tmpPath, fullPath);
+      } catch (err) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        await rm(bakTmpPath, { force: true }).catch(() => {});
+        throw err;
+      }
+    });
+  };
+
+  const remove = async (rawKey: string): Promise<void> => {
+    const { key, fullPath } = resolveKeyPath(rawKey);
+    await withKeyLock(key, async () => {
+      if (!existsSync(resolvedRoot)) {
+        return;
+      }
+      const realRoot = realpathSync(resolvedRoot);
+      await assertNoSymlinkEscape(fullPath, realRoot);
+
+      const bakPath = `${fullPath}${INTERNAL_BACKUP_SUFFIX}`;
+      await unlink(fullPath).catch((err) => {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      });
+      await unlink(bakPath).catch((err) => {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          throw err;
+        }
+      });
+    });
+  };
+
+  const list = async (prefix?: string): Promise<readonly string[]> => {
+    const validPrefix = validateListPrefix(prefix);
+    if (!existsSync(resolvedRoot)) {
+      return [];
+    }
+
+    const realRoot = realpathSync(resolvedRoot);
+    const results: string[] = [];
+
+    const walk = async (dir: string, relPrefix: string): Promise<void> => {
+      const entries = await readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (isInternalSidecarName(entry.name)) {
+          continue;
+        }
+        const entryPath = path.join(dir, entry.name);
+        if (entry.isSymbolicLink()) {
+          continue;
+        }
+        const relKey = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          const realEntry = await realpath(entryPath);
+          if (isWithinDir(realRoot, realEntry)) {
+            await walk(entryPath, relKey);
+          }
+        } else if (entry.isFile()) {
+          if (validPrefix === '' || relKey.startsWith(validPrefix)) {
+            results.push(relKey);
+          }
+        }
+      }
+    };
+
+    await walk(realRoot, '');
+    results.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    return results;
+  };
+
+  const revealDir = async (): Promise<boolean> => {
+    const realRoot = ensureRootRealPath();
+    if (!options.openDir) {
+      return false;
+    }
+    return Boolean(await options.openDir(realRoot));
+  };
+
+  return {
+    rootDir: resolvedRoot,
+    read,
+    write,
+    remove,
+    list,
+    revealDir,
+  };
+}
