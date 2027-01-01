@@ -46,7 +46,7 @@ Scaffold a new Brought ECS game project.
 
 Options:
   --template <mixed|2d|3d>  Starter template (default: mixed)
-  --engine <spec>           Brought dependency specifier (default: ^version)
+  --engine <spec>           Brought dependency specifier (default: GitHub Release .tgz URL)
   --name <title>            Human-readable game title
   --physics                 Include Rapier -compat physics starter module & test
   --audio                   Include procedural + @pixi/sound audio bundle helper

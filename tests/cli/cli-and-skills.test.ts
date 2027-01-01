@@ -15,13 +15,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  BROUGHT_PACKAGE_VERSION,
   buildOxlintConfig,
   createGameProject,
+  getBroughtReleaseTarballUrl,
   type BroughtTemplate,
 } from '../../src/cli/create.js';
 import { runDoctor } from '../../src/cli/doctor.js';
 import { DEFAULT_RITMO_SKILLS, syncSkills } from '../../src/cli/sync-skills.js';
-import { resolveOwnBroughtRoot, resolvePackageBin } from '../../src/cli/utils.js';
+import {
+  getBroughtReleaseTarballUrl as getReleaseUrlFromUtils,
+  resolveOwnBroughtRoot,
+  resolvePackageBin,
+} from '../../src/cli/utils.js';
 
 const tempDirs: string[] = [];
 
@@ -64,7 +70,7 @@ describe('syncSkills', () => {
     const fixtureEngine = makeTempDir('brought-engine-fixture-');
     writeFileSync(
       path.join(fixtureEngine, 'package.json'),
-      JSON.stringify({ name: 'brought', version: '0.2.1' }),
+      JSON.stringify({ name: 'brought', version: '0.2.2' }),
       'utf8',
     );
     mkdirSync(path.join(fixtureEngine, 'skills', 'brought'), { recursive: true });
@@ -135,6 +141,58 @@ describe('syncSkills', () => {
 });
 
 describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () => {
+  it('defaults --engine to the GitHub Release .tgz tarball URL and accepts explicit overrides', () => {
+    expect(BROUGHT_PACKAGE_VERSION).toBe('0.2.2');
+    expect(getBroughtReleaseTarballUrl).toBe(getReleaseUrlFromUtils);
+    expect(getBroughtReleaseTarballUrl()).toBe(
+      'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
+    );
+    expect(getBroughtReleaseTarballUrl('0.3.0')).toBe(
+      'https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz',
+    );
+    expect(getBroughtReleaseTarballUrl('v0.3.0')).toBe(
+      'https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz',
+    );
+
+    const defaultProjectDir = makeTempDir('brought-default-engine-');
+    createGameProject({
+      dir: defaultProjectDir,
+      template: '2d',
+      name: 'Default Engine Test',
+    });
+    const defaultPkg = JSON.parse(
+      readFileSync(path.join(defaultProjectDir, 'package.json'), 'utf8'),
+    ) as { dependencies: Record<string, string> };
+    expect(defaultPkg.dependencies.brought).toBe(
+      'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
+    );
+
+    const defaultAgents = readFileSync(path.join(defaultProjectDir, 'AGENTS.md'), 'utf8');
+    expect(defaultAgents).toContain('## How to Get / Install Brought');
+    expect(defaultAgents).toContain(
+      'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
+    );
+    expect(defaultAgents).toContain('file:../../../../engines/brought');
+
+    const defaultReadme = readFileSync(path.join(defaultProjectDir, 'README.md'), 'utf8');
+    expect(defaultReadme).toContain('## How to Get / Install Brought');
+    expect(defaultReadme).toContain(
+      'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
+    );
+    expect(defaultReadme).toContain('file:../../../../engines/brought');
+
+    const overrideProjectDir = makeTempDir('brought-override-engine-');
+    createGameProject({
+      dir: overrideProjectDir,
+      template: '2d',
+      engine: 'file:../../../../engines/brought',
+    });
+    const overridePkg = JSON.parse(
+      readFileSync(path.join(overrideProjectDir, 'package.json'), 'utf8'),
+    ) as { dependencies: Record<string, string> };
+    expect(overridePkg.dependencies.brought).toBe('file:../../../../engines/brought');
+  });
+
   it('generates a flat .oxlintrc.json with all 22 ritmo/* rules and headless package blocks', () => {
     const cfg = buildOxlintConfig();
     expect(cfg.extends).toBeUndefined();

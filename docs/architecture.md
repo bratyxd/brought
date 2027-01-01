@@ -9,7 +9,7 @@ Brought is designed around a clean **3-layer architecture**:
 
 ## 1. Layering & Single-Package Subpath Topology
 
-Brought ships as a **single publishable ESM package** with tree-shakeable subpath exports instead of a multi-package `workspace:*` monorepo. This gives external game repos zero-friction local linking (`"brought": "file:../../../engines/brought"`), locks the entire `@typeonce/ritmo*` family to one version (`0.30.0`) with zero duplicate core instances, and enforces runtime boundaries at the import level:
+Brought ships as a **single publishable ESM package** with tree-shakeable subpath exports instead of a multi-package `workspace:*` monorepo. External game repos install it directly from immutable GitHub Release `.tgz` tarballs (`"brought": "https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz"`, with temporary `"file:../../../../engines/brought"` overrides only when actively developing the engine itself), locking the entire `@typeonce/ritmo*` family to one version (`0.30.0`) with zero duplicate core instances and enforcing runtime boundaries at the import level:
 
 ```mermaid
 flowchart TD

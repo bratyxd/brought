@@ -1,7 +1,15 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { syncSkills } from './sync-skills.js';
-import { getBroughtPinnedVersions, toSlug, toTitle } from './utils.js';
+import {
+  BROUGHT_PACKAGE_VERSION,
+  getBroughtPinnedVersions,
+  getBroughtReleaseTarballUrl,
+  toSlug,
+  toTitle,
+} from './utils.js';
+
+export { BROUGHT_PACKAGE_VERSION, getBroughtReleaseTarballUrl } from './utils.js';
 
 export type BroughtTemplate = 'mixed' | '2d' | '3d';
 
@@ -10,7 +18,11 @@ export interface CreateGameOptions {
   readonly dir: string;
   /** Project template: `'mixed'` (2D + 3D), `'2d'`, or `'3d'`. Defaults to `'mixed'`. */
   readonly template?: BroughtTemplate;
-  /** Dependency specifier for `brought` (e.g. `file:../../../engines/brought` or `^0.2.1`). */
+  /**
+   * Dependency specifier for `brought`. Defaults to the GitHub Release `.tgz` tarball URL
+   * (e.g. `https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz`);
+   * pass `file:../../../../engines/brought` for temporary local engine dev or any semver/URL.
+   */
   readonly engine?: string;
   /** Human-readable game title. Defaults to title-cased directory name. */
   readonly name?: string;
@@ -125,7 +137,7 @@ function buildPackageJson(
     '@typeonce/ritmo': v.ritmo,
     '@typeonce/ritmo-browser': v.ritmo,
     ...(netcode ? { '@typeonce/ritmo-netcode': v.ritmo } : {}),
-    brought: engineSpec ?? `^${v.brought}`,
+    brought: engineSpec ?? getBroughtReleaseTarballUrl(v.brought),
     zod: v.zod,
   };
 
@@ -1952,9 +1964,19 @@ function buildReadme(
   template: BroughtTemplate,
   hasLiveOps: boolean,
 ): string {
+  const defaultTarballUrl = getBroughtReleaseTarballUrl(BROUGHT_PACKAGE_VERSION);
   return `# ${title}
 
 Deterministic ${template === 'mixed' ? '2D + 3D' : template.toUpperCase()} ECS game built with **Brought** (\`@typeonce/ritmo\` + \`pixi.js\` v8 + \`@pixi/3d\` WebGPU-first + Vite 8 + Electron 45).
+
+## How to Get / Install Brought
+
+1. **Default (Recommended — Production & Standalone Games)**: Pin the immutable GitHub Release \`.tgz\` tarball URL in \`package.json\` (this is what \`brought create\` configures by default — zero local clone of \`engines/brought\` required, with pnpm global store hardlinking and reproducible CI builds):
+   \`\`\`json
+   "brought": "${defaultTarballUrl}"
+   \`\`\`
+   Check the latest published release tag anytime via \`gh release view --repo bratyxd/brought --json tagName\` or [github.com/bratyxd/brought/releases](https://github.com/bratyxd/brought/releases).
+2. **Local Engine Development Override Only**: Pass \`--engine "file:../../../../engines/brought"\` (or add a temporary \`pnpm.overrides\` entry) **only** when actively modifying the Brought engine itself, then switch back to the pinned GitHub Release tarball URL once tagged.
 
 ## Architecture & Core Systems
 
@@ -1995,12 +2017,22 @@ Read [\`AGENTS.md\`](./AGENTS.md) before modifying any code.
 }
 
 function buildAgentsMd(title: string, hasLiveOps: boolean): string {
+  const defaultTarballUrl = getBroughtReleaseTarballUrl(BROUGHT_PACKAGE_VERSION);
   return `# ${title} — AI Agent Guide
 
 > **MANDATORY RULE FOR ALL AI AGENTS**: Before designing or implementing any game feature, mechanic, rendering effect, save flow, LiveOps feature, or audio change, you MUST read and follow the official linked agent skills in \`.agents/skills/\` (auto-linked via \`pnpm run sync-skills\`):
 > 1. **Brought Engine**: \`.agents/skills/brought/SKILL.md\` and \`node_modules/brought/AGENTS.md\`
 > 2. **Ritmo ECS**: \`node_modules/@typeonce/ritmo/SETUP.md\` and \`.agents/skills/ritmo/SKILL.md\` (plus sibling \`ritmo-*\` skills)
 > 3. **PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\`**: \`.agents/skills/pixijs/SKILL.md\`, \`.agents/skills/pixijs-3d/SKILL.md\`, and \`.agents/skills/pixijs-sound/SKILL.md\`
+
+## How to Get / Install Brought
+
+1. **Default (Recommended)**: Pin the latest GitHub Release \`.tgz\` tarball URL in \`package.json\`:
+   \`\`\`json
+   "brought": "${defaultTarballUrl}"
+   \`\`\`
+   Check the latest published tag anytime via \`gh release view --repo bratyxd/brought --json tagName\` or \`https://github.com/bratyxd/brought/releases\`. \`brought create\` defaults to this URL automatically — **zero local clone of \`engines/brought\` is required** (pnpm caches and hardlinks it from its global store).
+2. **Local Engine Development Override Only**: Pass \`--engine "file:../../../../engines/brought"\` (or a temporary \`pnpm.overrides\` entry) **ONLY** when actively modifying Brought itself, then switch back to the pinned GitHub Release tarball URL once tagged.
 
 ## Non-Negotiable Architecture Rules
 

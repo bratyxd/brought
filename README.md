@@ -50,6 +50,20 @@ Desktop builds launch in **Borderless Fullscreen** (`windowMode: 'borderless'`) 
 
 ---
 
+## How to Get / Install Brought
+
+1. **Default (Recommended — All Brought Games & CI)**:
+   - Pin the latest immutable GitHub Release `.tgz` tarball URL in your game's `package.json`:
+     ```json
+     "brought": "https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz"
+     ```
+   - Check the latest published release tag anytime via `gh release view --repo bratyxd/brought --json tagName` or [github.com/bratyxd/brought/releases](https://github.com/bratyxd/brought/releases).
+   - `brought create <dir>` defaults `--engine` to this GitHub Release `.tgz` URL automatically — **zero local clone of `engines/brought` required**, with exact version pinning, pnpm global store hardlinking, and zero side-by-side `engines/brought` checkout in CI.
+2. **Local Engine Development Override Only**:
+   - Pass `--engine "file:../../../../engines/brought"` (or add a temporary `pnpm.overrides` entry) **ONLY** when actively modifying the Brought engine itself, then switch back to the pinned GitHub Release `.tgz` tarball URL once tagged.
+
+---
+
 ## Quickstart
 
 ### Prerequisites
@@ -81,8 +95,8 @@ Desktop builds launch in **Borderless Fullscreen** (`windowMode: 'borderless'`) 
 ### Typical Game Workflow
 
 ```sh
-# 1. Create a new game (add --physics, --audio, --netcode, --liveops as needed)
-pnpm exec brought create ../my-game --template mixed --liveops --engine "file:../../../engines/brought"
+# 1. Create a new game (defaults to the pinned GitHub Release .tgz tarball; add --physics, --audio, --netcode, --liveops as needed)
+pnpm exec brought create ../my-game --template mixed --liveops
 cd ../my-game
 pnpm install
 
@@ -128,16 +142,11 @@ Brought is a single publishable ESM package with tree-shakeable subpath exports 
 
 ---
 
-## Local Cross-Repo Linking Guide
+## GitHub Release Tarball Distribution & Local Engine Overrides
 
-Because Brought is structured as a single publishable ESM package (zero internal `workspace:*` boundaries), external game repositories—such as `D:\personal\games\brought-games\<my-game>`—can link directly to a local engine checkout at `D:\personal\engines\brought`:
+Because Brought ships as a single publishable ESM package (zero internal `workspace:*` boundaries) with prebuilt `dist/`, `skills/`, `docs/`, `AGENTS.md`, and `brought.config.schema.json` packed into every release tarball, downstream games install directly from GitHub Releases with **zero local `engines/brought` clone or side-by-side CI checkout**:
 
-1. **Build the engine once** (or run `pnpm run dev` for watch mode) inside `D:\personal\engines\brought`:
-   ```sh
-   pnpm install
-   pnpm run build
-   ```
-2. **Reference Brought and the required pinned peer/dev packages in your game's `package.json`** (or just run `brought create`):
+1. **Reference the pinned GitHub Release `.tgz` tarball and required peer/dev packages in your game's `package.json`** (or just run `brought create`, which sets this automatically):
    ```json
    {
      "name": "my-game",
@@ -156,7 +165,7 @@ Because Brought is structured as a single publishable ESM package (zero internal
      "dependencies": {
        "@typeonce/ritmo": "0.30.0",
        "@typeonce/ritmo-browser": "0.30.0",
-       "brought": "file:../../../engines/brought",
+       "brought": "https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz",
        "zod": "4.6.7"
      },
      "devDependencies": {
@@ -178,23 +187,30 @@ Because Brought is structured as a single publishable ESM package (zero internal
    }
    ```
    > Keep `electron` and `electron-builder` in the game's own `devDependencies` because `electron-builder` inspects the game package's `devDependencies.electron` when packaging desktop releases.
-3. **Add `pnpm-workspace.yaml` in the game root** (required by pnpm 12 + Windows `electron-builder` ASAR):
+2. **Add `pnpm-workspace.yaml` in the game root** (required by pnpm 12 + Windows `electron-builder` ASAR):
    ```yaml
    allowBuilds:
      electron: true
      electron-winstaller: true
    nodeLinker: hoisted
    ```
-4. **Use `broughtViteConfig()` in `vite.config.ts`**: automatically configures `resolve.dedupe`, COOP/COEP headers, `ReplayVitePlugin`, Draco verification, and `server.fs.allow` for local `file:` linking.
-5. **Switch to portable builds anytime** by changing `"brought"` to `"github:bratyxd/brought#v0.2.1"` (or an npm semver once published).
+3. **Why GitHub Release `.tgz` tarballs**:
+   - Exact version pinning (`v0.2.2`) verified by `SHA256SUMS.txt` on the GitHub Release and recorded in `pnpm-lock.yaml`.
+   - `pnpm` caches and hardlinks the unpacked tarball from its global store across games for instant installs.
+   - Works identically on developer machines and CI with zero side-by-side `engines/brought` checkout.
+   - Check the latest release anytime with `gh release view --repo bratyxd/brought --json tagName` or [github.com/bratyxd/brought/releases](https://github.com/bratyxd/brought/releases).
+4. **Use `broughtViteConfig()` in `vite.config.ts`**: automatically configures `resolve.dedupe`, COOP/COEP headers, `ReplayVitePlugin`, Draco verification, and `server.fs.allow`.
+5. **Temporary Local Engine Development Override Only**: When actively hacking on the Brought engine itself (`D:\personal\engines\brought`), build the engine (`pnpm run build` or `pnpm run dev`) and temporarily pass `--engine "file:../../../../engines/brought"` (or add a temporary `pnpm.overrides` entry in the game), then switch back to the pinned GitHub Release `.tgz` URL once the engine change is tagged.
 
 ---
 
-## Continuous Integration
+## Continuous Integration & Releases
 
-Engine changes and `v*` release tags are validated automatically on Windows (`windows-latest`) via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check` (`typecheck`, `lint`, and Vitest suite), and an **Electron preload sandbox purity gate** verifying `dist/electron/preload.cjs` uses strictly `require("electron")` with zero Node built-ins or ESM imports.
+Engine changes and `v*` release tags are validated automatically on Windows (`windows-latest`) via [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+- **`check` job**: `pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check` (`typecheck`, `lint`, and Vitest suite), and an **Electron preload sandbox purity gate** verifying `dist/electron/preload.cjs` uses strictly `require("electron")` with zero Node built-ins or ESM imports.
+- **`release` job** (runs on `v*` tags after `check` passes): verifies `v<package.json version>` strictly matches the tag, rebuilds and re-verifies preload purity, runs `pnpm pack`, generates `SHA256SUMS.txt`, and publishes `brought-<version>.tgz` + `SHA256SUMS.txt` to the GitHub Release.
 
-Every release version on `main` is pinned with an annotated semver tag (`git tag -a v<version> -m "Brought v<version>"` pushed via `git push origin main --follow-tags`) so downstream games can depend on an immutable GitHub ref such as `"github:bratyxd/brought#v0.2.1"`.
+Every release version on `main` is pinned with an annotated semver tag (`git tag -a v<version> -m "Brought v<version>"` pushed via `git push origin main v<version>`) so downstream games can depend on an immutable GitHub Release tarball such as `"https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz"`.
 
 ---
 

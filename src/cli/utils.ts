@@ -351,7 +351,7 @@ export function getBroughtPinnedVersions(): {
   const ritmo = deps['@typeonce/ritmo'] ?? '0.30.0';
 
   return {
-    brought: pkg?.version ?? '0.2.1',
+    brought: pkg?.version ?? '0.2.2',
     ritmo,
     ritmoTools: devDeps['@typeonce/ritmo-tools'] ?? ritmo,
     typescript: devDeps.typescript ?? '7.1.2',
@@ -390,4 +390,21 @@ export function toTitle(slug: string): string {
     .filter((part) => part.length > 0)
     .map((part) => part[0]!.toUpperCase() + part.slice(1))
     .join(' ');
+}
+
+export const BROUGHT_GITHUB_REPO = 'bratyxd/brought';
+
+/**
+ * Current Brought package version resolved from Brought's own `package.json`.
+ */
+export const BROUGHT_PACKAGE_VERSION: string =
+  readJsonFile<PackageManifest>(path.join(resolveOwnBroughtRoot(), 'package.json'))?.version ??
+  '0.2.2';
+
+/**
+ * Returns the immutable GitHub Release `.tgz` tarball URL for a Brought version.
+ */
+export function getBroughtReleaseTarballUrl(version: string = BROUGHT_PACKAGE_VERSION): string {
+  const normalized = version.trim().replace(/^v/, '');
+  return `https://github.com/${BROUGHT_GITHUB_REPO}/releases/download/v${normalized}/brought-${normalized}.tgz`;
 }

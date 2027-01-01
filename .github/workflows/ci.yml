@@ -13,12 +13,14 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   check:
     name: Build & Check (Windows)
     runs-on: windows-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
@@ -115,3 +117,178 @@ jobs:
             `[preload-purity] OK (${raw.length} bytes, requires=${JSON.stringify(requires)}, zero Node built-ins)`,
           );
           '@ | node --input-type=commonjs -
+
+  release:
+    name: Publish Release Tarball (Windows)
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify tag matches package.json version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $pkg = Get-Content -Raw package.json | ConvertFrom-Json
+          $expected = "v$($pkg.version)"
+          if ($tag -ne $expected) {
+            throw "Tag '$tag' does not strictly match package.json version '$expected'"
+          }
+          Write-Host "[release] Verified tag $tag matches package.json version $($pkg.version)"
+
+      - name: Build engine
+        run: pnpm run build
+
+      - name: Verify Electron preload sandbox purity
+        shell: pwsh
+        run: |
+          @'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { builtinModules } = require('node:module');
+
+          const preloadPath = path.resolve('dist/electron/preload.cjs');
+          if (!fs.existsSync(preloadPath)) {
+            throw new Error(`Missing built preload bundle: ${preloadPath}`);
+          }
+          const raw = fs.readFileSync(preloadPath, 'utf8');
+          if (raw.trim().length === 0) {
+            throw new Error('dist/electron/preload.cjs is empty');
+          }
+
+          const stripped = raw
+            .replace(/\/\*[\s\S]*?\*\//g, '')
+            .replace(/\/\/[^\n]*/g, '');
+
+          const requires = [...stripped.matchAll(/\brequire\s*\(\s*(['"`])([^'"`]+)\1\s*\)/g)].map(
+            (m) => m[2],
+          );
+          if (requires.length === 0 || !requires.includes('electron')) {
+            throw new Error(
+              `Expected require("electron") in preload.cjs, found: ${JSON.stringify(requires)}`,
+            );
+          }
+
+          const disallowedRequires = requires.filter((spec) => spec !== 'electron');
+          if (disallowedRequires.length > 0) {
+            throw new Error(
+              `Disallowed require() in sandboxed preload.cjs: ${JSON.stringify(disallowedRequires)}`,
+            );
+          }
+
+          const allRequireCalls = [...stripped.matchAll(/\brequire\s*\(([^)]*)\)/g)].map((m) =>
+            m[1].trim(),
+          );
+          const nonElectronCall = allRequireCalls.find(
+            (arg) => arg !== '"electron"' && arg !== "'electron'",
+          );
+          if (nonElectronCall !== undefined) {
+            throw new Error(
+              `Disallowed or dynamic require(${nonElectronCall}) in sandboxed preload.cjs`,
+            );
+          }
+
+          if (
+            /(?:^|[;\n])\s*import\s+(?:[\s\S]*?\s+from\s+)?['"]/.test(stripped) ||
+            /\bimport\s*\(/.test(stripped)
+          ) {
+            throw new Error('Unexpected ESM import in sandboxed CJS preload.cjs');
+          }
+
+          const builtins = new Set(
+            builtinModules.flatMap((m) => [m, `node:${m}`, m.replace(/^node:/, '')]),
+          );
+          for (const spec of requires) {
+            if (builtins.has(spec)) {
+              throw new Error(`Node built-in "${spec}" is forbidden in sandboxed preload.cjs`);
+            }
+          }
+
+          if (!stripped.includes('contextBridge.exposeInMainWorld')) {
+            throw new Error('Expected contextBridge.exposeInMainWorld in preload.cjs');
+          }
+
+          console.log(
+            `[preload-purity] OK (${raw.length} bytes, requires=${JSON.stringify(requires)}, zero Node built-ins)`,
+          );
+          '@ | node --input-type=commonjs -
+
+      - name: Pack release tarball and compute SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = Get-Content -Raw package.json | ConvertFrom-Json
+          $outDir = 'release-artifacts'
+          if (Test-Path $outDir) {
+            Remove-Item -Recurse -Force $outDir
+          }
+          New-Item -ItemType Directory -Path $outDir | Out-Null
+
+          pnpm pack --pack-destination $outDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "pnpm pack failed with exit code $LASTEXITCODE"
+          }
+
+          $tarballName = "brought-$($pkg.version).tgz"
+          $tarballPath = Join-Path $outDir $tarballName
+          if (-not (Test-Path $tarballPath)) {
+            throw "Expected packed tarball not found: $tarballPath"
+          }
+
+          $hash = (Get-FileHash -Path $tarballPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path (Resolve-Path $outDir).Path 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            "$hash  $tarballName`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Write-Host "[release] Packed $tarballPath ($((Get-Item $tarballPath).Length) bytes)"
+          Get-Content $sumsPath
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $pkg = Get-Content -Raw package.json | ConvertFrom-Json
+          $tarballPath = "release-artifacts/brought-$($pkg.version).tgz"
+          $sumsPath = "release-artifacts/SHA256SUMS.txt"
+
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag 2>&1 | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+
+          if ($releaseExists) {
+            Write-Host "[release] Release $tag already exists; updating assets via gh release upload --clobber..."
+            gh release upload $tag $tarballPath $sumsPath --clobber
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release upload failed with exit code $LASTEXITCODE"
+            }
+          } else {
+            Write-Host "[release] Creating GitHub Release $tag..."
+            gh release create $tag $tarballPath $sumsPath --title "Brought $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) {
+              throw "gh release create failed with exit code $LASTEXITCODE"
+            }
+          }

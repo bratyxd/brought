@@ -1,6 +1,22 @@
 # Brought — AI Agent Guide
 
-> **Scope**: Authoritative instructions for AI coding agents **building games on Brought** and **maintaining the Brought engine itself**. Follow every rule below without exception.
+> **Scope**: Authoritative instructions for AI coding agents **building games on Brought (v0.2.2)** and **maintaining the Brought engine itself**. Follow every rule below without exception.
+
+---
+
+## How to Get / Install Brought
+
+1. **Default (Recommended — All Brought Games & CI)**:
+   - Pin the latest immutable GitHub Release `.tgz` tarball URL in `package.json`:
+     ```json
+     "brought": "https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz"
+     ```
+   - Check the latest published release tag anytime via `gh release view --repo bratyxd/brought --json tagName` or [github.com/bratyxd/brought/releases](https://github.com/bratyxd/brought/releases).
+   - Scaffold new projects with `brought create <dir>` — it defaults `--engine` to this GitHub Release `.tgz` URL automatically.
+   - **Zero local `engines/brought` clone or side-by-side CI checkout required**: exact versions are pinned in `pnpm-lock.yaml`, and pnpm caches and hardlinks the unpacked tarball from its global store.
+2. **Local Engine Development Override Only**:
+   - Pass `--engine "file:../../../../engines/brought"` (or add a temporary `pnpm.overrides` entry) **ONLY** when actively modifying the Brought engine itself.
+   - Always switch back to the pinned GitHub Release `.tgz` tarball URL once the engine change is tagged and released.
 
 ---
 
@@ -165,8 +181,10 @@ When editing Brought itself:
 - **Electron Storage & Cursor Hardening**:
   - Keep `createUserDataStorageManager` (`src/electron/storage.ts`) normalizing paths via async `fs/promises` `realpath` (`0e4f2b7`) so Windows 8.3 short paths (e.g. `RUNNER~1`) never fail `isWithinDir`/`isWithinOrEqualDir` jailing checks.
   - Keep `setCursorVisible` serialized through `createCursorVisibilityController` (`src/electron/cursor.ts`) so concurrent IPC/`did-finish-load`/`onReady` calls cannot race `insertCSS`/`removeInsertedCSS` or leak stylesheet keys.
-- **Windows GitHub Actions CI & Preload Purity Gate (`.github/workflows/ci.yml`)**: Runs on `windows-latest` for `main` pushes, `v*` release tags, and pull requests (`pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check`) and enforces a `dist/electron/preload.cjs` sandbox purity gate asserting strictly `require("electron")` with zero Node built-ins or ESM imports.
-- **Release Tagging**: Whenever bumping `package.json` `version` on `main`, create an annotated semver tag `v<version>` (`git tag -a v<version> -m "Brought v<version>"`) and push it to GitHub (`git push origin main --follow-tags` or `git push origin v<version>`) so every release version is permanently pinned on `main` (and validated by Windows CI). Never force-move an already-pushed release tag.
+- **Windows GitHub Actions CI, Preload Purity Gate & Release Tarball Publishing (`.github/workflows/ci.yml`)**:
+  - `check` job runs on `windows-latest` for `main` pushes, `v*` release tags, and pull requests (`pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check`, and the `dist/electron/preload.cjs` sandbox purity gate asserting strictly `require("electron")` with zero Node built-ins or ESM imports).
+  - `release` job (`needs: check`, `if: startsWith(github.ref, 'refs/tags/v')`, `permissions: contents: write`) verifies `v<package.json version>` matches the pushed tag, rebuilds and re-verifies preload purity, packs `brought-<version>.tgz` via `pnpm pack`, generates `SHA256SUMS.txt`, and publishes/updates the GitHub Release so games can install `https://github.com/bratyxd/brought/releases/download/v<version>/brought-<version>.tgz`.
+- **Release Tagging**: Whenever bumping `package.json` `version` on `main`, create an annotated semver tag `v<version>` (`git tag -a v<version> -m "Brought v<version>"`) and push it to GitHub (`git push origin main v<version>`) so every release version is permanently pinned and published as an immutable `.tgz` GitHub Release asset. Never force-move an already-pushed release tag.
 - **CLI Shebang**: Do NOT add `#!/usr/bin/env node` manually in `src/cli/index.ts`; `tsdown.config.ts` injects it automatically.
 - **pnpm 12 Config**: Keep `allowBuilds` (`electron: true`, `electron-winstaller: true`) in `pnpm-workspace.yaml` (and in scaffolded game templates with `nodeLinker: hoisted`).
 - **Engine Check**: Run `pnpm run build` followed by `pnpm run check` (`typecheck`, `lint`, `test`) before finishing any engine change.

@@ -6,7 +6,16 @@ license: MIT
 
 # Brought Engine Skill
 
-Brought **v0.2.1** bundles **`@typeonce/ritmo@0.30.0`** (deterministic ECS) + **`pixi.js@8.24.0`** + official **`@pixi/3d@0.2.1`** (WebGPU-first 2D/2.5D/3D) + **`@pixi/sound@6.2.0`** + **Rapier `-compat`** physics + **Unified Logging/Diagnostics (`brought/logging`)** + **Unified 3-Lane Saving (`brought/save`)** + **OOP LiveOps (`brought/liveops`)** + **TUIO 1.1 Wall Input (`brought/wall`, `brought/wall/sim`)** + **Vite 8** + **Electron 45**.
+Brought **v0.2.2** bundles **`@typeonce/ritmo@0.30.0`** (deterministic ECS) + **`pixi.js@8.24.0`** + official **`@pixi/3d@0.2.1`** (WebGPU-first 2D/2.5D/3D) + **`@pixi/sound@6.2.0`** + **Rapier `-compat`** physics + **Unified Logging/Diagnostics (`brought/logging`)** + **Unified 3-Lane Saving (`brought/save`)** + **OOP LiveOps (`brought/liveops`)** + **TUIO 1.1 Wall Input (`brought/wall`, `brought/wall/sim`)** + **Vite 8** + **Electron 45**.
+
+## How to Get / Install Brought
+
+1. **Default (Recommended — All Games & CI)**: Pin the latest immutable GitHub Release `.tgz` tarball URL in `package.json`:
+   ```json
+   "brought": "https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz"
+   ```
+   Check the latest published tag anytime via `gh release view --repo bratyxd/brought --json tagName` or `https://github.com/bratyxd/brought/releases`. `brought create <dir>` defaults `--engine` to this URL automatically — **zero local clone of `engines/brought` required** (exact version pinning, pnpm global store hardlinking, zero side-by-side checkout in CI).
+2. **Local Engine Development Override Only**: Pass `--engine "file:../../../../engines/brought"` (or add a temporary `pnpm.overrides` entry) **ONLY** when actively modifying Brought itself, then switch back to the pinned GitHub Release `.tgz` tarball URL once tagged.
 
 ## Step 1 — Read Sibling Official Skills First (Mandatory)
 
