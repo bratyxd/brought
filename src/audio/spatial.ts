@@ -562,7 +562,11 @@ export function createSpatialAudio2D(
       sources.delete(source);
     };
 
-    if (!handle.isPlaying && playOptions.loop !== true) {
+    if (
+      !handle.isPlaying &&
+      playOptions.loop !== true &&
+      !audio.isChannelPaused(handle.channel)
+    ) {
       // Dropped locked one-shot handle: do not retain in active sources.
       source.active = false;
     } else {
@@ -1111,7 +1115,11 @@ export function createSpatialAudio3D(
       source.pannerFilter?.destroy();
     };
 
-    if (!handle.isPlaying && playOptions.loop !== true) {
+    if (
+      !handle.isPlaying &&
+      playOptions.loop !== true &&
+      !audio.isChannelPaused(handle.channel)
+    ) {
       source.active = false;
       source.pannerFilter?.destroy();
     } else {
@@ -1181,7 +1189,18 @@ export function createSpatialAudio3D(
           return;
         }
         if (source.pannerFilter !== null) {
-          handle.setVolume(source.baseVolume);
+          if (cullBeyondMaxDistance) {
+            const distance = Math.hypot(
+              source.position.x - listenerPos.x,
+              source.position.y - listenerPos.y,
+              source.position.z - listenerPos.z,
+            );
+            handle.setVolume(
+              distance > source.maxDistance ? 0 : source.baseVolume,
+            );
+          } else {
+            handle.setVolume(source.baseVolume);
+          }
         } else {
           handle.setVolume(clamp01(source.baseVolume * source.attenuation));
         }

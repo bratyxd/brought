@@ -5,21 +5,16 @@ import {
   Inspector,
   Schema,
   Snapshot,
-  createAutoSaveStore,
-  createDesktopSaveStore,
   createMemorySaveStore,
   createNoopAudioService,
   createNoopProceduralSfx,
   createRecordingAudioService,
   createSaveSlotManager,
-  createWebSaveStore,
   extractTilemapColliders,
   extractTilemapSpawns,
   parseLdtkLevel,
   parseTiledMap,
   z,
-  type BroughtDesktopBridge,
-  type WebStorageLike,
 } from '../../src/core/index';
 
 describe('headless tilemap parsers, persistence stores & save slot manager, and audio spies', () => {
@@ -137,8 +132,10 @@ describe('headless tilemap parsers, persistence stores & save slot manager, and 
     const groundLayer = map.layers[0]!;
     expect(groundLayer.kind).toBe('tile');
     if (groundLayer.kind === 'tile') {
-      // Flip flag stripped cleanly
+      // Flip flag stripped cleanly from data and preserved in flips
       expect(groundLayer.data[5]).toBe(1);
+      expect(groundLayer.flips?.[5]).toBe(FLIP_H);
+      expect(groundLayer.flips?.[6]).toBe(0);
       expect(groundLayer.offsetX).toBe(32);
     }
 
@@ -174,6 +171,191 @@ describe('headless tilemap parsers, persistence stores & save slot manager, and 
     // Rejects invalid Tiled input cleanly
     expect(parseTiledMap(null).ok).toBe(false);
     expect(parseTiledMap({ width: 0, height: 2, tilewidth: 16, tileheight: 16, layers: [] }).ok).toBe(false);
+  });
+
+  it('handles Tiled 0x10000000 hex-120 + combined flip bits, negative-coord infinite chunks, base64 chunk errors, empty layers, and malformed JSON', () => {
+    const HEX_120 = 0x10000000;
+    const ALL_FLAGS = 0xf0000000;
+    const FLIP_H = 0x80000000;
+    const FLIP_V = 0x40000000;
+    const FLIP_D = 0x20000000;
+
+    // 1. 0x10000000 hex-120 bit + combined 0xf0000000 flags
+    const flagsMap = parseTiledMap({
+      width: 4,
+      height: 1,
+      tilewidth: 16,
+      tileheight: 16,
+      layers: [
+        {
+          type: 'tilelayer',
+          id: 1,
+          name: 'Tiles',
+          width: 4,
+          height: 1,
+          data: [
+            (HEX_120 | 5) >>> 0,
+            (ALL_FLAGS | 7) >>> 0,
+            (FLIP_H | FLIP_V | 3) >>> 0,
+            9,
+          ],
+        },
+      ],
+    });
+    expect(flagsMap.ok).toBe(true);
+    if (flagsMap.ok) {
+      const layer = flagsMap.value.layers[0]!;
+      expect(layer.kind).toBe('tile');
+      if (layer.kind === 'tile') {
+        expect(layer.data).toEqual([5, 7, 3, 9]);
+        expect(layer.flips).toEqual([
+          0,
+          (FLIP_H | FLIP_V | FLIP_D) >>> 0,
+          (FLIP_H | FLIP_V) >>> 0,
+          0,
+        ]);
+      }
+    }
+
+    // 2. Infinite chunked map with negative chunk.x/y + startx/starty + flips + collider world coords
+    const infMap = parseTiledMap({
+      width: 4,
+      height: 4,
+      tilewidth: 16,
+      tileheight: 16,
+      infinite: true,
+      tilesets: [
+        {
+          firstgid: 1,
+          name: 'ts',
+          tilewidth: 16,
+          tileheight: 16,
+          tilecount: 10,
+          columns: 5,
+          tiles: [{ id: 0, properties: [{ name: 'solid', value: true }] }],
+        },
+      ],
+      layers: [
+        {
+          type: 'tilelayer',
+          id: 1,
+          name: 'InfiniteGround',
+          width: 4,
+          height: 4,
+          startx: -2,
+          starty: -2,
+          chunks: [
+            {
+              x: -2,
+              y: -2,
+              width: 2,
+              height: 2,
+              data: [(FLIP_H | 1) >>> 0, 2, 3, 4],
+            },
+            {
+              x: 0,
+              y: 0,
+              width: 2,
+              height: 2,
+              data: [5, 6, 7, 1],
+            },
+          ],
+        },
+      ],
+    });
+    expect(infMap.ok).toBe(true);
+    if (infMap.ok) {
+      const layer = infMap.value.layers[0]!;
+      expect(layer.kind).toBe('tile');
+      if (layer.kind === 'tile') {
+        expect(layer.width).toBe(4);
+        expect(layer.height).toBe(4);
+        expect(layer.offsetX).toBe(-32);
+        expect(layer.offsetY).toBe(-32);
+        // Chunk (-2,-2) sits at normalized rows 0..1, cols 0..1
+        expect(layer.data[0]).toBe(1);
+        expect(layer.data[1]).toBe(2);
+        expect(layer.data[4]).toBe(3);
+        expect(layer.data[5]).toBe(4);
+        expect(layer.flips?.[0]).toBe(FLIP_H);
+        // Chunk (0,0) sits at normalized rows 2..3, cols 2..3
+        expect(layer.data[2 * 4 + 2]).toBe(5);
+        expect(layer.data[2 * 4 + 3]).toBe(6);
+        expect(layer.data[3 * 4 + 2]).toBe(7);
+        expect(layer.data[3 * 4 + 3]).toBe(1);
+      }
+      const cols = extractTilemapColliders(infMap.value);
+      expect(cols).toHaveLength(2);
+      // Tile (-2,-2) => world (-32, -32); Tile (1,1) => world (16, 16)
+      expect(cols[0]).toMatchObject({ x: -32, y: -32, width: 16, height: 16 });
+      expect(cols[1]).toMatchObject({ x: 16, y: 16, width: 16, height: 16 });
+    }
+
+    // 3. Base64/compressed infinite chunks must return TilemapParseError (never silently all-zero!)
+    const base64Inf = parseTiledMap({
+      width: 4,
+      height: 4,
+      tilewidth: 16,
+      tileheight: 16,
+      infinite: true,
+      layers: [
+        {
+          type: 'tilelayer',
+          id: 1,
+          name: 'Compressed',
+          encoding: 'base64',
+          compression: 'zlib',
+          chunks: [
+            { x: 0, y: 0, width: 2, height: 2, data: 'eJxjYGBgAAAABAAB' },
+          ],
+        },
+      ],
+    });
+    expect(base64Inf.ok).toBe(false);
+    if (!base64Inf.ok) {
+      expect(base64Inf.error._tag).toBe('TilemapParseError');
+      expect(base64Inf.error.path).toContain('.chunks[0].data');
+    }
+
+    // 4. Empty layers (no layers, empty chunks, empty object layer, empty group) parse cleanly
+    const emptyMap = parseTiledMap({
+      width: 2,
+      height: 2,
+      tilewidth: 16,
+      tileheight: 16,
+      layers: [
+        { type: 'tilelayer', id: 1, name: 'EmptyChunks', width: 0, height: 0, chunks: [] },
+        { type: 'objectgroup', id: 2, name: 'EmptyObjects', objects: [] },
+        { type: 'group', id: 3, name: 'EmptyGroup', layers: [] },
+      ],
+    });
+    expect(emptyMap.ok).toBe(true);
+    if (emptyMap.ok) {
+      expect(extractTilemapColliders(emptyMap.value)).toEqual([]);
+      expect(extractTilemapSpawns(emptyMap.value)).toEqual([]);
+    }
+
+    // 5. Malformed inputs return TilemapParseError
+    expect(parseTiledMap('not-an-object').ok).toBe(false);
+    expect(
+      parseTiledMap({
+        width: 2,
+        height: 2,
+        tilewidth: 16,
+        tileheight: 16,
+        orientation: 'hexagonal',
+        layers: [],
+      }).ok,
+    ).toBe(false);
+    expect(
+      parseTiledMap({
+        width: 2,
+        height: 2,
+        tilewidth: 16,
+        tileheight: 16,
+        layers: [{ type: 'tilelayer', id: 1, name: 'BadLen', width: 2, height: 2, data: [1, 2] }],
+      }).ok,
+    ).toBe(false);
   });
 
   it('parses LDtk project roots and standalone levels with IntGrid collisions and Entities', () => {
@@ -275,7 +457,68 @@ describe('headless tilemap parsers, persistence stores & save slot manager, and 
     expect(parseLdtkLevel(ldtkProject, { levelIdentifier: 'Missing' }).ok).toBe(false);
   });
 
-  it('persists save slots, Ritmo Snapshot.migrations, settings, and keybinds across memory, web, and desktop stores', async () => {
+  it('scales LDtk colliders accurately per layer when Tiles and IntGrid have mixed __gridSize', () => {
+    // 32x32 level: 16px Tiles layer + 8px IntGrid collision layer (4 solid cells wide on row 0)
+    const mixedLdtk = {
+      identifier: 'MixedGrid',
+      pxWid: 32,
+      pxHei: 32,
+      layerInstances: [
+        {
+          __identifier: 'Tiles',
+          __type: 'Tiles',
+          __cWid: 2,
+          __cHei: 2,
+          __gridSize: 16,
+          __opacity: 1,
+          visible: true,
+          gridTiles: [{ px: [0, 0], t: 0 }],
+        },
+        {
+          __identifier: 'Collision',
+          __type: 'IntGrid',
+          __cWid: 4,
+          __cHei: 4,
+          __gridSize: 8,
+          __opacity: 1,
+          visible: true,
+          intGridCsv: [
+            1, 1, 1, 1,
+            0, 0, 0, 0,
+            0, 0, 0, 0,
+            0, 0, 0, 0,
+          ],
+        },
+      ],
+    };
+
+    const parsed = parseLdtkLevel(mixedLdtk);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const map = parsed.value;
+    expect(map.tileWidth).toBe(16);
+    const colLayer = map.layers.find((l) => l.kind === 'collision');
+    expect(colLayer).toBeDefined();
+    if (colLayer && colLayer.kind === 'collision') {
+      expect(colLayer.tileWidth).toBe(8);
+      expect(colLayer.tileHeight).toBe(8);
+    }
+
+    const colliders = extractTilemapColliders(map);
+    expect(colliders).toHaveLength(1);
+    expect(colliders[0]).toMatchObject({
+      x: 0,
+      y: 0,
+      width: 32,
+      height: 8,
+      cols: 4,
+      rows: 1,
+      box: { minX: 0, minY: 0, maxX: 32, maxY: 8 },
+    });
+  });
+
+  it('persists save slots, Ritmo Snapshot.migrations, settings, and keybinds deterministically with pure createMemorySaveStore & createSaveSlotManager', async () => {
     // 1. Memory store + SaveSlotManager + Snapshot save/restore + migrations
     const mem = createMemorySaveStore();
     expect(mem.isHeadless).toBe(true);
@@ -427,73 +670,13 @@ describe('headless tilemap parsers, persistence stores & save slot manager, and 
       value: { jump: ['Space', 'KeyW'] },
     });
 
-    // 2. Web store (with injected WebStorageLike and safe missing-localStorage behavior)
-    const backing = new Map<string, string>();
-    const fakeStorage: WebStorageLike = {
-      get length() {
-        return backing.size;
-      },
-      key: (i) => Array.from(backing.keys())[i] ?? null,
-      getItem: (k) => backing.get(k) ?? null,
-      setItem: (k, v) => {
-        backing.set(k, v);
-      },
-      removeItem: (k) => {
-        backing.delete(k);
-      },
-    };
-    const webStore = createWebSaveStore({
-      namespace: 'mygame',
-      storage: fakeStorage,
-    });
-    expect(webStore.backend).toBe('web');
-    await webStore.writeRaw('settings.json', '{"ok":true}');
-    expect(backing.has('mygame:settings.json')).toBe(true);
-    expect(await webStore.readRaw('settings.json')).toBe('{"ok":true}');
-    expect(await webStore.listKeys()).toEqual(['settings.json']);
-
-    // Unavailable localStorage fails cleanly on write and returns null/empty on read
-    const unavailWeb = createWebSaveStore({ storage: null });
-    expect(await unavailWeb.readRaw('a')).toBeNull();
-    expect(await unavailWeb.listKeys()).toEqual([]);
-    await expect(unavailWeb.writeRaw('a', '1')).rejects.toThrow();
-
-    // 3. Desktop store adapter
-    const desktopFiles = new Map<string, string>();
-    let revealed = false;
-    const mockBridge: Pick<BroughtDesktopBridge, 'storage'> = {
-      storage: {
-        read: (k) => Promise.resolve(desktopFiles.get(k) ?? null),
-        write: (k, d) => {
-          desktopFiles.set(k, d);
-          return Promise.resolve();
-        },
-        remove: (k) => {
-          desktopFiles.delete(k);
-          return Promise.resolve();
-        },
-        list: (prefix) =>
-          Promise.resolve(
-            Array.from(desktopFiles.keys()).filter(
-              (k) => prefix === undefined || k.startsWith(prefix),
-            ),
-          ),
-        revealDir: () => {
-          revealed = true;
-          return Promise.resolve(true);
-        },
-      },
-    };
-    const desktopStore = createDesktopSaveStore(mockBridge);
-    expect(desktopStore.backend).toBe('desktop');
-    await desktopStore.writeRaw('slots/s1.json', '{"formatVersion":1,"meta":{"slotId":"s1","savedAt":"now"},"snapshot":{}}');
-    expect(await desktopStore.hasSlot('s1')).toBe(true);
-    expect(await desktopStore.revealStorageDir?.()).toBe(true);
-    expect(revealed).toBe(true);
-
-    // 4. Auto store falls back to memory cleanly in headless Node
-    const auto = createAutoSaveStore({ bridge: null });
-    expect(auto.backend).toBe('memory');
+    // Default nowIso is pure deterministic epoch (zero wall-clock Date calls)
+    const defaultClockManager = createSaveSlotManager(createMemorySaveStore());
+    const epochSave = await defaultClockManager.saveRuntime('slot-epoch', runtime);
+    expect(epochSave.ok).toBe(true);
+    if (epochSave.ok) {
+      expect(epochSave.value.savedAt).toBe('1970-01-01T00:00:00.000Z');
+    }
   });
 
   it('provides complete noop AudioService, RecordingAudioService spy, and noop ProceduralSfxService with zero DOM', async () => {

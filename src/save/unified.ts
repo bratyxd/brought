@@ -1079,38 +1079,52 @@ export function createUnifiedSaveSystem(
   const listKeys = (prefix?: string): Promise<readonly string[]> =>
     store.listKeys(prefix);
 
+  const parseSlotMetaFromBytes = async (
+    bytes: Uint8Array,
+  ): Promise<SaveSlotMeta | null> => {
+    try {
+      let jsonText: string;
+      let fallbackCrc: string | undefined;
+      if (isBsavHeaderBytes(bytes)) {
+        const decoded = await decodeBsavContainer(bytes, {
+          maxSaveBytes,
+          expectedKind: 'json',
+        });
+        jsonText = textDecoder.decode(decoded.payload);
+        fallbackCrc = decoded.crc32Hex;
+      } else {
+        jsonText = textDecoder.decode(bytes);
+      }
+      const parsed = JSON.parse(jsonText) as unknown;
+      if (isSaveSlotEnvelopeShape(parsed)) {
+        return {
+          ...parsed.meta,
+          ...(fallbackCrc !== undefined && parsed.meta.checksum === undefined
+            ? { checksum: fallbackCrc }
+            : {}),
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
   const listSlots = async (prefix?: string): Promise<readonly SaveSlotMeta[]> => {
     const keys = await store.listKeys(prefix);
     const metas: SaveSlotMeta[] = [];
     for (const key of keys) {
-      const bytes = await store.readBytes(key);
-      if (bytes === null) {
-        continue;
+      const primaryBytes = await store.readBytes(key);
+      let meta =
+        primaryBytes !== null ? await parseSlotMetaFromBytes(primaryBytes) : null;
+      if (meta === null) {
+        const backupBytes = await store.readBackupBytes(key);
+        if (backupBytes !== null) {
+          meta = await parseSlotMetaFromBytes(backupBytes);
+        }
       }
-      try {
-        let jsonText: string;
-        let fallbackCrc: string | undefined;
-        if (isBsavHeaderBytes(bytes)) {
-          const decoded = await decodeBsavContainer(bytes, {
-            maxSaveBytes,
-            expectedKind: 'json',
-          });
-          jsonText = textDecoder.decode(decoded.payload);
-          fallbackCrc = decoded.crc32Hex;
-        } else {
-          jsonText = textDecoder.decode(bytes);
-        }
-        const parsed = JSON.parse(jsonText) as unknown;
-        if (isSaveSlotEnvelopeShape(parsed)) {
-          metas.push({
-            ...parsed.meta,
-            ...(fallbackCrc !== undefined && parsed.meta.checksum === undefined
-              ? { checksum: fallbackCrc }
-              : {}),
-          });
-        }
-      } catch {
-        // Non-envelope or corrupt slot is skipped during metadata scan.
+      if (meta !== null) {
+        metas.push(meta);
       }
     }
     return metas;

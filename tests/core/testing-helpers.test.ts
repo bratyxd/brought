@@ -31,6 +31,9 @@ import {
   assertSnapshotRoundTrip,
   createBroughtBrowserTestOptions,
   createDeterministicTickSource,
+  createMemorySaveStore,
+  createNoopLogger,
+  createRecordingAudioService,
   getBroughtChromiumArgs,
   stepFixedTicks,
   verifyDeterminism,
@@ -105,7 +108,7 @@ describe('brought/testing helpers', () => {
     return made.value;
   };
 
-  it('re-exports @typeonce/ritmo-devtools primitives', () => {
+  it('re-exports @typeonce/ritmo-devtools primitives and headless test adapters', async () => {
     expect(Session.make).toBeTypeOf('function');
     expect(Invariant.fromInspector).toBeTypeOf('function');
     expect(Fuzz.run).toBeTypeOf('function');
@@ -113,6 +116,23 @@ describe('brought/testing helpers', () => {
     expect(Desync.compare).toBeTypeOf('function');
     expect(Determinism.check).toBeTypeOf('function');
     expect(Verify.acrossEngines).toBeTypeOf('function');
+
+    // Headless spies & in-memory adapters re-exported from brought/testing
+    const store = createMemorySaveStore();
+    expect(store.backend).toBe('memory');
+    await store.writeRaw('probe', 'ok');
+    expect(await store.readRaw('probe')).toBe('ok');
+
+    const audio = createRecordingAudioService();
+    expect(audio.isHeadless).toBe(true);
+    audio.play('laser', { channel: 'sfx' });
+    expect(audio.getPlayedAliases()).toEqual(['laser']);
+    audio.dispose();
+
+    const logger = createNoopLogger();
+    expect(logger.isNoop).toBe(true);
+    expect(() => logger.info('noop message')).not.toThrow();
+    expect(logger.getEntries()).toEqual([]);
   });
 
   it('steps fixed ticks and verifies snapshot round-trip', () => {
@@ -169,10 +189,10 @@ describe('brought/testing helpers', () => {
   });
 
   it('verifies identical seeded runs and emits deep Desync.compare + culprit system diagnostics on divergence', () => {
+    // Schedule-only mode (no custom step) runs Determinism.check cleanly
     const identical = assertDeterministicRun({
       createRuntime: () => makeRuntime(2026, true),
       ticks: 40,
-      step: (runtime) => runtime.tick(update),
       schedule: update,
     });
     expect(identical.deterministic).toBe(true);
@@ -223,11 +243,11 @@ describe('brought/testing helpers', () => {
     const deepDivergent = verifyDeterminism({
       createRuntime: () => makeRuntime(42, true),
       ticks: 6,
-      step: (runtime) => runtime.tick(driftSchedule),
       schedule: driftSchedule,
       verifySnapshotRoundTrip: false,
     });
     expect(deepDivergent.deterministic).toBe(false);
+    expect(deepDivergent.deepCheck?.ok).toBe(false);
     expect(deepDivergent.divergingSystem).toBe('TestingWorld/CulpritDrift');
     expect(deepDivergent.divergingPath).toBeDefined();
     expect(deepDivergent.diffText).toContain('TestingWorld/Score');
@@ -236,11 +256,56 @@ describe('brought/testing helpers', () => {
       assertDeterministicRun({
         createRuntime: () => makeRuntime(42, true),
         ticks: 6,
-        step: (runtime) => runtime.tick(driftSchedule),
         schedule: driftSchedule,
         verifySnapshotRoundTrip: false,
       }),
     ).toThrow(/TestingWorld\/CulpritDrift/);
+
+    // Scripted custom `step` + `schedule` on debug runtime:
+    // Must NOT run conflicting Determinism.check(schedule) (no contradictory deepCheck.ok === true!),
+    // while still detecting the exact culprit system via step-trace replay.
+    let scriptedTrigger = false;
+    const ScriptedCulprit = Game.System(
+      'TestingWorld/ScriptedCulprit',
+      {
+        resources: {
+          score: Game.System.writeResource(Score),
+        },
+      },
+      ({ resources }) => {
+        if (scriptedTrigger) {
+          resources.score.set(resources.score.get() + 1);
+        }
+      },
+    );
+    const scriptedSchedule = Game.Schedule(
+      Clock.system(Game, {
+        name: 'TestingWorld/AdvanceScripted',
+        resource: clock.Time,
+      }),
+      ScriptedCulprit,
+    );
+
+    let stepCallFlip = false;
+    const scriptedDivergent = verifyDeterminism({
+      createRuntime: () => makeRuntime(99, true),
+      ticks: 4,
+      schedule: scriptedSchedule,
+      step: (runtime, tickIndex) => {
+        // Diverges ONLY when driven by this custom scripted step (schedule alone is deterministic!)
+        stepCallFlip = !stepCallFlip;
+        scriptedTrigger = tickIndex === 2 && stepCallFlip;
+        return runtime.tick(scriptedSchedule);
+      },
+      verifySnapshotRoundTrip: false,
+    });
+    expect(scriptedDivergent.deterministic).toBe(false);
+    expect(scriptedDivergent.divergedAtTick).toBe(2);
+    expect(scriptedDivergent.deepCheck).toBeUndefined();
+    expect(scriptedDivergent.divergingSystem).toBe(
+      'TestingWorld/ScriptedCulprit',
+    );
+    expect(scriptedDivergent.diffText).toContain('TestingWorld/Score');
   });
 
   it('verifies rollback determinism via assertRollbackDeterminism and catches RewindDiffers', () => {

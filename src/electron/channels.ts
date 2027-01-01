@@ -111,11 +111,28 @@ export function isAllowedExternalUrl(url: unknown): url is string {
 
   if (parsed.protocol === 'mailto:') {
     const recipient = parsed.pathname.trim();
-    if (recipient.length < 3 || !recipient.includes('@')) {
+    if (recipient.length < 3 || /\s/.test(recipient)) {
       return false;
     }
-    const [local, domain] = recipient.split('@');
+    const parts = recipient.split('@');
+    if (parts.length !== 2) {
+      return false;
+    }
+    const [local, domain] = parts;
     if (!local || !domain || !domain.includes('.')) {
+      return false;
+    }
+    const labels = domain.split('.');
+    if (
+      labels.length < 2 ||
+      labels.some(
+        (label) =>
+          label.length === 0 ||
+          !/^[a-zA-Z0-9-]+$/.test(label) ||
+          label.startsWith('-') ||
+          label.endsWith('-'),
+      )
+    ) {
       return false;
     }
     return true;

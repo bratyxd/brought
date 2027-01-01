@@ -13,14 +13,45 @@ import type {
   BroughtDesktopLogBridge,
   BroughtDesktopLogEntry,
 } from '../shared/types.js';
+import type { CrashLogEntry } from './crash.js';
 
 const DEFAULT_ENGINE_MAX_LINES = 10_000;
 const DEFAULT_CRASH_MAX_LINES = 2_000;
 const DEFAULT_MAX_LINE_BYTES = 4096;
+const DEFAULT_CRASH_MAX_LINE_BYTES = 16_384;
 const DEFAULT_MAX_DIAGNOSTIC_BYTES = 16 * 1024 * 1024;
 const TMP_MARKER = '.brought-log-tmp.';
+const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 let logTmpCounter = 0;
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, ms);
+  } catch {
+    // Ignore when Atomics.wait is disallowed.
+  }
+}
+
+function renameSyncWithWindowsRetry(src: string, dest: string): void {
+  const maxAttempts = process.platform === 'win32' ? 6 : 1;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      renameSync(src, dest);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (
+        attempt + 1 < maxAttempts &&
+        (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY')
+      ) {
+        sleepSyncMs(10 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
 
 function isWithinDir(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
@@ -28,14 +59,14 @@ function isWithinDir(root: string, candidate: string): boolean {
 }
 
 /**
- * Sanitizes a log line to strict 1-entry-1-line format (`\r`/`\n` -> spaces)
+ * Sanitizes a log line to strict 1-entry-1-line format (`\r`/`\n`/`\u2028`/`\u2029` -> spaces)
  * and truncates cleanly at a UTF-8 code-point boundary under `maxBytes`.
  */
 export function sanitizeSingleLogLine(
   raw: string,
   maxBytes: number = DEFAULT_MAX_LINE_BYTES,
 ): string {
-  const singleLine = raw.replace(/[\r\n]+/g, ' ').replace(/\0/g, '');
+  const singleLine = raw.replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/\0/g, '');
   const cap = Math.max(64, Math.floor(maxBytes));
   if (Buffer.byteLength(singleLine, 'utf8') <= cap) {
     return singleLine;
@@ -75,7 +106,7 @@ function writeAtomicUtf8Sync(filePath: string, content: string): void {
   const tmpPath = `${filePath}${TMP_MARKER}${process.pid}.${++logTmpCounter}`;
   try {
     writeFileSync(tmpPath, content, 'utf8');
-    renameSync(tmpPath, filePath);
+    renameSyncWithWindowsRetry(tmpPath, filePath);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -289,10 +320,19 @@ export interface ElectronLogManagerOptions {
   readonly engineMaxLines?: number;
   /** FIFO rolling line cap for `userData/logs/crash.log`. Defaults to `2_000`. */
   readonly crashMaxLines?: number;
+  /**
+   * When `true` (default), this log manager is the sole owner of `userData/logs/crash.log`
+   * (writing via {@link ElectronLogManager.recordCrash} and enforcing `crashMaxLines`).
+   * Set `false` when an external byte-rotating crash logger owns `crash.log` so
+   * `readTail('crash.log')` remains strictly read-only without competing compaction.
+   */
+  readonly manageCrashLog?: boolean;
   /** Maximum UTF-8 byte length per log line. Defaults to `4096`. */
   readonly maxLineBytes?: number;
   /** Maximum UTF-8 byte length per diagnostic bundle file. Defaults to `16 MiB`. */
   readonly maxDiagnosticBytes?: number;
+  /** Optional ISO timestamp factory for crash records (useful for deterministic testing). */
+  readonly now?: () => string;
   /** Optional OS file-explorer opener callback for `revealDir`. */
   readonly openDir?: (dirPath: string) => Promise<boolean> | boolean;
 }
@@ -305,6 +345,11 @@ export interface ElectronLogManager extends BroughtDesktopLogBridge {
   readonly diagnosticsDir: string;
   readonly engineLog: RotatingLineFileLogWriter;
   readonly crashLog: RotatingLineFileLogWriter;
+  /**
+   * Appends a structured single-line NDJSON crash record to `userData/logs/crash.log`
+   * and immediately enforces `crashMaxLines`. Never throws.
+   */
+  recordCrash(entry: CrashLogEntry): string | null;
   readTail(fileName: string, maxLines?: number): Promise<readonly string[]>;
   /** Flush and trim all log files cleanly on shutdown. */
   dispose(): void;
@@ -322,6 +367,12 @@ export function createElectronLogManager(
   const logsDir = path.join(resolvedRoot, 'logs');
   const diagnosticsDir = path.join(resolvedRoot, 'diagnostics');
   const maxDiagnosticBytes = options.maxDiagnosticBytes ?? DEFAULT_MAX_DIAGNOSTIC_BYTES;
+  const manageCrashLog = options.manageCrashLog ?? true;
+  const crashMaxLineBytes = Math.max(
+    options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES,
+    DEFAULT_CRASH_MAX_LINE_BYTES,
+  );
+  const now = options.now ?? (() => new Date().toISOString());
 
   const engineLog = createRotatingLineFileLogWriter(path.join(logsDir, 'engine.log'), {
     maxLines: options.engineMaxLines ?? DEFAULT_ENGINE_MAX_LINES,
@@ -329,8 +380,43 @@ export function createElectronLogManager(
   });
   const crashLog = createRotatingLineFileLogWriter(path.join(logsDir, 'crash.log'), {
     maxLines: options.crashMaxLines ?? DEFAULT_CRASH_MAX_LINES,
-    maxLineBytes: options.maxLineBytes,
+    maxLineBytes: crashMaxLineBytes,
   });
+
+  const recordCrash = (entry: CrashLogEntry): string | null => {
+    try {
+      const record = {
+        timestamp: entry.timestamp ?? now(),
+        kind: entry.kind,
+        message: sanitizeSingleLogLine(entry.message, 2048),
+        ...(entry.stack !== undefined
+          ? {
+              stack:
+                entry.stack.length > 8192 ? `${entry.stack.slice(0, 8192)}…` : entry.stack,
+            }
+          : {}),
+        ...(entry.details !== undefined ? { details: entry.details } : {}),
+      };
+      let jsonLine = JSON.stringify(record).replace(/[\u2028\u2029]/g, ' ');
+      if (Buffer.byteLength(jsonLine, 'utf8') > crashMaxLineBytes) {
+        const compact = {
+          timestamp: record.timestamp,
+          kind: record.kind,
+          message: record.message,
+          ...(record.stack !== undefined
+            ? { stack: record.stack.slice(0, 2048) }
+            : {}),
+          detailsTruncated: true,
+        };
+        jsonLine = JSON.stringify(compact).replace(/[\u2028\u2029]/g, ' ');
+      }
+      crashLog.appendLines([jsonLine]);
+      crashLog.flush();
+      return `${jsonLine}\n`;
+    } catch {
+      return null;
+    }
+  };
 
   const append = async (
     entries: readonly (BroughtDesktopLogEntry | string)[],
@@ -355,7 +441,9 @@ export function createElectronLogManager(
 
   const flush = async (): Promise<void> => {
     engineLog.flush();
-    crashLog.flush();
+    if (manageCrashLog) {
+      crashLog.flush();
+    }
   };
 
   const readTail = async (
@@ -372,8 +460,16 @@ export function createElectronLogManager(
       return engineLog.readTail(cap);
     }
     if (safeName === 'crash.log') {
-      crashLog.flush();
-      return crashLog.readTail(cap);
+      if (manageCrashLog) {
+        crashLog.flush();
+        return crashLog.readTail(cap);
+      }
+      const crashPath = path.join(logsDir, 'crash.log');
+      if (!existsSync(crashPath)) {
+        return [];
+      }
+      const lines = splitNonEmptyLines(readFileSync(crashPath, 'utf8'));
+      return lines.length > cap ? lines.slice(lines.length - cap) : lines;
     }
 
     if (!existsSync(logsDir)) {
@@ -431,7 +527,9 @@ export function createElectronLogManager(
 
   const dispose = (): void => {
     engineLog.close();
-    crashLog.close();
+    if (manageCrashLog) {
+      crashLog.close();
+    }
   };
 
   return {
@@ -439,6 +537,7 @@ export function createElectronLogManager(
     diagnosticsDir,
     engineLog,
     crashLog,
+    recordCrash,
     append,
     flush,
     readTail,

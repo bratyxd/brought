@@ -43,8 +43,11 @@ const RESERVED_WINDOWS_NAMES = new Set([
 ]);
 
 const INTERNAL_BACKUP_SUFFIX = '.bak';
+const INTERNAL_TEMP_SUFFIX = '.tmp';
 const INTERNAL_TMP_MARKER = '.brought-tmp.';
-const MAX_KEY_LENGTH = 256;
+const MAX_KEY_UTF8_BYTES = 512;
+const MAX_SEGMENT_UTF8_BYTES = 240;
+const WINDOWS_ILLEGAL_CHARS_REGEX = /[<>:"\\|?*]/;
 const DEFAULT_MAX_PAYLOAD_BYTES = 32 * 1024 * 1024;
 
 let tmpCounter = 0;
@@ -86,24 +89,34 @@ function isWithinOrEqualDir(root: string, candidate: string): boolean {
 }
 
 function isInternalSidecarName(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
   return (
-    fileName.endsWith(INTERNAL_BACKUP_SUFFIX) || fileName.includes(INTERNAL_TMP_MARKER)
+    lower.endsWith(INTERNAL_BACKUP_SUFFIX) ||
+    lower.endsWith(INTERNAL_TEMP_SUFFIX) ||
+    lower.includes(INTERNAL_TMP_MARKER)
   );
 }
 
 /**
  * Validates and normalizes a storage key for sandboxed `userData` file storage.
  *
+ * Allows safe printable UTF-8 segment characters (matching Bring's Unicode parity in
+ * `src/save/paths.ts`, including interior spaces and non-ASCII characters) up to 240
+ * UTF-8 bytes per segment (leaving headroom under Linux's 255-byte `NAME_MAX` for
+ * `.bak` / `.brought-tmp.*` sidecars).
+ *
  * Rejects empty keys, leading/trailing slashes, empty segments (`//`), backslashes,
- * null bytes, control chars, `.` / `..` traversal, Windows drive prefixes, reserved
- * Windows device names, and internal `.bak` / `.brought-tmp.` sidecar names.
+ * null bytes, control chars (`\x00-\x1f`, `\x7f`), `.` / `..` traversal, Windows
+ * illegal filename chars (`<>:"\\|?*`), leading/trailing spaces or trailing dots,
+ * reserved Windows device names, and internal `.bak` / `.tmp` / `.brought-tmp.` names.
  */
 export function validateStorageKey(key: unknown): string {
   if (typeof key !== 'string') {
     throw new Error('Storage key must be a string.');
   }
-  if (key.length === 0 || key.length > MAX_KEY_LENGTH) {
-    throw new Error(`Storage key length must be between 1 and ${MAX_KEY_LENGTH} characters.`);
+  const keyBytes = Buffer.byteLength(key, 'utf8');
+  if (key.length === 0 || keyBytes > MAX_KEY_UTF8_BYTES) {
+    throw new Error(`Storage key length must be between 1 and ${MAX_KEY_UTF8_BYTES} UTF-8 bytes.`);
   }
   if (key.includes('\\') || key.includes(':') || key.startsWith('/') || key.endsWith('/')) {
     throw new Error(`Invalid storage key "${key}".`);
@@ -120,19 +133,26 @@ export function validateStorageKey(key: unknown): string {
     if (segment.length === 0) {
       throw new Error(`Storage key "${key}" contains an empty path segment.`);
     }
-    if (segment === '.' || segment === '..') {
+    if (Buffer.byteLength(segment, 'utf8') > MAX_SEGMENT_UTF8_BYTES) {
+      throw new Error(
+        `Storage key segment "${segment}" exceeds ${MAX_SEGMENT_UTF8_BYTES} UTF-8 bytes.`,
+      );
+    }
+    if (segment === '.' || segment === '..' || segment.includes('..')) {
       throw new Error(`Storage key "${key}" cannot contain relative path segments.`);
     }
-    if (segment.endsWith('.') || segment.endsWith(' ')) {
-      throw new Error(`Storage key "${key}" has a trailing dot or space in segment "${segment}".`);
+    if (segment.endsWith('.') || segment.trim() !== segment) {
+      throw new Error(
+        `Storage key "${key}" has a leading/trailing space or trailing dot in segment "${segment}".`,
+      );
     }
-    if (!/^[a-zA-Z0-9._-]+$/.test(segment)) {
+    if (WINDOWS_ILLEGAL_CHARS_REGEX.test(segment)) {
       throw new Error(`Storage key "${key}" contains unsupported characters in "${segment}".`);
     }
     if (isInternalSidecarName(segment)) {
       throw new Error(`Storage key "${key}" uses a reserved internal suffix.`);
     }
-    const baseName = segment.split('.')[0]!.toLowerCase();
+    const baseName = segment.split('.')[0]!.trimEnd().toLowerCase();
     if (RESERVED_WINDOWS_NAMES.has(baseName)) {
       throw new Error(`Storage key "${key}" uses reserved OS device name "${segment}".`);
     }

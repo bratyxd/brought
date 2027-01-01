@@ -19,7 +19,8 @@ import type {
 const FLIP_H_FLAG = 0x80000000;
 const FLIP_V_FLAG = 0x40000000;
 const FLIP_D_FLAG = 0x20000000;
-const GID_MASK = 0x1fffffff;
+const FLIP_MASK = 0xe0000000;
+const GID_MASK = 0x0fffffff;
 
 export interface TilemapViewportRect {
   readonly x: number;
@@ -82,9 +83,12 @@ interface RenderedTileLayer {
   readonly name: string;
   readonly width: number;
   readonly height: number;
+  readonly tileWidth: number;
+  readonly tileHeight: number;
   readonly offsetX: number;
   readonly offsetY: number;
   readonly data: number[];
+  readonly flips?: number[];
   readonly container: Container;
   readonly chunks: Map<string, TileChunkRecord>;
 }
@@ -190,7 +194,8 @@ export function createTilemapRenderer2D(
     for (let ty = startY; ty < endY; ty++) {
       const rowOffset = ty * layer.width;
       for (let tx = startX; tx < endX; tx++) {
-        const encoded = layer.data[rowOffset + tx] ?? 0;
+        const idx = rowOffset + tx;
+        const encoded = layer.data[idx] ?? 0;
         const gid = encoded & GID_MASK;
         if (gid === 0) {
           continue;
@@ -201,18 +206,19 @@ export function createTilemapRenderer2D(
         }
 
         const sprite = new Sprite(tex);
-        const px = tx * map.tileWidth;
-        const py = ty * map.tileHeight;
+        const px = tx * layer.tileWidth;
+        const py = ty * layer.tileHeight;
 
-        const flipH = (encoded & FLIP_H_FLAG) !== 0;
-        const flipV = (encoded & FLIP_V_FLAG) !== 0;
-        const flipD = (encoded & FLIP_D_FLAG) !== 0;
+        const flipBits = layer.flips?.[idx] ?? ((encoded & FLIP_MASK) >>> 0);
+        const flipH = (flipBits & FLIP_H_FLAG) !== 0;
+        const flipV = (flipBits & FLIP_V_FLAG) !== 0;
+        const flipD = (flipBits & FLIP_D_FLAG) !== 0;
 
         if (flipH || flipV || flipD) {
           sprite.anchor.set(0.5, 0.5);
           sprite.position.set(
-            px + map.tileWidth * 0.5,
-            py + map.tileHeight * 0.5,
+            px + layer.tileWidth * 0.5,
+            py + layer.tileHeight * 0.5,
           );
           if (flipD) {
             sprite.rotation = Math.PI * 0.5;
@@ -243,13 +249,18 @@ export function createTilemapRenderer2D(
     });
     root.addChild(layerContainer);
 
+    const layerTileWidth = layerDef.tileWidth ?? map.tileWidth;
+    const layerTileHeight = layerDef.tileHeight ?? map.tileHeight;
     const record: RenderedTileLayer = {
       name: layerDef.name,
       width: layerDef.width,
       height: layerDef.height,
+      tileWidth: layerTileWidth,
+      tileHeight: layerTileHeight,
       offsetX,
       offsetY,
       data: [...layerDef.data],
+      ...(layerDef.flips !== undefined ? { flips: [...layerDef.flips] } : {}),
       container: layerContainer,
       chunks: new Map(),
     };
@@ -287,10 +298,10 @@ export function createTilemapRenderer2D(
         const chunk: TileChunkRecord = {
           chunkX: cx,
           chunkY: cy,
-          minX: offsetX + startX * map.tileWidth,
-          minY: offsetY + startY * map.tileHeight,
-          maxX: offsetX + endX * map.tileWidth,
-          maxY: offsetY + endY * map.tileHeight,
+          minX: offsetX + startX * layerTileWidth,
+          minY: offsetY + startY * layerTileHeight,
+          maxX: offsetX + endX * layerTileWidth,
+          maxY: offsetY + endY * layerTileHeight,
           container: chunkContainer,
         };
         populateChunk(record, chunk);
@@ -358,7 +369,11 @@ export function createTilemapRenderer2D(
         return false;
       }
 
-      layer.data[tileY * layer.width + tileX] = gid;
+      const idx = tileY * layer.width + tileX;
+      layer.data[idx] = gid;
+      if (layer.flips !== undefined) {
+        layer.flips[idx] = (gid & FLIP_MASK) >>> 0;
+      }
       const cx = Math.floor(tileX / chunkSize);
       const cy = Math.floor(tileY / chunkSize);
       const key = `${cx},${cy}`;
@@ -373,10 +388,10 @@ export function createTilemapRenderer2D(
         chunk = {
           chunkX: cx,
           chunkY: cy,
-          minX: layer.offsetX + startX * map.tileWidth,
-          minY: layer.offsetY + startY * map.tileHeight,
-          maxX: layer.offsetX + endX * map.tileWidth,
-          maxY: layer.offsetY + endY * map.tileHeight,
+          minX: layer.offsetX + startX * layer.tileWidth,
+          minY: layer.offsetY + startY * layer.tileHeight,
+          maxX: layer.offsetX + endX * layer.tileWidth,
+          maxY: layer.offsetY + endY * layer.tileHeight,
           container: chunkContainer,
         };
         layer.chunks.set(key, chunk);

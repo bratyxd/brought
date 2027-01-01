@@ -5,6 +5,7 @@ import {
   DEFAULT_GRAVITY_2D,
   FULL_COLLISION_MASK,
   MAX_COLLISION_LAYERS,
+  createPhysicsWorld2DService,
   createWorld2D,
   defineCollisionLayers as defineCollisionLayers2D,
   initPhysics2D,
@@ -20,6 +21,7 @@ import {
   isPhysics3DInitialized,
   raycastEntity3D,
 } from '../../src/physics3d/index';
+import { createHeightfieldMesh3D } from '../../src/render/tilemap';
 
 describe('brought/physics2d & brought/physics3d (Rapier -compat headless)', () => {
   it('throws clear error before init, initializes idempotently, and steps real 2D rigid bodies deterministically', async () => {
@@ -461,6 +463,139 @@ describe('brought/physics2d & brought/physics3d (Rapier -compat headless)', () =
       ).toThrow(RangeError);
     } finally {
       badWorld.free();
+    }
+  });
+
+  it('matches createHeightfieldCollider3D Rapier raycasts 1:1 with createHeightfieldMesh3D.sampleHeight on non-square asymmetric saddle quads', async () => {
+    await initPhysics3D();
+
+    // Non-square asymmetric saddle-quad terrain: rows=3 (Z), cols=5 (X), unequal scale, non-zero origin
+    const rows = 3;
+    const cols = 5;
+    const heights = new Float32Array([
+      // Strongly non-planar saddle quads so any wrong diagonal split or row/col transpose fails immediately
+      0.0, 4.0, 1.0, 5.0, 0.5,
+      3.5, 0.2, 6.0, 0.8, 4.2,
+      0.4, 5.5, 1.2, 4.8, 0.0,
+    ]);
+    const scale = { x: 40, y: 1.5, z: 20 };
+    const origin = { x: 10, y: 5, z: -7 };
+
+    const terrainData: HeightfieldData = {
+      rows,
+      cols,
+      heights,
+      scale,
+      origin,
+    };
+
+    const meshBuilt = createHeightfieldMesh3D(terrainData);
+    const physics = createPhysicsWorld3DService({
+      gravity: DEFAULT_GRAVITY_3D,
+      timestep: 1 / 60,
+    });
+    try {
+      createHeightfieldCollider3D(physics, terrainData, { entityId: 77 });
+      physics.syncBroadPhase();
+
+      const minX = origin.x - scale.x * 0.5;
+      const minZ = origin.z - scale.z * 0.5;
+      const cellW = scale.x / (cols - 1);
+      const cellD = scale.z / (rows - 1);
+
+      // 1. Check all 15 vertices (inset tiny epsilon on outer edges so rays never miss boundary)
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const epsX = c === 0 ? 1e-4 : c === cols - 1 ? -1e-4 : 0;
+          const epsZ = r === 0 ? 1e-4 : r === rows - 1 ? -1e-4 : 0;
+          const wx = minX + c * cellW + epsX;
+          const wz = minZ + r * cellD + epsZ;
+
+          const meshY = meshBuilt.sampleHeight(wx, wz);
+          expect(meshY).not.toBeNull();
+          const hit = raycastEntity3D(physics, {
+            origin: { x: wx, y: 100, z: wz },
+            dir: { x: 0, y: -1, z: 0 },
+            maxToi: 200,
+          });
+          expect(hit).not.toBeNull();
+          expect(Math.abs(hit!.point.y - meshY!)).toBeLessThan(1e-3);
+        }
+      }
+
+      // 2. Check all 4 quadrant interior points per cell (tests BOTH triangles of every saddle quad: 32 points)
+      const offsets: readonly (readonly [number, number])[] = [
+        [0.25, 0.25], // lower triangle (fu + fv = 0.5 <= 1)
+        [0.7, 0.15], // lower triangle (fu + fv = 0.85 <= 1)
+        [0.75, 0.75], // upper triangle (fu + fv = 1.5 > 1)
+        [0.85, 0.3], // upper triangle (fu + fv = 1.15 > 1)
+      ];
+      for (let r = 0; r < rows - 1; r++) {
+        for (let c = 0; c < cols - 1; c++) {
+          for (const [fu, fv] of offsets) {
+            const wx = minX + (c + fu) * cellW;
+            const wz = minZ + (r + fv) * cellD;
+            const meshY = meshBuilt.sampleHeight(wx, wz);
+            expect(meshY).not.toBeNull();
+            const hit = raycastEntity3D(physics, {
+              origin: { x: wx, y: 100, z: wz },
+              dir: { x: 0, y: -1, z: 0 },
+              maxToi: 200,
+            });
+            expect(hit).not.toBeNull();
+            expect(Math.abs(hit!.point.y - meshY!)).toBeLessThan(1e-3);
+          }
+        }
+      }
+    } finally {
+      physics.dispose();
+      meshBuilt.mesh.destroy({ children: true, geometry: true, material: true });
+    }
+  });
+
+  it('preserves timestep, lengthUnit, and numSolverIterations across PhysicsWorld2D & 3D restoreSnapshot', async () => {
+    await Promise.all([initPhysics2D(), initPhysics3D()]);
+
+    const svc2 = createPhysicsWorld2DService({
+      gravity: { x: 0, y: -15 },
+      timestep: 1 / 120,
+      lengthUnit: 32,
+      numSolverIterations: 9,
+      numInternalPgsIterations: 3,
+      maxCcdSubsteps: 4,
+    });
+    const svc3 = createPhysicsWorld3DService({
+      gravity: { x: 0, y: -15, z: 0 },
+      timestep: 1 / 90,
+      lengthUnit: 4,
+      numSolverIterations: 7,
+      numInternalPgsIterations: 2,
+      maxCcdSubsteps: 3,
+    });
+
+    try {
+      const snap2 = svc2.captureSnapshot();
+      svc2.world.step();
+      const restored2 = svc2.restoreSnapshot(snap2);
+      expect(restored2.ok).toBe(true);
+      expect(svc2.world.timestep).toBeCloseTo(1 / 120, 6);
+      expect(svc2.world.lengthUnit).toBeCloseTo(32, 5);
+      expect(svc2.world.numSolverIterations).toBe(9);
+      expect(svc2.world.numInternalPgsIterations).toBe(3);
+      expect(svc2.world.maxCcdSubsteps).toBe(4);
+
+      const snap3 = svc3.captureSnapshot();
+      svc3.world.step();
+      const restored3 = svc3.restoreSnapshot(snap3);
+      expect(restored3.ok).toBe(true);
+      expect(svc3.world.timestep).toBeCloseTo(1 / 90, 6);
+      expect(svc3.world.lengthUnit).toBeCloseTo(4, 5);
+      expect(svc3.world.numSolverIterations).toBe(7);
+      expect(svc3.world.numInternalPgsIterations).toBe(2);
+      expect(svc3.world.maxCcdSubsteps).toBe(3);
+    } finally {
+      svc2.dispose();
+      svc3.dispose();
     }
   });
 });

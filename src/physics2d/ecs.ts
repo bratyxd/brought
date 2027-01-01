@@ -20,6 +20,7 @@ import * as Descriptor from '@typeonce/ritmo/Descriptor';
 import type * as Entity from '@typeonce/ritmo/Entity';
 import * as Inspector from '@typeonce/ritmo/Inspector';
 import type * as Machine from '@typeonce/ritmo/Machine';
+import * as Ops from '@typeonce/ritmo/Ops';
 import type * as Requirement from '@typeonce/ritmo/Requirement';
 import * as Result from '@typeonce/ritmo/Result';
 import type * as Runtime from '@typeonce/ritmo/Runtime';
@@ -702,10 +703,19 @@ export interface PhysicsWorld2DService {
 
   /**
    * Synchronizes Rapier collider poses and broad-phase BVH without advancing
-   * dynamics (`dt = 0` refresh) so queries work immediately after spawning or
+   * dynamics (`dt = 0` refresh) so scene queries (`raycastEntity2D`,
+   * `overlapEntities2D`, `moveCharacter2D`) work immediately after spawning or
    * rebuilding a world.
+   *
+   * Because Rapier 0.21 runs a zero-dt `world.step(...)` to refresh broad-phase
+   * and narrow-phase state, calling `syncBroadPhase()` **without** an
+   * `eventQueue` intentionally suppresses initial overlap events (used by
+   * `rebuildPhysicsWorld2D` after `Snapshot.restore` so restored overlaps do
+   * not re-emit duplicate events). Pass `service.eventQueue` (or a custom
+   * `RAPIER.EventQueue`) when calling after spawning new entities if initial
+   * `CollisionStarted` / `SensorEntered` events should be preserved.
    */
-  syncBroadPhase(): void;
+  syncBroadPhase(eventQueue?: RAPIER.EventQueue): void;
 
   /** Captures an immutable rollback snapshot of the world, handle maps, and controller configs. */
   captureSnapshot(): PhysicsWorld2DSnapshot;
@@ -970,13 +980,17 @@ export function createPhysicsWorld2DService(
       characterControllerConfigs.delete(entityId);
     },
 
-    syncBroadPhase(): void {
+    syncBroadPhase(queue?: RAPIER.EventQueue): void {
       assertAlive();
       world.propagateModifiedBodyPositionsToColliders();
       const prevDt = world.timestep;
       world.timestep = 0;
       try {
-        world.step();
+        if (queue !== undefined) {
+          world.step(queue);
+        } else {
+          world.step();
+        }
       } finally {
         world.timestep = prevDt;
       }
@@ -1321,10 +1335,15 @@ function buildColliderDesc2D(
       desc.setRotation(col.rotationOffset);
     }
   } else {
-    desc.setTranslation(
-      transform.x + (col.offset?.x ?? 0),
-      transform.y + (col.offset?.y ?? 0),
-    );
+    if (col.offset !== undefined) {
+      const c = Ops.cos(transform.rotation);
+      const s = Ops.sin(transform.rotation);
+      const rx = col.offset.x * c - col.offset.y * s;
+      const ry = col.offset.x * s + col.offset.y * c;
+      desc.setTranslation(transform.x + rx, transform.y + ry);
+    } else {
+      desc.setTranslation(transform.x, transform.y);
+    }
     desc.setRotation(transform.rotation + (col.rotationOffset ?? 0));
   }
 
@@ -1475,7 +1494,13 @@ export interface Physics2DSyncSystems<
     `${Prefix}/Spawn`,
     Needs
   >;
-  /** Pushes kinematic targets & velocities from ECS -> Rapier in `eachById` order. */
+  /**
+   * Pushes kinematic body targets (`kinematicPosition`) and velocities
+   * (`kinematicVelocity`) from ECS -> Rapier in `eachById` order.
+   * Note: `dynamic` body velocities are NOT pushed from ECS here — mutate
+   * dynamic bodies directly via `service.getBodyForEntity(id)?.setLinvel(...)`
+   * or `applyImpulse(...)`.
+   */
   readonly preStep: Schema.BoundSystem<
     S,
     Root,
@@ -1517,6 +1542,19 @@ export interface Physics2DSyncSystems<
  * 5. `Events`: drains `EventQueue` collision and contact-force events, resolves
  *    `ColliderHandle -> EntityId`, sorts deterministically by `(entityIdA, entityIdB)`,
  *    and emits typed Ritmo ECS events.
+ *
+ * @remarks
+ * **ECS <-> Rapier Sync Behavioral Contracts**:
+ * - **Dynamic body velocity writes**: `PreStep` pushes `Velocity2D` from ECS -> Rapier
+ *   only for `kinematicVelocity` bodies (and `Transform2D` for `kinematicPosition`
+ *   bodies). Direct ECS writes to `Velocity2D` on `dynamic` bodies are overwritten by
+ *   `Step` pulling Rapier's solved velocity — apply runtime impulses/velocities to
+ *   dynamic bodies via `service.getBodyForEntity(id)?.setLinvel(...)` or `applyImpulse(...)`.
+ * - **Post-spawn component edits**: `RigidBody2D` and `Collider2D` components are read
+ *   when first spawned (or during `rebuildPhysicsWorld2D`). Subsequent in-place edits
+ *   to those ECS components are NOT automatically pushed back to existing Rapier
+ *   handles; mutate the live Rapier body/collider directly, remove & re-add the
+ *   component, or invoke `rebuildPhysicsWorld2D`.
  */
 export function createPhysics2DSyncSystems<
   S extends Schema.Any,
@@ -2176,6 +2214,10 @@ export interface RebuildPhysicsWorld2DResult {
  * Tears down and cleanly rebuilds the Rapier 2D `World`, handle registries,
  * broad-phase BVH, and surviving character controllers from a restored Ritmo
  * ECS `Runtime` (e.g. immediately after `Snapshot.restore(runtime, save)`).
+ *
+ * Calls `service.syncBroadPhase()` without an `eventQueue` so restored
+ * overlapping bodies do not re-emit duplicate `CollisionStarted`/`SensorEntered`
+ * events. Re-reads all ECS `RigidBody2D`/`Collider2D` components from scratch.
  */
 export function rebuildPhysicsWorld2D<S extends Schema.Any, Root>(
   options: RebuildPhysicsWorld2DOptions<S, Root>,

@@ -10,6 +10,54 @@ import {
   type Box3,
 } from './math3d';
 
+function assertFiniteBox2(bounds: Box2.Box2, context: string): void {
+  if (
+    !Number.isFinite(bounds.minX) ||
+    !Number.isFinite(bounds.minY) ||
+    !Number.isFinite(bounds.maxX) ||
+    !Number.isFinite(bounds.maxY)
+  ) {
+    throw new RangeError(
+      `${context} requires finite Box2 coordinates, received (${String(bounds.minX)}, ${String(bounds.minY)}, ${String(bounds.maxX)}, ${String(bounds.maxY)}).`,
+    );
+  }
+}
+
+function isFiniteBox2(bounds: Box2.Box2): boolean {
+  return (
+    Number.isFinite(bounds.minX) &&
+    Number.isFinite(bounds.minY) &&
+    Number.isFinite(bounds.maxX) &&
+    Number.isFinite(bounds.maxY)
+  );
+}
+
+function assertFiniteBox3(bounds: Box3, context: string): void {
+  if (
+    !Number.isFinite(bounds.min.x) ||
+    !Number.isFinite(bounds.min.y) ||
+    !Number.isFinite(bounds.min.z) ||
+    !Number.isFinite(bounds.max.x) ||
+    !Number.isFinite(bounds.max.y) ||
+    !Number.isFinite(bounds.max.z)
+  ) {
+    throw new RangeError(
+      `${context} requires finite Box3 coordinates.`,
+    );
+  }
+}
+
+function isFiniteBox3(bounds: Box3): boolean {
+  return (
+    Number.isFinite(bounds.min.x) &&
+    Number.isFinite(bounds.min.y) &&
+    Number.isFinite(bounds.min.z) &&
+    Number.isFinite(bounds.max.x) &&
+    Number.isFinite(bounds.max.y) &&
+    Number.isFinite(bounds.max.z)
+  );
+}
+
 function assertValidCellSize(cellSize: number, name: string): void {
   if (!Number.isFinite(cellSize) || !(cellSize > 0)) {
     throw new RangeError(
@@ -79,11 +127,9 @@ export class SpatialHash2D<TId extends number = number> {
     this.cellsById.clear();
   }
 
-  /** Inserts or replaces `id` with axis-aligned 2D `bounds`. */
+  /** Inserts or replaces `id` with axis-aligned 2D `bounds`. Throws `RangeError` on non-finite coordinates. */
   insert(id: TId, bounds: Box2.Box2): void {
-    if (this.boundsById.has(id)) {
-      this.remove(id);
-    }
+    assertFiniteBox2(bounds, 'SpatialHash2D.insert');
     const minX = Math.min(bounds.minX, bounds.maxX);
     const maxX = Math.max(bounds.minX, bounds.maxX);
     const minY = Math.min(bounds.minY, bounds.maxY);
@@ -94,6 +140,20 @@ export class SpatialHash2D<TId extends number = number> {
     const c1 = Math.floor(maxX * this.invCellSize);
     const r0 = Math.floor(minY * this.invCellSize);
     const r1 = Math.floor(maxY * this.invCellSize);
+    if (
+      !Number.isFinite(c0) ||
+      !Number.isFinite(c1) ||
+      !Number.isFinite(r0) ||
+      !Number.isFinite(r1)
+    ) {
+      throw new RangeError(
+        'SpatialHash2D.insert bounds overflowed cell index range.',
+      );
+    }
+
+    if (this.boundsById.has(id)) {
+      this.remove(id);
+    }
 
     const occupied: string[] = [];
     for (let r = r0; r <= r1; r++) {
@@ -113,8 +173,13 @@ export class SpatialHash2D<TId extends number = number> {
     this.cellsById.set(id, occupied);
   }
 
-  /** Convenience helper inserting a point or circle around `(x, y)` with `radius` (default `0`). */
+  /** Convenience helper inserting a point or circle around `(x, y)` with `radius` (default `0`). Throws `RangeError` on non-finite coordinates or radius. */
   insertPoint(id: TId, x: number, y: number, radius: number = 0): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(radius)) {
+      throw new RangeError(
+        `SpatialHash2D.insertPoint requires finite x, y, and radius, received (${String(x)}, ${String(y)}, ${String(radius)}).`,
+      );
+    }
     const r = Math.max(0, radius);
     this.insert(id, Box2.around(x, y, r, r));
   }
@@ -147,9 +212,12 @@ export class SpatialHash2D<TId extends number = number> {
 
   /**
    * Returns every entity ID whose bounds overlap `bounds`, deduplicated and
-   * sorted in deterministic ascending numeric order.
+   * sorted in deterministic ascending numeric order. Returns `[]` on non-finite coordinates.
    */
   queryBox(bounds: Box2.Box2): readonly TId[] {
+    if (!isFiniteBox2(bounds)) {
+      return [];
+    }
     const minX = Math.min(bounds.minX, bounds.maxX);
     const maxX = Math.max(bounds.minX, bounds.maxX);
     const minY = Math.min(bounds.minY, bounds.maxY);
@@ -160,6 +228,14 @@ export class SpatialHash2D<TId extends number = number> {
     const c1 = Math.floor(maxX * this.invCellSize);
     const r0 = Math.floor(minY * this.invCellSize);
     const r1 = Math.floor(maxY * this.invCellSize);
+    if (
+      !Number.isFinite(c0) ||
+      !Number.isFinite(c1) ||
+      !Number.isFinite(r0) ||
+      !Number.isFinite(r1)
+    ) {
+      return [];
+    }
 
     const seen = new Set<TId>();
     const results: TId[] = [];
@@ -191,7 +267,12 @@ export class SpatialHash2D<TId extends number = number> {
    * deduplicated and sorted in deterministic ascending numeric order.
    */
   queryRadius(center: Vec2Like, radius: number): readonly TId[] {
-    if (radius < 0 || !Number.isFinite(radius)) {
+    if (
+      !Number.isFinite(center.x) ||
+      !Number.isFinite(center.y) ||
+      radius < 0 ||
+      !Number.isFinite(radius)
+    ) {
       return [];
     }
     const candidates = this.queryBox(
@@ -210,11 +291,17 @@ export class SpatialHash2D<TId extends number = number> {
 
   /**
    * Returns every entity ID whose bounds contain `point`, sorted in
-   * deterministic ascending numeric order.
+   * deterministic ascending numeric order. Returns `[]` on non-finite coordinates.
    */
   queryPoint(point: Vec2Like): readonly TId[] {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      return [];
+    }
     const c = Math.floor(point.x * this.invCellSize);
     const r = Math.floor(point.y * this.invCellSize);
+    if (!Number.isFinite(c) || !Number.isFinite(r)) {
+      return [];
+    }
     const bucket = this.cells.get(`${c},${r}`);
     if (bucket === undefined) {
       return [];
@@ -320,11 +407,9 @@ export class SpatialHash3D<TId extends number = number> {
     this.cellsById.clear();
   }
 
-  /** Inserts or replaces `id` with axis-aligned 3D `bounds`. */
+  /** Inserts or replaces `id` with axis-aligned 3D `bounds`. Throws `RangeError` on non-finite coordinates. */
   insert(id: TId, bounds: Box3): void {
-    if (this.boundsById.has(id)) {
-      this.remove(id);
-    }
+    assertFiniteBox3(bounds, 'SpatialHash3D.insert');
     const normalized: Box3 = {
       min: {
         x: Math.min(bounds.min.x, bounds.max.x),
@@ -344,6 +429,22 @@ export class SpatialHash3D<TId extends number = number> {
     const y1 = Math.floor(normalized.max.y * this.invCellSize);
     const z0 = Math.floor(normalized.min.z * this.invCellSize);
     const z1 = Math.floor(normalized.max.z * this.invCellSize);
+    if (
+      !Number.isFinite(x0) ||
+      !Number.isFinite(x1) ||
+      !Number.isFinite(y0) ||
+      !Number.isFinite(y1) ||
+      !Number.isFinite(z0) ||
+      !Number.isFinite(z1)
+    ) {
+      throw new RangeError(
+        'SpatialHash3D.insert bounds overflowed cell index range.',
+      );
+    }
+
+    if (this.boundsById.has(id)) {
+      this.remove(id);
+    }
 
     const occupied: string[] = [];
     for (let z = z0; z <= z1; z++) {
@@ -365,7 +466,7 @@ export class SpatialHash3D<TId extends number = number> {
     this.cellsById.set(id, occupied);
   }
 
-  /** Convenience helper inserting a point or sphere around `(x, y, z)` with `radius` (default `0`). */
+  /** Convenience helper inserting a point or sphere around `(x, y, z)` with `radius` (default `0`). Throws `RangeError` on non-finite coordinates or radius. */
   insertPoint(
     id: TId,
     x: number,
@@ -373,6 +474,16 @@ export class SpatialHash3D<TId extends number = number> {
     z: number,
     radius: number = 0,
   ): void {
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(z) ||
+      !Number.isFinite(radius)
+    ) {
+      throw new RangeError(
+        `SpatialHash3D.insertPoint requires finite x, y, z, and radius, received (${String(x)}, ${String(y)}, ${String(z)}, ${String(radius)}).`,
+      );
+    }
     const r = Math.max(0, radius);
     this.insert(id, {
       min: { x: x - r, y: y - r, z: z - r },
@@ -408,9 +519,12 @@ export class SpatialHash3D<TId extends number = number> {
 
   /**
    * Returns every entity ID whose 3D bounds overlap `bounds`, deduplicated and
-   * sorted in deterministic ascending numeric order.
+   * sorted in deterministic ascending numeric order. Returns `[]` on non-finite coordinates.
    */
   queryBox(bounds: Box3): readonly TId[] {
+    if (!isFiniteBox3(bounds)) {
+      return [];
+    }
     const query: Box3 = {
       min: {
         x: Math.min(bounds.min.x, bounds.max.x),
@@ -430,6 +544,16 @@ export class SpatialHash3D<TId extends number = number> {
     const y1 = Math.floor(query.max.y * this.invCellSize);
     const z0 = Math.floor(query.min.z * this.invCellSize);
     const z1 = Math.floor(query.max.z * this.invCellSize);
+    if (
+      !Number.isFinite(x0) ||
+      !Number.isFinite(x1) ||
+      !Number.isFinite(y0) ||
+      !Number.isFinite(y1) ||
+      !Number.isFinite(z0) ||
+      !Number.isFinite(z1)
+    ) {
+      return [];
+    }
 
     const seen = new Set<TId>();
     const results: TId[] = [];
@@ -463,7 +587,13 @@ export class SpatialHash3D<TId extends number = number> {
    * deduplicated and sorted in deterministic ascending numeric order.
    */
   queryRadius(center: Vec3Like, radius: number): readonly TId[] {
-    if (radius < 0 || !Number.isFinite(radius)) {
+    if (
+      !Number.isFinite(center.x) ||
+      !Number.isFinite(center.y) ||
+      !Number.isFinite(center.z) ||
+      radius < 0 ||
+      !Number.isFinite(radius)
+    ) {
       return [];
     }
     const candidates = this.queryBox({
@@ -494,12 +624,22 @@ export class SpatialHash3D<TId extends number = number> {
 
   /**
    * Returns every entity ID whose bounds contain `point`, sorted in
-   * deterministic ascending numeric order.
+   * deterministic ascending numeric order. Returns `[]` on non-finite coordinates.
    */
   queryPoint(point: Vec3Like): readonly TId[] {
+    if (
+      !Number.isFinite(point.x) ||
+      !Number.isFinite(point.y) ||
+      !Number.isFinite(point.z)
+    ) {
+      return [];
+    }
     const x = Math.floor(point.x * this.invCellSize);
     const y = Math.floor(point.y * this.invCellSize);
     const z = Math.floor(point.z * this.invCellSize);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      return [];
+    }
     const bucket = this.cells.get(`${x},${y},${z}`);
     if (bucket === undefined) {
       return [];

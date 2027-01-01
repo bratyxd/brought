@@ -192,6 +192,9 @@ export function createTickTween<Hz extends number>(
 /** Returns clamped linear progress in `[0, 1]` for `tween` at `time`. */
 export function tickTweenProgress(tween: TickTween, time: Clock.Time): number {
   const elapsedSteps = time.step - tween.startStep;
+  if (tween.durationSteps <= 0) {
+    return elapsedSteps >= 0 ? 1 : 0;
+  }
   if (elapsedSteps <= 0) {
     return 0;
   }
@@ -782,6 +785,12 @@ export function createLevelSpawner<
       return parsed;
     }
 
+    if (scope !== undefined && typeof commands.spawnIn !== 'function') {
+      throw new TypeError(
+        'LevelSpawner.spawn: a `scope` was provided, but `commands.spawnIn` is not a function. Pass a Ritmo CommandsApi with `spawnIn` enabled or omit `scope`.',
+      );
+    }
+
     const validated = parsed.value;
     let draftCount = 0;
     for (let i = 0; i < validated.entities.length; i++) {
@@ -798,8 +807,8 @@ export function createLevelSpawner<
 
       for (let d = 0; d < drafts.length; d++) {
         const draft = drafts[d]!;
-        if (scope !== undefined && typeof commands.spawnIn === 'function') {
-          commands.spawnIn(scope, draft);
+        if (scope !== undefined) {
+          commands.spawnIn!(scope, draft);
         } else {
           commands.spawn(draft);
         }
@@ -980,9 +989,18 @@ export function fbm2D(
   seed: number = 0,
   options: FbmOptions = {},
 ): number {
-  const octaves = Math.max(1, Math.floor(options.octaves ?? 4));
-  const lacunarity = options.lacunarity ?? 2;
-  const gain = options.gain ?? 0.5;
+  const octaves =
+    options.octaves !== undefined && Number.isFinite(options.octaves)
+      ? Math.max(1, Math.floor(options.octaves))
+      : 4;
+  const lacunarity =
+    options.lacunarity !== undefined && Number.isFinite(options.lacunarity)
+      ? options.lacunarity
+      : 2;
+  const gain =
+    options.gain !== undefined && Number.isFinite(options.gain)
+      ? options.gain
+      : 0.5;
 
   let freq = 1;
   let amp = 1;
@@ -1005,9 +1023,18 @@ export function fbm3D(
   seed: number = 0,
   options: FbmOptions = {},
 ): number {
-  const octaves = Math.max(1, Math.floor(options.octaves ?? 4));
-  const lacunarity = options.lacunarity ?? 2;
-  const gain = options.gain ?? 0.5;
+  const octaves =
+    options.octaves !== undefined && Number.isFinite(options.octaves)
+      ? Math.max(1, Math.floor(options.octaves))
+      : 4;
+  const lacunarity =
+    options.lacunarity !== undefined && Number.isFinite(options.lacunarity)
+      ? options.lacunarity
+      : 2;
+  const gain =
+    options.gain !== undefined && Number.isFinite(options.gain)
+      ? options.gain
+      : 0.5;
 
   let freq = 1;
   let amp = 1;

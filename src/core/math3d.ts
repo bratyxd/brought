@@ -1006,6 +1006,33 @@ export function rayBox3(ray: Ray3, box: Box3): Ray3Hit | null {
   const dx = ray.direction.x;
   const dy = ray.direction.y;
   const dz = ray.direction.z;
+  const minX = box.min.x;
+  const minY = box.min.y;
+  const minZ = box.min.z;
+  const maxX = box.max.x;
+  const maxY = box.max.y;
+  const maxZ = box.max.z;
+
+  if (
+    !Number.isFinite(ox) ||
+    !Number.isFinite(oy) ||
+    !Number.isFinite(oz) ||
+    !Number.isFinite(dx) ||
+    !Number.isFinite(dy) ||
+    !Number.isFinite(dz) ||
+    !Number.isFinite(minX) ||
+    !Number.isFinite(minY) ||
+    !Number.isFinite(minZ) ||
+    !Number.isFinite(maxX) ||
+    !Number.isFinite(maxY) ||
+    !Number.isFinite(maxZ)
+  ) {
+    return null;
+  }
+
+  if (minX > maxX || minY > maxY || minZ > maxZ) {
+    return null;
+  }
 
   if (dx === 0 && dy === 0 && dz === 0) {
     return null;
@@ -1066,9 +1093,9 @@ export function rayBox3(ray: Ray3, box: Box3): Ray3Hit | null {
   };
 
   if (
-    !updateSlab(ox, dx, box.min.x, box.max.x, 0) ||
-    !updateSlab(oy, dy, box.min.y, box.max.y, 1) ||
-    !updateSlab(oz, dz, box.min.z, box.max.z, 2) ||
+    !updateSlab(ox, dx, minX, maxX, 0) ||
+    !updateSlab(oy, dy, minY, maxY, 1) ||
+    !updateSlab(oz, dz, minZ, maxZ, 2) ||
     !hasBounds ||
     tMax < 0
   ) {
@@ -1077,6 +1104,9 @@ export function rayBox3(ray: Ray3, box: Box3): Ray3Hit | null {
 
   const fromOutside = tMin >= 0;
   const t = fromOutside ? tMin : tMax;
+  if (!Number.isFinite(t)) {
+    return null;
+  }
   const hitAxis = fromOutside ? enterAxis : exitAxis;
   const hitSign = fromOutside ? enterSign : exitSign;
   const normal: Vec3Like =
@@ -1104,7 +1134,19 @@ export function rayBox3(ray: Ray3, box: Box3): Ray3Hit | null {
  * `null` on a miss.
  */
 export function raySphere(ray: Ray3, sphere: Sphere): Ray3Hit | null {
-  if (sphere.radius < 0) {
+  if (
+    !Number.isFinite(ray.origin.x) ||
+    !Number.isFinite(ray.origin.y) ||
+    !Number.isFinite(ray.origin.z) ||
+    !Number.isFinite(ray.direction.x) ||
+    !Number.isFinite(ray.direction.y) ||
+    !Number.isFinite(ray.direction.z) ||
+    !Number.isFinite(sphere.center.x) ||
+    !Number.isFinite(sphere.center.y) ||
+    !Number.isFinite(sphere.center.z) ||
+    !Number.isFinite(sphere.radius) ||
+    sphere.radius < 0
+  ) {
     return null;
   }
   const a = vec3LengthSq(ray.direction);
@@ -1122,7 +1164,7 @@ export function raySphere(ray: Ray3, sphere: Sphere): Ray3Hit | null {
   const t0 = (-b - sqrtDisc) / a;
   const t1 = (-b + sqrtDisc) / a;
   const t = t0 >= 0 ? t0 : t1 >= 0 ? t1 : -1;
-  if (t < 0) {
+  if (t < 0 || !Number.isFinite(t)) {
     return null;
   }
   const point = vec3Add(ray.origin, vec3Scale(ray.direction, t));
@@ -1133,11 +1175,26 @@ export function raySphere(ray: Ray3, sphere: Sphere): Ray3Hit | null {
 /**
  * Ray vs. {@link Plane} (`dot(normal, p) + constant = 0`) intersection (`t >= 0`).
  *
- * Returns `null` when the ray is parallel to the plane or points away from it.
+ * Returns `null` when the ray is parallel to the plane, points away from it,
+ * or any ray/plane component is non-finite.
  */
 export function rayPlane(ray: Ray3, plane: Plane): Ray3Hit | null {
+  if (
+    !Number.isFinite(ray.origin.x) ||
+    !Number.isFinite(ray.origin.y) ||
+    !Number.isFinite(ray.origin.z) ||
+    !Number.isFinite(ray.direction.x) ||
+    !Number.isFinite(ray.direction.y) ||
+    !Number.isFinite(ray.direction.z) ||
+    !Number.isFinite(plane.normal.x) ||
+    !Number.isFinite(plane.normal.y) ||
+    !Number.isFinite(plane.normal.z) ||
+    !Number.isFinite(plane.constant)
+  ) {
+    return null;
+  }
   const denom = vec3Dot(plane.normal, ray.direction);
-  if (Math.abs(denom) <= 1e-12) {
+  if (Math.abs(denom) <= 1e-12 || !Number.isFinite(denom)) {
     return null;
   }
   const t = -(vec3Dot(plane.normal, ray.origin) + plane.constant) / denom;
@@ -1323,10 +1380,24 @@ export const Ray3 = Object.freeze({
 
 /** Deterministic 3D plane namespace (`dot(normal, p) + constant = 0`) mirroring `@typeonce/ritmo-math`. */
 export const Plane = Object.freeze({
-  make: (normal: Vec3Like, constant: number): Plane => ({
-    normal: vec3NormalizeOr(normal, VEC3_UP),
-    constant,
-  }),
+  make: (normal: Vec3Like, constant: number): Plane => {
+    const len = vec3Length(normal);
+    if (len >= EPSILON && Number.isFinite(len)) {
+      const inv = 1 / len;
+      return {
+        normal: {
+          x: cleanZero(normal.x * inv),
+          y: cleanZero(normal.y * inv),
+          z: cleanZero(normal.z * inv),
+        },
+        constant: cleanZero(constant / len),
+      };
+    }
+    return {
+      normal: VEC3_UP,
+      constant,
+    };
+  },
   fromNormalAndPoint: (normal: Vec3Like, point: Vec3Like): Plane => {
     const unit = vec3NormalizeOr(normal, VEC3_UP);
     return {

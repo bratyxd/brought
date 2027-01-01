@@ -223,6 +223,8 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
       expect(mainSrc).toContain('config.targetFps');
       expect(mainSrc).toContain('createBroughtLogger');
       expect(mainSrc).toContain('createUnifiedSaveSystem');
+      expect(mainSrc).toContain('saveSystem.dispose()');
+      expect(mainSrc).toContain('config.liveops?.storageKey');
       expect(mainSrc).toContain('exportDiagnosticBundle');
       expect(mainSrc).toContain('createGameLiveOps');
 
@@ -299,6 +301,21 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
 
       const doctor = runDoctor(projectDir);
       expect(doctor.ok).toBe(true);
-    });
+
+      const vitestBin = resolvePackageBin(projectDir, 'vitest', 'vitest', [engineRoot]);
+      expect(vitestBin).not.toBeNull();
+      const vitestRes = spawnSync(
+        process.execPath,
+        [vitestBin!, 'run', 'tests/sim.test.ts', 'tests/liveops.test.ts'],
+        {
+          cwd: projectDir,
+          encoding: 'utf8',
+        },
+      );
+      expect(
+        vitestRes.status,
+        `vitest failed for ${template}:\n${vitestRes.stdout}\n${vitestRes.stderr}`,
+      ).toBe(0);
+    }, 60_000);
   }
 });

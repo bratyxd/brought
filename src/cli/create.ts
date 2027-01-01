@@ -1360,6 +1360,7 @@ export type GameRemoteConfig = z.infer<typeof gameRemoteConfigSchema>;
 
 export interface CreateGameLiveOpsOptions {
   readonly persistence?: LiveOpsPersistenceInput;
+  readonly persistenceSlotId?: string;
   readonly logger?: LiveOpsLoggerLike;
   readonly clock?: LiveOpsClock;
 }
@@ -1378,7 +1379,7 @@ export function createGameLiveOps(
     clock: options.clock,
     logger: options.logger,
     persistence: options.persistence,
-    persistenceSlotId: 'liveops-profile',
+    persistenceSlotId: options.persistenceSlotId ?? 'liveops-profile',
     profile: {
       displayName: 'Player',
     },
@@ -1569,6 +1570,7 @@ ${
     ? `
   const liveops = createGameLiveOps({
     persistence: saveSystem,
+    persistenceSlotId: config.liveops?.storageKey,
     logger: logger.child('liveops'),
   });
   await liveops.load();
@@ -1693,7 +1695,7 @@ ${audioInit}
     controls.dispose();
 ${audioDispose}
     view.dispose();
-    ${hasLiveOps ? 'liveops.dispose();\n    ' : ''}saveStore.dispose?.();
+    ${hasLiveOps ? 'liveops.dispose();\n    ' : ''}void saveSystem.dispose();
     uninstallGlobalErrors();
     void logger.dispose();
   };

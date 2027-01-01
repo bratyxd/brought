@@ -123,8 +123,16 @@ export function createChaseCamera3D(
   const targetOffset: Vec3Like = options.targetOffset ?? { x: 0, y: 1.5, z: 0 };
   const minDistance = Math.max(0.1, options.minDistance ?? 1.5);
   const maxDistance = Math.max(minDistance, options.maxDistance ?? 25);
-  const minPitch = options.minPitch ?? -0.35;
-  const maxPitch = Math.min(Math.PI * 0.5 - 0.02, options.maxPitch ?? 1.35);
+  const maxAllowedPitch = Math.PI * 0.5 - 0.02;
+  const minPitch = clamp(
+    options.minPitch ?? -0.35,
+    -maxAllowedPitch,
+    maxAllowedPitch,
+  );
+  const maxPitch = Math.max(
+    minPitch,
+    Math.min(maxAllowedPitch, options.maxPitch ?? 1.35),
+  );
   const positionDamping = options.positionDamping ?? 10;
   const lookDamping = options.lookDamping ?? 14;
   const collisionMargin = Math.max(0, options.collisionMargin ?? 0.25);

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { FxaaEffect, SsaoEffect } from '@pixi/3d/extras';
 import {
   AnimatedSprite,
   Animation,
@@ -8,6 +9,7 @@ import {
   Material3D,
   Matrix4,
   PIXI,
+  Quaternion,
   Skeleton,
   Texture,
   UniformGroup,
@@ -138,6 +140,54 @@ describe('createAssetScope & Model3D helpers', () => {
     expect(unloadBundleSpy).toHaveBeenCalledWith(['level1']);
     expect(audioUnloadSpy).toHaveBeenCalledWith('jump');
     expect(audioUnloadSpy).toHaveBeenCalledWith('bgm');
+  });
+
+  it('refcounts shared Pixi keys, bundles, and audio across multiple AssetScopes so disposing Scope A protects Scope B', async () => {
+    const unloadSpy = vi.fn(async () => {});
+    const unloadBundleSpy = vi.fn(async () => {});
+    const fakeAssets: PixiAssetsApiLike = {
+      add: vi.fn(),
+      load: vi.fn(async (desc) => ({ loaded: desc }) as never),
+      loadBundle: vi.fn(async (bundleId) => ({ [`${String(bundleId)}-tex`]: { id: bundleId } }) as never),
+      unload: unloadSpy,
+      unloadBundle: unloadBundleSpy,
+    };
+    const audio = createNoopAudioService();
+    const audioUnloadSpy = vi.spyOn(audio, 'unload');
+
+    const scopeA = createAssetScope({ assetsApi: fakeAssets, audio });
+    const scopeB = createAssetScope({ assetsApi: fakeAssets, audio });
+
+    await scopeA.load([
+      { alias: 'ui-atlas', src: 'ui.png' },
+      { alias: 'level-a', src: 'a.png' },
+      { kind: 'audio', alias: 'shared-sfx', src: 'sfx.ogg' },
+    ]);
+    await scopeA.loadBundle('shared-bundle');
+
+    await scopeB.load([
+      { alias: 'ui-atlas', src: 'ui.png' },
+      { kind: 'audio', alias: 'shared-sfx', src: 'sfx.ogg' },
+    ]);
+    await scopeB.loadBundle('shared-bundle');
+
+    // Disposing Scope A unloads ONLY 'level-a'; shared key/bundle/audio stay alive for Scope B!
+    await scopeA.dispose();
+    expect(unloadSpy).toHaveBeenCalledTimes(1);
+    expect(unloadSpy).toHaveBeenCalledWith(['level-a']);
+    expect(unloadBundleSpy).not.toHaveBeenCalled();
+    expect(audioUnloadSpy).not.toHaveBeenCalled();
+    expect(scopeB.has('ui-atlas')).toBe(true);
+    expect(scopeB.has('shared-bundle')).toBe(true);
+
+    // Disposing Scope B drops refcounts to 0 and unloads shared assets cleanly.
+    await scopeB.dispose();
+    expect(unloadSpy).toHaveBeenCalledTimes(2);
+    expect(unloadSpy).toHaveBeenLastCalledWith(['ui-atlas']);
+    expect(unloadBundleSpy).toHaveBeenCalledTimes(1);
+    expect(unloadBundleSpy).toHaveBeenCalledWith(['shared-bundle']);
+    expect(audioUnloadSpy).toHaveBeenCalledTimes(1);
+    expect(audioUnloadSpy).toHaveBeenCalledWith('shared-sfx');
   });
 
   it('tracks and disposes Model3D cloned materials without touching shared source materials', () => {
@@ -279,6 +329,78 @@ describe('createAssetScope & Model3D helpers', () => {
     sync.dispose();
     skeleton.destroy();
   });
+
+  it('createBoneSocketSync preserves negative-scale reflection, _bindShapeInverse, and non-uniform parent scale in world space', () => {
+    const idMat = new Matrix4().elements;
+    const inverseBindMatrices = new Float32Array(32);
+    inverseBindMatrices.set(idMat, 0);
+    inverseBindMatrices.set(idMat, 16);
+
+    const skeleton = new Skeleton({
+      parent: new Int16Array([-1, 0]),
+      joints: new Int16Array([0, 1]),
+      inverseBindMatrices,
+      labels: ['Root', 'Hand'],
+    });
+
+    // Apply a non-identity 12-float column-major _bindShapeInverse (translation +2 on X).
+    (skeleton as unknown as { _bindShapeInverse?: Float32Array })._bindShapeInverse =
+      new Float32Array([
+        1, 0, 0,
+        0, 1, 0,
+        0, 0, 1,
+        2, 0, 0,
+      ]);
+
+    const half = Math.PI / 4; // 90 deg around Y
+    skeleton.setLocalTRS(0, 1, 2, 0, 0, Math.sin(half), 0, Math.cos(half), 2, 1, 1);
+    skeleton.setLocalTRS(1, 0, 0, 3, 0, 0, 0, 1);
+
+    const modelRoot = new Container3D({ label: 'mirrored-character' });
+    modelRoot.position.set(10, 0, 0);
+    modelRoot.scale.set(-1, 1, 1);
+
+    const sync = createBoneSocketSync(
+      {
+        skeletons: [skeleton],
+        getGlobalTransform: () => modelRoot.getGlobalTransform(),
+      },
+      { space: 'world' },
+    );
+
+    const worldSocket = sync.attach('Hand');
+
+    // Compute exact expected 4x4 matrix: modelWorld * bindShapeInv * rootLocal * handLocal.
+    const bindShapeMat = new Matrix4().makeTranslation(2, 0, 0);
+    const rootMat = new Matrix4().compose(
+      new Vector3(1, 2, 0),
+      new Quaternion(0, Math.sin(half), 0, Math.cos(half)),
+      new Vector3(2, 1, 1),
+    );
+    const handMat = new Matrix4().makeTranslation(0, 0, 3);
+    const expected = new Matrix4()
+      .multiplyMatrices(modelRoot.getGlobalTransform(), bindShapeMat)
+      .multiply(rootMat)
+      .multiply(handMat);
+
+    const actual = new Matrix4().compose(
+      worldSocket.position,
+      worldSocket.quaternion,
+      worldSocket.scale,
+    );
+
+    // Negative reflection determinant must be preserved on socket scale.
+    expect(worldSocket.scale.x * worldSocket.scale.y * worldSocket.scale.z).toBeLessThan(0);
+
+    let maxDiff = 0;
+    for (let i = 0; i < 16; i++) {
+      maxDiff = Math.max(maxDiff, Math.abs(actual.elements[i]! - expected.elements[i]!));
+    }
+    expect(maxDiff).toBeLessThan(1e-5);
+
+    sync.dispose();
+    skeleton.destroy();
+  });
 });
 
 describe('Dual-Backend Shaders, Quality Tiers & Lighting Presets', () => {
@@ -301,6 +423,20 @@ describe('Dual-Backend Shaders, Quality Tiers & Lighting Presets', () => {
     expect(() =>
       createDualFilter({ glFragment: 'void main() {}', wgslFragment: '   ' }),
     ).toThrow(/wgslFragment/i);
+    expect(() =>
+      createDualFilter({
+        glFragment: 'void main() {}',
+        wgslFragment: '@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }',
+        wgslVertex: '   ',
+      }),
+    ).toThrow(/wgslVertex/i);
+    expect(() =>
+      createDualFilter({
+        glFragment: 'void main() {}',
+        wgslFragment: '@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }',
+        glVertex: '',
+      }),
+    ).toThrow(/glVertex/i);
 
     const vignette = createVignetteFilter({ strength: 0.8 });
     const hitFlash = createHitFlashFilter({ intensity: 0.5 });
@@ -378,6 +514,47 @@ describe('Dual-Backend Shaders, Quality Tiers & Lighting Presets', () => {
     expect(view3d.shadowFilter).toBe('hard');
     expect(bloom.enabled).toBe(false);
 
+    view3d.destroy({ children: true });
+  });
+
+  it('detects sceneNormals on real @pixi/3d/extras SsaoEffect & FxaaEffect instances on WebGL', () => {
+    const view3d = new View3D();
+    const realSsao = new SsaoEffect({ sceneNormals: true });
+    const realFxaa = new FxaaEffect();
+    realFxaa.enabled = false;
+
+    const quality = createQualityTierController({
+      view3d,
+      initialTier: 'high',
+      backend: 'webgl',
+      antialias: true,
+      passes: { ssao: realSsao, fxaa: realFxaa },
+    });
+
+    expect(realSsao.enabled).toBe(true);
+    expect(realFxaa.enabled).toBe(true);
+    expect(quality.getState().webglSceneNormalsFallbackFxaa).toBe(true);
+    expect(quality.getState().warnings.length).toBeGreaterThan(0);
+
+    // Without sceneNormals, WebGL MSAA is preserved and FXAA stays disabled.
+    const ssaoNoNormals = new SsaoEffect({ sceneNormals: false });
+    const fxaaNoFallback = new FxaaEffect();
+    fxaaNoFallback.enabled = false;
+    const qualityNoFallback = createQualityTierController({
+      view3d,
+      initialTier: 'high',
+      backend: 'webgl',
+      antialias: true,
+      passes: { ssao: ssaoNoNormals, fxaa: fxaaNoFallback },
+    });
+
+    expect(qualityNoFallback.getState().webglSceneNormalsFallbackFxaa).toBe(false);
+    expect(fxaaNoFallback.enabled).toBe(false);
+
+    realSsao.destroy();
+    realFxaa.destroy();
+    ssaoNoNormals.destroy();
+    fxaaNoFallback.destroy();
     view3d.destroy({ children: true });
   });
 
@@ -482,6 +659,54 @@ describe('UpdatableScheduler, Animators & ViewTweenRunner', () => {
     expect(onComplete).toHaveBeenCalledTimes(1);
     expect(anim.getCurrentClip()).toBe('Idle');
 
+    // Default fadeOutSeconds > 0 begins blending while Attack is still playing (never snaps against a stopped clip).
+    const onDefaultFadeComplete = vi.fn();
+    anim.playOneShot('Attack', {
+      returnTo: 'Idle',
+      fadeInSeconds: 0,
+      fadeOutSeconds: 0.15,
+      onComplete: onDefaultFadeComplete,
+    });
+    anim.update(0.25); // remaining = 0.15 <= fadeOut -> fade-out begins with Attack still playing!
+    expect(anim.isFading()).toBe(true);
+    expect(player.getState('Attack').playing).toBe(true);
+    expect(player.getState('Idle').playing).toBe(true);
+
+    anim.update(0.075); // midpoint of 0.15s fade-out -> 50/50 live blend
+    expect(player.getState('Attack').playing).toBe(true);
+    expect(player.getState('Attack').weight).toBeCloseTo(0.5, 4);
+    expect(player.getState('Idle').weight).toBeCloseTo(0.5, 4);
+
+    anim.update(0.08); // fade completes
+    expect(anim.isFading()).toBe(false);
+    expect(anim.getCurrentClip()).toBe('Idle');
+    expect(player.getState('Idle').weight).toBe(1);
+    expect(player.getState('Attack').playing).toBe(false);
+    expect(onDefaultFadeComplete).toHaveBeenCalledTimes(1);
+
+    // Single large step past one-shot duration still holds end pose alive while blending out.
+    const onJumpStepComplete = vi.fn();
+    anim.playOneShot('Attack', {
+      returnTo: 'Idle',
+      fadeInSeconds: 0,
+      fadeOutSeconds: 0.2,
+      onComplete: onJumpStepComplete,
+    });
+    anim.update(0.5);
+    expect(onJumpStepComplete).toHaveBeenCalledTimes(1);
+    expect(anim.isFading()).toBe(true);
+    expect(player.getState('Attack').playing).toBe(true);
+
+    anim.update(0.1);
+    expect(player.getState('Attack').playing).toBe(true);
+    expect(player.getState('Attack').weight).toBeCloseTo(0.5, 4);
+    expect(player.getState('Idle').weight).toBeCloseTo(0.5, 4);
+
+    anim.update(0.12);
+    expect(anim.isFading()).toBe(false);
+    expect(player.getState('Attack').playing).toBe(false);
+    expect(player.getState('Idle').weight).toBe(1);
+
     anim.dispose();
     player.destroy();
   });
@@ -534,6 +759,19 @@ describe('UpdatableScheduler, Animators & ViewTweenRunner', () => {
       animator.update(0.05);
     }
     expect(done).toHaveBeenCalledTimes(1);
+    expect(animator.getCurrentClip()).toBe('idle');
+    expect(sprite.playing).toBe(true);
+
+    // Re-triggering playOneShot mid-clip without explicit returnTo preserves lastLoopingClip ('idle').
+    const doneReTrigger = vi.fn();
+    animator.playOneShot('attack');
+    animator.update(0.02);
+    animator.playOneShot('attack', undefined, doneReTrigger);
+    expect(animator.getCurrentClip()).toBe('attack');
+    for (let i = 0; i < 10; i++) {
+      animator.update(0.05);
+    }
+    expect(doneReTrigger).toHaveBeenCalledTimes(1);
     expect(animator.getCurrentClip()).toBe('idle');
     expect(sprite.playing).toBe(true);
 

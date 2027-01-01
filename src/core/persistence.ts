@@ -4,16 +4,14 @@ import * as Snapshot from '@typeonce/ritmo/Snapshot';
 import type { z } from 'zod';
 
 import type {
-  BroughtDesktopBridge,
-  BroughtDesktopStorageBridge,
   SaveSlotEnvelope,
   SaveSlotMeta,
   SaveStorageService,
 } from '../shared/types';
-import { getDesktopBridge } from './runtime';
 
 const SLOT_PREFIX = 'slots/';
 const SLOT_SUFFIX = '.json';
+const DEFAULT_EPOCH_ISO = '1970-01-01T00:00:00.000Z';
 
 function compareCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -164,11 +162,15 @@ function buildSaveStorageService(
   };
 }
 
-// ── Memory, Web, Desktop & Auto Save Stores ─────────────────────────────
+// ── Pure Headless Memory Save Store ─────────────────────────────────────
 
 /**
  * Creates a zero-DOM, in-memory {@link SaveStorageService} for headless Node
  * Vitest suites, deterministic bots, and preview sandboxes.
+ *
+ * For browser/desktop host persistence (`createAutoSaveStore`, IndexedDB,
+ * `localStorage`, Electron `userData`, and 3-lane CRC32/gzip/chunked `.bak`
+ * recovery), import from `brought/save`.
  */
 export function createMemorySaveStore(
   initial?: Readonly<Record<string, string>>,
@@ -207,176 +209,6 @@ export function createMemorySaveStore(
   });
 }
 
-/** Structural subset of Web `Storage` (`localStorage`) accepted by {@link createWebSaveStore}. */
-export interface WebStorageLike {
-  readonly length: number;
-  key(index: number): string | null;
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
-}
-
-/** Options for {@link createWebSaveStore}. */
-export interface WebSaveStoreOptions {
-  /** Key prefix namespace isolating saves per game (defaults to `'brought'`). */
-  readonly namespace?: string;
-  /** Optional injected Web `Storage` implementation (defaults to `globalThis.localStorage` looked up safely at call time). */
-  readonly storage?: WebStorageLike | null;
-}
-
-function getGlobalLocalStorage(): WebStorageLike | null {
-  try {
-    const candidate = (globalThis as { readonly localStorage?: unknown })
-      .localStorage;
-    if (
-      typeof candidate === 'object' &&
-      candidate !== null &&
-      typeof (candidate as Partial<WebStorageLike>).getItem === 'function' &&
-      typeof (candidate as Partial<WebStorageLike>).setItem === 'function' &&
-      typeof (candidate as Partial<WebStorageLike>).removeItem === 'function' &&
-      typeof (candidate as Partial<WebStorageLike>).key === 'function'
-    ) {
-      return candidate as WebStorageLike;
-    }
-  } catch {
-    // Accessing localStorage can throw SecurityError in restricted iframes.
-  }
-  return null;
-}
-
-/**
- * Creates a browser {@link SaveStorageService} backed by `localStorage`,
- * guarding `globalThis.localStorage` strictly at call time with ZERO top-level
- * DOM references.
- */
-export function createWebSaveStore(
-  options: WebSaveStoreOptions = {},
-): SaveStorageService {
-  const namespace = (options.namespace ?? 'brought').trim() || 'brought';
-  const keyPrefix = `${namespace}:`;
-
-  const resolveStorage = (): WebStorageLike | null => {
-    if (options.storage !== undefined) {
-      return options.storage;
-    }
-    return getGlobalLocalStorage();
-  };
-
-  return buildSaveStorageService({
-    isHeadless: false,
-    backend: 'web',
-    readRaw(key): Promise<string | null> {
-      const storage = resolveStorage();
-      if (storage === null) {
-        return Promise.resolve(null);
-      }
-      return Promise.resolve(storage.getItem(`${keyPrefix}${key}`));
-    },
-    writeRaw(key, data): Promise<void> {
-      const storage = resolveStorage();
-      if (storage === null) {
-        return Promise.reject(
-          new Error('Web localStorage is unavailable in this environment.'),
-        );
-      }
-      storage.setItem(`${keyPrefix}${key}`, data);
-      return Promise.resolve();
-    },
-    removeRaw(key): Promise<void> {
-      const storage = resolveStorage();
-      if (storage === null) {
-        return Promise.resolve();
-      }
-      storage.removeItem(`${keyPrefix}${key}`);
-      return Promise.resolve();
-    },
-    listKeys(prefix): Promise<readonly string[]> {
-      const storage = resolveStorage();
-      if (storage === null) {
-        return Promise.resolve([]);
-      }
-      const keys: string[] = [];
-      for (let i = 0; i < storage.length; i++) {
-        const fullKey = storage.key(i);
-        if (fullKey === null || !fullKey.startsWith(keyPrefix)) {
-          continue;
-        }
-        const stripped = fullKey.slice(keyPrefix.length);
-        if (prefix === undefined || stripped.startsWith(prefix)) {
-          keys.push(stripped);
-        }
-      }
-      keys.sort(compareCodeUnit);
-      return Promise.resolve(keys);
-    },
-  });
-}
-
-function isDesktopStorageBridge(
-  value: Pick<BroughtDesktopBridge, 'storage'> | BroughtDesktopStorageBridge,
-): value is BroughtDesktopStorageBridge {
-  return (
-    typeof (value as Partial<BroughtDesktopStorageBridge>).read === 'function' &&
-    typeof (value as Partial<BroughtDesktopStorageBridge>).write === 'function'
-  );
-}
-
-/**
- * Adapts the Electron desktop `window.broughtDesktop.storage` bridge (atomic
- * `userData` file storage) into a standard {@link SaveStorageService}.
- */
-export function createDesktopSaveStore(
-  bridge: Pick<BroughtDesktopBridge, 'storage'> | BroughtDesktopStorageBridge,
-): SaveStorageService {
-  const storageBridge = isDesktopStorageBridge(bridge) ? bridge : bridge.storage;
-  if (storageBridge === undefined) {
-    throw new Error(
-      'BroughtDesktopBridge.storage is unavailable on the supplied desktop bridge.',
-    );
-  }
-
-  return buildSaveStorageService({
-    isHeadless: false,
-    backend: 'desktop',
-    readRaw(key): Promise<string | null> {
-      return storageBridge.read(key);
-    },
-    writeRaw(key, data): Promise<void> {
-      return storageBridge.write(key, data);
-    },
-    removeRaw(key): Promise<void> {
-      return storageBridge.remove(key);
-    },
-    listKeys(prefix): Promise<readonly string[]> {
-      return storageBridge.list(prefix);
-    },
-    revealStorageDir(): Promise<boolean> {
-      return storageBridge.revealDir();
-    },
-  });
-}
-
-/**
- * Automatically selects the best available {@link SaveStorageService} for the
- * current host environment: Desktop `userData` -> Web `localStorage` -> Memory.
- */
-export function createAutoSaveStore(
-  options: {
-    readonly namespace?: string;
-    readonly bridge?: BroughtDesktopBridge | null;
-  } = {},
-): SaveStorageService {
-  const bridge =
-    options.bridge !== undefined ? options.bridge : getDesktopBridge();
-  if (bridge?.storage !== undefined) {
-    return createDesktopSaveStore(bridge.storage);
-  }
-  if (getGlobalLocalStorage() !== null) {
-    return createWebSaveStore({ namespace: options.namespace });
-  }
-  return createMemorySaveStore();
-}
-
 // ── Save Slot Manager (Envelopes, Snapshot Save/Restore, Settings/Keybinds) ─
 
 /** Optional game-level metadata attached when saving a runtime slot. */
@@ -399,7 +231,11 @@ export interface SaveSlotManagerOptions {
   readonly settingsKey?: string;
   /** Raw storage key for keybind overrides JSON (defaults to `'keybinds.json'`). */
   readonly keybindsKey?: string;
-  /** Injectable ISO-8601 clock for deterministic tests (defaults to `() => new Date().toISOString()`). */
+  /**
+   * Injectable ISO-8601 timestamp provider. Defaults to the pure deterministic
+   * epoch `'1970-01-01T00:00:00.000Z'` so `brought/core` stays 100% free of
+   * wall-clock calls; pass a host clock in view/meta code or use `brought/save`.
+   */
   readonly nowIso?: () => string;
 }
 
@@ -488,7 +324,7 @@ export function createSaveSlotManager(
   const formatVersion = options.formatVersion ?? 1;
   const settingsKey = options.settingsKey ?? 'settings.json';
   const keybindsKey = options.keybindsKey ?? 'keybinds.json';
-  const nowIso = options.nowIso ?? (() => new Date().toISOString());
+  const nowIso = options.nowIso ?? (() => DEFAULT_EPOCH_ISO);
 
   const saveJsonDoc = async <T>(
     key: string,

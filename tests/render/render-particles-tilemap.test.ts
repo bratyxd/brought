@@ -1,14 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import {
   Container,
+  Ray,
+  Sprite,
   Texture,
+  Vector3,
   createHeightfieldMesh3D,
   createParticleEmitter2D,
   createTilemapRenderer2D,
   type HeightfieldData,
   type TilemapData,
 } from '../../src/render/index';
-import { initPhysics3D } from '../../src/physics3d/index';
+import { parseTiledMap } from '../../src/core/index';
+import {
+  createHeightfieldCollider3D,
+  initPhysics3D,
+} from '../../src/physics3d/index';
 
 describe('createParticleEmitter2D', () => {
   it('pools particles, steps physics/over-life curves explicitly, recycles slots, and preserves shared texture on dispose', () => {
@@ -135,6 +142,102 @@ describe('createTilemapRenderer2D', () => {
     expect(atlas.destroyed).toBe(false);
     expect(atlas.source.destroyed).toBe(false);
   });
+
+  it('preserves Tiled H/V/D tile flip flags end-to-end from parseTiledMap to createTilemapRenderer2D and strips hex-120 bit', () => {
+    const FLIP_H = 0x80000000;
+    const FLIP_V = 0x40000000;
+    const FLIP_D = 0x20000000;
+    const HEX_120 = 0x10000000;
+
+    const rawTiled = {
+      width: 6,
+      height: 1,
+      tilewidth: 16,
+      tileheight: 16,
+      orientation: 'orthogonal',
+      tilesets: [
+        {
+          firstgid: 1,
+          name: 'tiles',
+          tilewidth: 16,
+          tileheight: 16,
+          tilecount: 4,
+          columns: 2,
+        },
+      ],
+      layers: [
+        {
+          id: 1,
+          name: 'ground',
+          type: 'tilelayer',
+          width: 6,
+          height: 1,
+          visible: true,
+          opacity: 1,
+          data: [
+            1, // unflipped
+            (FLIP_H | 1) >>> 0, // H flip
+            (FLIP_V | 1) >>> 0, // V flip
+            (FLIP_D | 1) >>> 0, // D flip
+            (FLIP_H | FLIP_V | 1) >>> 0, // H+V flip
+            (HEX_120 | 1) >>> 0, // Tiled 1.10+ bit 28 stripped cleanly -> unflipped gid 1
+          ],
+        },
+      ],
+    };
+
+    const parsed = parseTiledMap(rawTiled);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      return;
+    }
+
+    const renderer = createTilemapRenderer2D({
+      map: parsed.value,
+      tilesetTextures: { tiles: Texture.WHITE },
+      chunkSize: 16,
+    });
+
+    const layerContainer = renderer.getLayerContainer('ground')!;
+    const chunkContainer = layerContainer.children[0] as Container;
+    const sprites = chunkContainer.children as Sprite[];
+    expect(sprites).toHaveLength(6);
+
+    // Tile 0: unflipped
+    expect(sprites[0]!.scale.x).toBe(1);
+    expect(sprites[0]!.scale.y).toBe(1);
+    expect(sprites[0]!.rotation).toBe(0);
+
+    // Tile 1: H flip -> scale (-1, 1)
+    expect(sprites[1]!.scale.x).toBe(-1);
+    expect(sprites[1]!.scale.y).toBe(1);
+    expect(sprites[1]!.anchor.x).toBe(0.5);
+
+    // Tile 2: V flip -> scale (1, -1)
+    expect(sprites[2]!.scale.x).toBe(1);
+    expect(sprites[2]!.scale.y).toBe(-1);
+
+    // Tile 3: D flip -> rotation +pi/2, scale (1, -1)
+    expect(sprites[3]!.rotation).toBeCloseTo(Math.PI * 0.5, 6);
+    expect(sprites[3]!.scale.x).toBe(1);
+    expect(sprites[3]!.scale.y).toBe(-1);
+
+    // Tile 4: H+V flip -> scale (-1, -1)
+    expect(sprites[4]!.scale.x).toBe(-1);
+    expect(sprites[4]!.scale.y).toBe(-1);
+
+    // Tile 5: HEX_120 stripped -> unflipped gid 1
+    expect(sprites[5]!.scale.x).toBe(1);
+    expect(sprites[5]!.scale.y).toBe(1);
+
+    // setTile with unflipped gid clears prior flip bit cleanly.
+    expect(renderer.setTile('ground', 1, 0, 1)).toBe(true);
+    const updatedSprites = chunkContainer.children as Sprite[];
+    expect(updatedSprites[1]!.scale.x).toBe(1);
+    expect(updatedSprites[1]!.scale.y).toBe(1);
+
+    renderer.dispose();
+  });
 });
 
 describe('createHeightfieldMesh3D', () => {
@@ -213,6 +316,69 @@ describe('createHeightfieldMesh3D', () => {
         scale: { x: 1, y: 1, z: 1 },
       }),
     ).toThrow(/rows/i);
+
+    built.mesh.destroy({ children: true, geometry: true, material: true });
+  });
+
+  it('matches createHeightfieldCollider3D on asymmetric non-square saddle-quad grids with non-zero origin', async () => {
+    // Asymmetric 3x5 grid with strong saddle quad (0,10,10,0) where diagonal triangulation matters,
+    // unequal X/Z scale, vertical scale != 1, and non-zero origin.
+    const data: HeightfieldData = {
+      rows: 3,
+      cols: 5,
+      heights: [
+        0, 10, 2, 5, 1,
+        10, 0, 8, 1, 6,
+        3, 7, 1, 9, 2,
+      ],
+      scale: { x: 20, y: 1.5, z: 12 },
+      origin: { x: 5, y: -2, z: -3 },
+    };
+
+    const built = createHeightfieldMesh3D(data, { buildBvh: true });
+    const RAPIER = await initPhysics3D();
+    const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+    createHeightfieldCollider3D(world, data);
+    world.step();
+
+    const minX = data.origin!.x - data.scale.x * 0.5;
+    const minZ = data.origin!.z - data.scale.z * 0.5;
+    const cellW = data.scale.x / (data.cols - 1);
+    const cellD = data.scale.z / (data.rows - 1);
+
+    // Sample both diagonal halves of every cell (fu + fv < 1 and fu + fv > 1) and verify
+    // Rapier castRay === createHeightfieldMesh3D.sampleHeight === geometry.bvh.raycast.
+    for (let r = 0; r < data.rows - 1; r++) {
+      for (let c = 0; c < data.cols - 1; c++) {
+        for (const [fu, fv] of [
+          [0.2, 0.25],
+          [0.75, 0.8],
+          [0.5, 0.5],
+        ] as const) {
+          const x = minX + (c + fu) * cellW;
+          const z = minZ + (r + fv) * cellD;
+          const meshY = built.sampleHeight(x, z);
+          expect(meshY).not.toBeNull();
+
+          const rapierHit = world.castRay(
+            new RAPIER.Ray({ x, y: 100, z }, { x: 0, y: -1, z: 0 }),
+            200,
+            true,
+          );
+          expect(rapierHit).not.toBeNull();
+          const rapierY = 100 - rapierHit!.timeOfImpact;
+          expect(Math.abs(meshY! - rapierY)).toBeLessThan(1e-3);
+
+          const bvhDist = built.geometry.bvh?.raycast(
+            new Ray(new Vector3(x, 100, z), new Vector3(0, -1, 0)),
+          );
+          expect(bvhDist).toBeDefined();
+          expect(Number.isFinite(bvhDist)).toBe(true);
+          const bvhY = 100 - bvhDist!;
+          expect(Math.abs(meshY! - bvhY)).toBeLessThan(1e-3);
+        }
+      }
+    }
 
     built.mesh.destroy({ children: true, geometry: true, material: true });
   });

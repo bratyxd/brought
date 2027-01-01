@@ -23,6 +23,11 @@ import {
   type UnifiedSaveSystemLike,
 } from '../../src/liveops/index';
 import {
+  createMemoryBackupStore,
+  createUnifiedSaveSystem,
+  type BackupSaveStore,
+} from '../../src/save/index';
+import {
   assertDeterministicRun,
   stepFixedTicks,
 } from '../../src/testing/index';
@@ -659,5 +664,81 @@ describe('LiveOpsHub persistence adapters, schema migration & diagnostic summary
     hubUnified2.dispose();
     hubRaw.dispose();
     hubRaw2.dispose();
+  });
+
+  it('propagates real UnifiedSaveSystem io_error write failures and corrupted load failures without clearing dirty or wiping profiles', async () => {
+    const clock = new FakeLiveOpsClock('2027-01-05T00:00:00.000Z');
+    const baseStore = createMemoryBackupStore();
+    let simulateDiskFull = false;
+
+    const flakyStore: BackupSaveStore = {
+      ...baseStore,
+      async writeBytesWithBackup(key, data, createBackup) {
+        if (simulateDiskFull) {
+          throw new Error('ENOSPC: no space left on device');
+        }
+        await baseStore.writeBytesWithBackup(key, data, createBackup);
+      },
+      async writeWithBackup(key, data, createBackup) {
+        if (simulateDiskFull) {
+          throw new Error('ENOSPC: no space left on device');
+        }
+        await baseStore.writeWithBackup(key, data, createBackup);
+      },
+    };
+
+    const saveSystem = createUnifiedSaveSystem({ store: flakyStore });
+    const hub = createLiveOpsHub({
+      clock,
+      persistence: saveSystem,
+      persistenceSlotId: 'liveops-profile',
+      economy: { currencies: [{ id: 'gold', name: 'Gold', initialBalance: 10 }] },
+    });
+
+    // Brand-new missing slot (`not_found`) cleanly returns { loaded: false, envelope: null }.
+    const initialLoad = await hub.load();
+    expect(initialLoad.loaded).toBe(false);
+    expect(initialLoad.envelope).toBeNull();
+
+    // Mutate state, then simulate ENOSPC write failure -> hub.save() MUST throw AND keep isDirty() === true!
+    hub.economy.credit('gold', 90, { txId: 'tx-enospc-1' });
+    expect(hub.isDirty()).toBe(true);
+    simulateDiskFull = true;
+
+    await expect(hub.save()).rejects.toThrow(/ENOSPC/);
+    expect(hub.isDirty()).toBe(true);
+
+    // commitRunOutcome records saveError and keeps dirty when disk is full.
+    const failedRun = await hub.simBridge.commitRunOutcome({
+      runId: 'run-disk-full',
+      completed: true,
+      durationTicks: 30,
+      currencyDeltas: { gold: 5 },
+    });
+    expect(failedRun.persisted).toBe(false);
+    expect(failedRun.saveError).toContain('ENOSPC');
+    expect(hub.isDirty()).toBe(true);
+
+    // Recover disk space -> save succeeds and clears dirty.
+    simulateDiskFull = false;
+    const okSave = await hub.save();
+    expect(okSave.ok).toBe(true);
+    expect(okSave.persisted).toBe(true);
+    expect(hub.isDirty()).toBe(false);
+
+    // Corrupt primary (with no valid backup) -> fresh hub.load() MUST reject instead of silently resetting to a new profile!
+    await baseStore.removeWithBackup('liveops-profile', true);
+    await baseStore.writeBytesRaw('liveops-profile', new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
+
+    const corruptedHub = createLiveOpsHub({
+      clock,
+      persistence: saveSystem,
+      persistenceSlotId: 'liveops-profile',
+      economy: { currencies: [{ id: 'gold', name: 'Gold', initialBalance: 10 }] },
+    });
+    await expect(corruptedHub.load()).rejects.toThrow();
+
+    hub.dispose();
+    corruptedHub.dispose();
   });
 });

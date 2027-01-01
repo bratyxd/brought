@@ -175,10 +175,28 @@ export interface ExportDiagnosticBundleOptions {
   /** Optional redacted LiveOps/meta summary (directly accepts `LiveOpsHub.getDiagnosticSummary()`). */
   readonly liveops?: {
     readonly playerIdHash?: string;
-    readonly activeEvents?: readonly (string | { readonly id: string })[];
+    readonly activeEvents?: readonly (
+      | string
+      | {
+          readonly id: string;
+          readonly status?: string;
+          readonly occurrenceId?: string;
+          readonly remainingMs?: number;
+        }
+    )[];
     readonly configVersion?: string;
     readonly flags?: Readonly<Record<string, unknown>>;
     readonly recentLedger?: readonly unknown[];
+    readonly redactedLedger?: readonly unknown[];
+    readonly level?: number;
+    readonly schemaVersion?: number;
+    readonly dirty?: boolean;
+    readonly configEtag?: string | null;
+    readonly currencyBalances?: Readonly<Record<string, number>>;
+    readonly inventorySlotCount?: number;
+    readonly activeQuestCount?: number;
+    readonly completedAchievementCount?: number;
+    readonly committedRunCount?: number;
     readonly extra?: Readonly<Record<string, unknown>>;
   };
   /** Optional save-system diagnostics (backend, slots, backup recoveries, corrupt slots). */
@@ -343,6 +361,26 @@ function generateBundleId(gameId: string, nowMs: number): string {
   return `${cleanGame}-${ts}-${rand}`;
 }
 
+const KNOWN_LIVEOPS_TOP_KEYS = new Set([
+  'playerIdHash',
+  'activeEvents',
+  'configVersion',
+  'flags',
+  'recentLedger',
+  'redactedLedger',
+  'extra',
+]);
+
+function redactRecordField(
+  value: Readonly<Record<string, unknown>>,
+  options: RedactOptions,
+): Record<string, unknown> {
+  const redacted = redactDiagnosticData(value, options);
+  return typeof redacted === 'object' && redacted !== null && !Array.isArray(redacted)
+    ? (redacted as Record<string, unknown>)
+    : {};
+}
+
 /**
  * Exports a Zod-validated, privacy-redacted v1 {@link BroughtDiagnosticBundle}
  * combining game metadata, runtime environment, renderer/sim/liveops/save state,
@@ -376,53 +414,166 @@ export async function exportDiagnosticBundle(
   let desktopCrashLogTail: string[] | undefined;
   if (typeof desktopBridge?.logs?.readTail === 'function' && maxDesktopLogLines > 0) {
     try {
-      desktopEngineLogTail = normalizeTail(
+      const normalized = normalizeTail(
         await desktopBridge.logs.readTail('engine.log', maxDesktopLogLines),
       );
+      desktopEngineLogTail =
+        normalized !== undefined && normalized.length > maxDesktopLogLines
+          ? normalized.slice(normalized.length - maxDesktopLogLines)
+          : normalized;
     } catch {
       desktopEngineLogTail = undefined;
     }
     try {
-      desktopCrashLogTail = normalizeTail(
+      const normalized = normalizeTail(
         await desktopBridge.logs.readTail('crash.log', maxDesktopLogLines),
       );
+      desktopCrashLogTail =
+        normalized !== undefined && normalized.length > maxDesktopLogLines
+          ? normalized.slice(normalized.length - maxDesktopLogLines)
+          : normalized;
     } catch {
       desktopCrashLogTail = undefined;
     }
   }
 
-  const rawBundle = {
+  const baseRedactOptions: RedactOptions = {
+    ...options.redactOptions,
+    maxArrayLength: Math.max(
+      options.redactOptions?.maxArrayLength ?? 500,
+      maxLogEntries,
+      maxDesktopLogLines,
+      options.saves?.slots?.length ?? 0,
+    ),
+  };
+
+  let normalizedLiveOps: Record<string, unknown> | undefined;
+  if (options.liveops !== undefined) {
+    const liveops = options.liveops;
+    const ledger = liveops.recentLedger ?? liveops.redactedLedger;
+    const mergedExtra: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(liveops as Record<string, unknown>)) {
+      if (!KNOWN_LIVEOPS_TOP_KEYS.has(key) && val !== undefined) {
+        mergedExtra[key] = val;
+      }
+    }
+    if (liveops.activeEvents !== undefined) {
+      const detailedEvents = liveops.activeEvents.filter(
+        (ev): ev is Exclude<typeof ev, string> => typeof ev !== 'string',
+      );
+      if (detailedEvents.length > 0 && mergedExtra.activeEventDetails === undefined) {
+        mergedExtra.activeEventDetails = detailedEvents;
+      }
+    }
+    if (liveops.extra !== undefined) {
+      Object.assign(mergedExtra, liveops.extra);
+    }
+
+    normalizedLiveOps = {
+      ...(liveops.playerIdHash !== undefined
+        ? { playerIdHash: redactString(liveops.playerIdHash, baseRedactOptions) }
+        : {}),
+      ...(liveops.activeEvents !== undefined
+        ? {
+            activeEvents: liveops.activeEvents.map((ev) =>
+              redactString(typeof ev === 'string' ? ev : ev.id, baseRedactOptions),
+            ),
+          }
+        : {}),
+      ...(liveops.configVersion !== undefined
+        ? { configVersion: redactString(liveops.configVersion, baseRedactOptions) }
+        : {}),
+      ...(liveops.flags !== undefined
+        ? { flags: redactRecordField(liveops.flags, baseRedactOptions) }
+        : {}),
+      ...(ledger !== undefined
+        ? {
+            recentLedger: ledger.map((item) =>
+              redactDiagnosticData(item, baseRedactOptions),
+            ),
+          }
+        : {}),
+      ...(Object.keys(mergedExtra).length > 0
+        ? { extra: redactRecordField(mergedExtra, baseRedactOptions) }
+        : {}),
+    };
+  }
+
+  let normalizedSaves: Record<string, unknown> | undefined;
+  if (options.saves !== undefined) {
+    const saves = options.saves;
+    normalizedSaves = {
+      ...(saves.backend !== undefined
+        ? { backend: redactString(saves.backend, baseRedactOptions) }
+        : {}),
+      ...(saves.slots !== undefined
+        ? {
+            slots: saves.slots.map((slot) =>
+              redactRecordField(slot as unknown as Record<string, unknown>, baseRedactOptions),
+            ),
+          }
+        : {}),
+      ...(saves.totalSavesCompleted !== undefined
+        ? { totalSavesCompleted: saves.totalSavesCompleted }
+        : {}),
+      ...(saves.totalLoadsCompleted !== undefined
+        ? { totalLoadsCompleted: saves.totalLoadsCompleted }
+        : {}),
+      ...(saves.totalBackupRecoveries !== undefined
+        ? { totalBackupRecoveries: saves.totalBackupRecoveries }
+        : {}),
+      ...(saves.corruptSlots !== undefined
+        ? {
+            corruptSlots: saves.corruptSlots.map((slot) =>
+              redactString(slot, baseRedactOptions),
+            ),
+          }
+        : {}),
+      ...(saves.extra !== undefined
+        ? { extra: redactRecordField(saves.extra, baseRedactOptions) }
+        : {}),
+    };
+  }
+
+  // Redact individual sections & typed array elements directly so redactDiagnosticData
+  // never injects "[...N truncated]" string sentinels into typed bundle arrays.
+  const redactedBundle: Record<string, unknown> = {
     schemaVersion: 1 as const,
-    bundleId: options.bundleId ?? generateBundleId(options.game.id, nowMs),
+    bundleId: redactString(
+      options.bundleId ?? generateBundleId(options.game.id, nowMs),
+      baseRedactOptions,
+    ),
     createdAt,
     game: {
-      id: options.game.id,
-      name: options.game.name,
-      version: options.game.version ?? '0.1.0',
+      id: redactString(options.game.id, baseRedactOptions),
+      name: redactString(options.game.name, baseRedactOptions),
+      version: redactString(options.game.version ?? '0.1.0', baseRedactOptions),
       ...(options.game.targetFps !== undefined
         ? { targetFps: options.game.targetFps }
         : {}),
     },
-    environment: detectEnvironment(desktopBridge),
-    ...(options.renderer !== undefined ? { renderer: options.renderer } : {}),
-    ...(options.simulation !== undefined
-      ? { simulation: options.simulation }
-      : {}),
-    ...(options.liveops !== undefined
+    environment: redactRecordField(
+      detectEnvironment(desktopBridge) as unknown as Record<string, unknown>,
+      baseRedactOptions,
+    ),
+    ...(options.renderer !== undefined
       ? {
-          liveops: {
-            ...options.liveops,
-            ...(options.liveops.activeEvents !== undefined
-              ? {
-                  activeEvents: options.liveops.activeEvents.map((ev) =>
-                    typeof ev === 'string' ? ev : ev.id,
-                  ),
-                }
-              : {}),
-          },
+          renderer: redactRecordField(
+            options.renderer as unknown as Record<string, unknown>,
+            baseRedactOptions,
+          ),
         }
       : {}),
-    ...(options.saves !== undefined ? { saves: options.saves } : {}),
+    ...(options.simulation !== undefined
+      ? {
+          simulation: redactRecordField(
+            options.simulation as unknown as Record<string, unknown>,
+            baseRedactOptions,
+          ),
+        }
+      : {}),
+    ...(normalizedLiveOps !== undefined ? { liveops: normalizedLiveOps } : {}),
+    ...(normalizedSaves !== undefined ? { saves: normalizedSaves } : {}),
     logs: {
       stats,
       entries: rawEntries.map((entry) => ({
@@ -430,33 +581,38 @@ export async function exportDiagnosticBundle(
         timestampMs: entry.timestampMs,
         timestampIso: entry.timestampIso,
         level: entry.level,
-        category: entry.category,
-        message: entry.message,
-        ...(entry.data !== undefined ? { data: entry.data } : {}),
-        formatted: entry.formatted,
+        category: redactString(entry.category, baseRedactOptions),
+        message: redactString(entry.message, baseRedactOptions),
+        ...(entry.data !== undefined
+          ? { data: redactRecordField(entry.data, baseRedactOptions) }
+          : {}),
+        formatted: redactString(entry.formatted, baseRedactOptions),
       })),
-      formattedTail: [...rawTail],
+      formattedTail: rawTail.map((line) => redactString(line, baseRedactOptions)),
       ...(desktopEngineLogTail !== undefined
-        ? { desktopEngineLogTail }
+        ? {
+            desktopEngineLogTail: desktopEngineLogTail.map((line) =>
+              redactString(line, baseRedactOptions),
+            ),
+          }
         : {}),
-      ...(desktopCrashLogTail !== undefined ? { desktopCrashLogTail } : {}),
+      ...(desktopCrashLogTail !== undefined
+        ? {
+            desktopCrashLogTail: desktopCrashLogTail.map((line) =>
+              redactString(line, baseRedactOptions),
+            ),
+          }
+        : {}),
     },
-    ...(options.userNote !== undefined ? { userNote: options.userNote } : {}),
-    ...(options.extra !== undefined ? { extra: options.extra } : {}),
+    ...(options.userNote !== undefined
+      ? { userNote: redactString(options.userNote, baseRedactOptions) }
+      : {}),
+    ...(options.extra !== undefined
+      ? { extra: redactRecordField(options.extra, baseRedactOptions) }
+      : {}),
   };
 
-  // Pass the entire diagnostic payload through the mandatory privacy redactor
-  const redacted = redactDiagnosticData(rawBundle, options.redactOptions) as Record<
-    string,
-    unknown
-  >;
-
-  // Re-assert string fields that redactString already scrubbed cleanly
-  if (typeof rawBundle.userNote === 'string') {
-    redacted.userNote = redactString(rawBundle.userNote, options.redactOptions);
-  }
-
-  return BroughtDiagnosticBundleSchema.parse(redacted);
+  return BroughtDiagnosticBundleSchema.parse(redactedBundle);
 }
 
 /**

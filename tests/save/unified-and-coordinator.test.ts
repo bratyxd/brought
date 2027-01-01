@@ -331,8 +331,11 @@ describe('brought/save 3-lane UnifiedSaveSystem, crash recovery, backends & Game
     await saveSystem.saveEnvelope('hero.bsav', { gold: 100 });
     await saveSystem.saveEnvelope('hero.bsav', { gold: 200 }); // rotates { gold: 100 } into hero.bsav.bak
 
-    // Corrupt primary with garbage bytes
+    // Corrupt primary with garbage bytes -> listSlots() still discovers valid .bak metadata!
     await store.writeBytesRaw('hero.bsav', new Uint8Array([0xde, 0xad, 0xbe, 0xef]));
+
+    const listedWithCorruptPrimary = await saveSystem.listSlots();
+    expect(listedWithCorruptPrimary.map((m) => m.slotId)).toContain('hero.bsav');
 
     const recoveredEnv = await saveSystem.loadEnvelope<{ gold: number }>('hero.bsav');
     expect(recoveredEnv.ok).toBe(true);

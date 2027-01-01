@@ -92,7 +92,7 @@ export interface UnifiedSaveSystemLike {
   ): Promise<
     | { readonly ok: true; readonly data: T | SaveSlotEnvelope<T> }
     | { readonly ok: true; readonly envelope: { readonly snapshot: T } }
-    | { readonly ok: false; readonly error: unknown }
+    | { readonly ok: false; readonly error: unknown; readonly message?: string }
     | null
   >;
   saveRaw?<T>(slotId: string, data: T): Promise<unknown>;
@@ -100,7 +100,7 @@ export interface UnifiedSaveSystemLike {
     slotId: string,
   ): Promise<
     | { readonly ok: true; readonly data: T }
-    | { readonly ok: false; readonly error: unknown }
+    | { readonly ok: false; readonly error: unknown; readonly message?: string }
     | null
   >;
   deleteSlot?(slotId: string): Promise<unknown>;
@@ -157,6 +157,49 @@ export function createSaveStorageLiveOpsAdapter(
   };
 }
 
+function formatUnknownSaveError(value: unknown): string {
+  if (typeof value === 'string' && value.length > 0) {
+    return value;
+  }
+  if (value instanceof Error && value.message.length > 0) {
+    return value.message;
+  }
+  if (
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    typeof value === 'bigint'
+  ) {
+    return String(value);
+  }
+  if (value !== null && value !== undefined) {
+    try {
+      return JSON.stringify(value);
+    } catch {
+      return 'Save operation failed';
+    }
+  }
+  return 'Save operation failed';
+}
+
+function extractUnifiedSaveFailure(
+  res: unknown,
+): { readonly error: unknown; readonly message: string } | null {
+  if (
+    typeof res === 'object' &&
+    res !== null &&
+    'ok' in res &&
+    (res as { readonly ok: unknown }).ok === false
+  ) {
+    const failed = res as { readonly error?: unknown; readonly message?: unknown };
+    const message =
+      typeof failed.message === 'string' && failed.message.length > 0
+        ? failed.message
+        : formatUnknownSaveError(failed.error);
+    return { error: failed.error, message };
+  }
+  return null;
+}
+
 /**
  * Wraps a structural `UnifiedSaveSystem` (from `brought/save`) as a
  * {@link LiveOpsPersistenceAdapter}.
@@ -175,8 +218,15 @@ export function createUnifiedSaveLiveOpsAdapter(
     async load(): Promise<unknown> {
       if (typeof saveSystem.loadEnvelope === 'function') {
         const res = await saveSystem.loadEnvelope<unknown>(slotId);
-        if (res === null || !res.ok) {
+        if (res === null) {
           return null;
+        }
+        if (!res.ok) {
+          if (res.error === 'not_found') {
+            return null;
+          }
+          const failed = extractUnifiedSaveFailure(res);
+          throw new Error(failed?.message ?? formatUnknownSaveError(res.error));
         }
         if ('data' in res) {
           const payload = res.data;
@@ -198,8 +248,15 @@ export function createUnifiedSaveLiveOpsAdapter(
       }
       if (typeof saveSystem.loadRaw === 'function') {
         const res = await saveSystem.loadRaw<unknown>(slotId);
-        if (res === null || !res.ok) {
+        if (res === null) {
           return null;
+        }
+        if (!res.ok) {
+          if (res.error === 'not_found') {
+            return null;
+          }
+          const failed = extractUnifiedSaveFailure(res);
+          throw new Error(failed?.message ?? formatUnknownSaveError(res.error));
         }
         return res.data;
       }
@@ -209,14 +266,22 @@ export function createUnifiedSaveLiveOpsAdapter(
     },
     async save(envelope: LiveOpsStateEnvelope): Promise<void> {
       if (typeof saveSystem.saveEnvelope === 'function') {
-        await saveSystem.saveEnvelope(slotId, envelope, {
+        const res = await saveSystem.saveEnvelope(slotId, envelope, {
           schemaVersion: envelope.schemaVersion,
           meta: { label },
         });
+        const failed = extractUnifiedSaveFailure(res);
+        if (failed !== null) {
+          throw new Error(failed.message);
+        }
         return;
       }
       if (typeof saveSystem.saveRaw === 'function') {
-        await saveSystem.saveRaw(slotId, envelope);
+        const res = await saveSystem.saveRaw(slotId, envelope);
+        const failed = extractUnifiedSaveFailure(res);
+        if (failed !== null) {
+          throw new Error(failed.message);
+        }
         return;
       }
       throw new Error(

@@ -420,7 +420,7 @@ export class UiPanel extends Container {
     this.borderColor = options.borderColor ?? 0x334155;
     this.borderWidth = Math.max(0, options.borderWidth ?? 1.5);
 
-    this.eventMode = options.blockPointer ? 'static' : 'none';
+    this.eventMode = options.blockPointer ? 'static' : 'passive';
     this.background = new Graphics();
     this.background.eventMode = 'none';
     this.content = new Container({ label: 'panel-content' });
@@ -684,7 +684,14 @@ export class UiToggle extends Container {
 
     this.addChild(this.track, this.labelText);
 
-    this.on('pointertap', () => {
+    this.on('pointertap', (e?: FederatedEvent) => {
+      const pointerEvent = e as FederatedPointerEvent | undefined;
+      if (
+        pointerEvent?.button !== undefined &&
+        pointerEvent.button !== 0
+      ) {
+        return;
+      }
       this.toggle();
     });
 
@@ -812,6 +819,9 @@ export class UiSlider extends Container {
 
     this.on('pointerdown', (e: FederatedPointerEvent) => {
       if (this._disabled) {
+        return;
+      }
+      if (e?.button !== undefined && e.button !== 0) {
         return;
       }
       this._dragging = true;
@@ -1140,6 +1150,10 @@ export function createFocusManager(
   if (options.focusRingLayer != null) {
     options.focusRingLayer.addChild(focusRing);
   }
+  const scratchCorner0 = new Point();
+  const scratchCorner1 = new Point();
+  const scratchCorner2 = new Point();
+  const scratchCorner3 = new Point();
 
   const isFocusable = (item: FocusableUiItem): boolean => {
     if (item.container.destroyed || !item.container.visible) {
@@ -1176,20 +1190,50 @@ export function createFocusManager(
 
     const target = focusedItem.container;
     const size = measureChildSize(target);
-    const w = Math.max(8, size.width);
-    const h = Math.max(8, size.height);
+    const localW = Math.max(8, size.width);
+    const localH = Math.max(8, size.height);
+
+    let ringX = target.position.x;
+    let ringY = target.position.y;
+    let ringW = localW;
+    let ringH = localH;
+
+    const ringParent = focusRing.parent;
+    if (ringParent !== null) {
+      const c0 = ringParent.toLocal({ x: 0, y: 0 }, target, scratchCorner0);
+      const c1 = ringParent.toLocal({ x: localW, y: 0 }, target, scratchCorner1);
+      const c2 = ringParent.toLocal({ x: 0, y: localH }, target, scratchCorner2);
+      const c3 = ringParent.toLocal({ x: localW, y: localH }, target, scratchCorner3);
+
+      const minX = Math.min(c0.x, c1.x, c2.x, c3.x);
+      const maxX = Math.max(c0.x, c1.x, c2.x, c3.x);
+      const minY = Math.min(c0.y, c1.y, c2.y, c3.y);
+      const maxY = Math.max(c0.y, c1.y, c2.y, c3.y);
+
+      if (
+        Number.isFinite(minX) &&
+        Number.isFinite(minY) &&
+        Number.isFinite(maxX) &&
+        Number.isFinite(maxY)
+      ) {
+        ringX = minX;
+        ringY = minY;
+        ringW = Math.max(8, maxX - minX);
+        ringH = Math.max(8, maxY - minY);
+      }
+    }
 
     focusRing.clear();
     focusRing
       .roundRect(
         -ringPadding,
         -ringPadding,
-        w + ringPadding * 2,
-        h + ringPadding * 2,
+        ringW + ringPadding * 2,
+        ringH + ringPadding * 2,
         8,
       )
       .stroke({ width: ringWidth, color: ringColor });
-    focusRing.position.set(target.position.x, target.position.y);
+    focusRing.position.set(ringX, ringY);
     focusRing.visible = true;
   };
 

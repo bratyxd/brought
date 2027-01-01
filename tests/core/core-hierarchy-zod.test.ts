@@ -461,4 +461,318 @@ describe('sim transform hierarchy, previous-transform snapshots, and Zod 4 schem
       }).success,
     ).toBe(false);
   });
+
+  it('terminates deterministically on hierarchy cycles (A<->B and self-parent), handles ancestors lacking LocalTransform, and falls back when a parent is despawned', () => {
+    const Root = Schema.defineRoot('HierarchyEdge');
+    const h2d = createHierarchyTransform2DFragment('HierarchyEdge');
+    const h3d = createHierarchyTransform3DFragment('HierarchyEdge');
+    const ChildOf = Descriptor.Hierarchy(
+      'HierarchyEdge/ChildOf',
+      'HierarchyEdge/Children',
+    );
+    const Tag = Descriptor.ConstructedComponent(z.string())(
+      'HierarchyEdge/Tag',
+    );
+    const Game = Schema.bind(
+      h2d,
+      h3d,
+      Schema.fragment({
+        components: { Tag },
+        relations: { ChildOf: ChildOf.relation },
+      }),
+      Root,
+    );
+
+    const SpawnEdgeCases = Game.System(
+      'HierarchyEdge/Spawn',
+      {
+        commands: Command.allow(
+          Command.spawns(
+            Tag,
+            h2d.LocalTransform,
+            h2d.WorldTransform,
+            h3d.LocalTransform,
+            h3d.WorldTransform,
+          ),
+        ),
+      },
+      ({ commands }) => {
+        // Cycle pair: A <-> B
+        commands.spawn(
+          Game.Command.spawn(
+            [Tag, 'cycleA'],
+            [h2d.LocalTransform, { ...TRANSFORM_2D_IDENTITY, x: 10, y: 0 }],
+            [h2d.WorldTransform, TRANSFORM_2D_IDENTITY],
+            [
+              h3d.LocalTransform,
+              { ...TRANSFORM_3D_IDENTITY, position: { x: 10, y: 0, z: 0 } },
+            ],
+            [h3d.WorldTransform, TRANSFORM_3D_IDENTITY],
+          ),
+        );
+        commands.spawn(
+          Game.Command.spawn(
+            [Tag, 'cycleB'],
+            [h2d.LocalTransform, { ...TRANSFORM_2D_IDENTITY, x: 5, y: 0 }],
+            [h2d.WorldTransform, TRANSFORM_2D_IDENTITY],
+            [
+              h3d.LocalTransform,
+              { ...TRANSFORM_3D_IDENTITY, position: { x: 5, y: 0, z: 0 } },
+            ],
+            [h3d.WorldTransform, TRANSFORM_3D_IDENTITY],
+          ),
+        );
+        // Self-parent: C -> C
+        commands.spawn(
+          Game.Command.spawn(
+            [Tag, 'selfC'],
+            [h2d.LocalTransform, { ...TRANSFORM_2D_IDENTITY, x: 7, y: 3 }],
+            [h2d.WorldTransform, TRANSFORM_2D_IDENTITY],
+            [
+              h3d.LocalTransform,
+              { ...TRANSFORM_3D_IDENTITY, position: { x: 7, y: 3, z: 1 } },
+            ],
+            [h3d.WorldTransform, TRANSFORM_3D_IDENTITY],
+          ),
+        );
+        // Intermediate ancestor missing LocalTransform: orphanChild -> noTransformMid -> topRoot
+        commands.spawn(
+          Game.Command.spawn(
+            [Tag, 'topRoot'],
+            [h2d.LocalTransform, { ...TRANSFORM_2D_IDENTITY, x: 100, y: 0 }],
+            [h2d.WorldTransform, TRANSFORM_2D_IDENTITY],
+            [
+              h3d.LocalTransform,
+              { ...TRANSFORM_3D_IDENTITY, position: { x: 100, y: 0, z: 0 } },
+            ],
+            [h3d.WorldTransform, TRANSFORM_3D_IDENTITY],
+          ),
+        );
+        commands.spawn(Game.Command.spawn([Tag, 'noTransformMid']));
+        commands.spawn(
+          Game.Command.spawn(
+            [Tag, 'underMid'],
+            [h2d.LocalTransform, { ...TRANSFORM_2D_IDENTITY, x: 4, y: 2 }],
+            [h2d.WorldTransform, TRANSFORM_2D_IDENTITY],
+            [
+              h3d.LocalTransform,
+              { ...TRANSFORM_3D_IDENTITY, position: { x: 4, y: 2, z: 0 } },
+            ],
+            [h3d.WorldTransform, TRANSFORM_3D_IDENTITY],
+          ),
+        );
+        // Detachable parent + child (to verify stale/removed parent LocalTransform fallback)
+        commands.spawn(
+          Game.Command.spawn(
+            [Tag, 'detachParent'],
+            [h2d.LocalTransform, { ...TRANSFORM_2D_IDENTITY, x: 40, y: 0 }],
+            [h2d.WorldTransform, TRANSFORM_2D_IDENTITY],
+            [
+              h3d.LocalTransform,
+              { ...TRANSFORM_3D_IDENTITY, position: { x: 40, y: 0, z: 0 } },
+            ],
+            [h3d.WorldTransform, TRANSFORM_3D_IDENTITY],
+          ),
+        );
+        commands.spawn(
+          Game.Command.spawn(
+            [Tag, 'detachChild'],
+            [h2d.LocalTransform, { ...TRANSFORM_2D_IDENTITY, x: 2, y: 6 }],
+            [h2d.WorldTransform, TRANSFORM_2D_IDENTITY],
+            [
+              h3d.LocalTransform,
+              { ...TRANSFORM_3D_IDENTITY, position: { x: 2, y: 6, z: 0 } },
+            ],
+            [h3d.WorldTransform, TRANSFORM_3D_IDENTITY],
+          ),
+        );
+        // Despawnable parent + child (Descriptor.Hierarchy cascades despawn cleanly)
+        commands.spawn(
+          Game.Command.spawn(
+            [Tag, 'ephemeralParent'],
+            [h2d.LocalTransform, { ...TRANSFORM_2D_IDENTITY, x: 50, y: 0 }],
+            [h2d.WorldTransform, TRANSFORM_2D_IDENTITY],
+            [
+              h3d.LocalTransform,
+              { ...TRANSFORM_3D_IDENTITY, position: { x: 50, y: 0, z: 0 } },
+            ],
+            [h3d.WorldTransform, TRANSFORM_3D_IDENTITY],
+          ),
+        );
+        commands.spawn(
+          Game.Command.spawn(
+            [Tag, 'ephemeralChild'],
+            [h2d.LocalTransform, { ...TRANSFORM_2D_IDENTITY, x: 3, y: 1 }],
+            [h2d.WorldTransform, TRANSFORM_2D_IDENTITY],
+            [
+              h3d.LocalTransform,
+              { ...TRANSFORM_3D_IDENTITY, position: { x: 3, y: 1, z: 0 } },
+            ],
+            [h3d.WorldTransform, TRANSFORM_3D_IDENTITY],
+          ),
+        );
+      },
+    );
+
+    const LinkEdgeCases = Game.System(
+      'HierarchyEdge/Link',
+      {
+        queries: {
+          tagged: Game.Query({ selection: { tag: Game.Query.read(Tag) } }),
+        },
+        commands: Command.allow(Command.relates(ChildOf.relation)),
+      },
+      ({ queries, commands }) => {
+        const byTag = new Map<string, any>();
+        queries.tagged.eachById((batch, i) => {
+          byTag.set(batch.tag[i]!, batch.entities[i]!);
+        });
+        commands.relate(byTag.get('cycleA'), ChildOf.relation, byTag.get('cycleB'));
+        commands.relate(byTag.get('cycleB'), ChildOf.relation, byTag.get('cycleA'));
+        commands.relate(byTag.get('selfC'), ChildOf.relation, byTag.get('selfC'));
+        commands.relate(
+          byTag.get('noTransformMid'),
+          ChildOf.relation,
+          byTag.get('topRoot'),
+        );
+        commands.relate(
+          byTag.get('underMid'),
+          ChildOf.relation,
+          byTag.get('noTransformMid'),
+        );
+        commands.relate(
+          byTag.get('detachChild'),
+          ChildOf.relation,
+          byTag.get('detachParent'),
+        );
+        commands.relate(
+          byTag.get('ephemeralChild'),
+          ChildOf.relation,
+          byTag.get('ephemeralParent'),
+        );
+      },
+    );
+
+    const DespawnAndDetachParents = Game.System(
+      'HierarchyEdge/DespawnAndDetachParents',
+      {
+        queries: {
+          tagged: Game.Query({ selection: { tag: Game.Query.read(Tag) } }),
+        },
+        commands: Command.allow(
+          Command.despawns(Tag),
+          Command.removes(h2d.LocalTransform, h3d.LocalTransform),
+        ),
+      },
+      ({ queries, commands }) => {
+        queries.tagged.eachById((batch, i) => {
+          if (batch.tag[i] === 'ephemeralParent') {
+            commands.despawn(batch.entities[i]!);
+          }
+          if (batch.tag[i] === 'detachParent') {
+            commands.remove(batch.entities[i]!, h2d.LocalTransform);
+            commands.remove(batch.entities[i]!, h3d.LocalTransform);
+          }
+        });
+      },
+    );
+
+    const Prop2D = createTransformHierarchy2DSystem(Game, {
+      name: 'HierarchyEdge/Prop2D',
+      local: h2d.LocalTransform,
+      world: h2d.WorldTransform,
+      hierarchy: ChildOf.relation,
+    });
+    const Prop3D = createTransformHierarchy3DSystem(Game, {
+      name: 'HierarchyEdge/Prop3D',
+      local: h3d.LocalTransform,
+      world: h3d.WorldTransform,
+      hierarchy: ChildOf.relation,
+    });
+
+    const ReadNodes = Game.Inspector(
+      'HierarchyEdge/Read',
+      {
+        queries: {
+          nodes: Game.Query({
+            selection: {
+              tag: Game.Query.read(Tag),
+              w2: Game.Query.read(h2d.WorldTransform),
+              w3: Game.Query.read(h3d.WorldTransform),
+            },
+          }),
+        },
+      },
+      ({ queries }) =>
+        Object.fromEntries(
+          Query.rows(queries.nodes).map((r) => [r.values.tag, r.values]),
+        ),
+    );
+
+    const made = Game.Runtime.make({ services: Game.Runtime.services() });
+    expect(made.ok).toBe(true);
+    if (!made.ok) return;
+    const runtime = made.value;
+
+    // Must terminate cleanly without infinite recursion/loop despite A<->B and C->C cycles
+    expect(
+      runtime.tick(
+        Game.Schedule(
+          SpawnEdgeCases,
+          Game.Schedule.applyDeferred(),
+          LinkEdgeCases,
+          Game.Schedule.applyDeferred(),
+          Prop2D,
+          Prop3D,
+        ),
+      ).ok,
+    ).toBe(true);
+
+    const beforeDespawn = Inspector.run(runtime, ReadNodes);
+    expect(Number.isFinite(beforeDespawn.cycleA!.w2.x)).toBe(true);
+    expect(Number.isFinite(beforeDespawn.cycleB!.w2.x)).toBe(true);
+    expect(Number.isFinite(beforeDespawn.cycleA!.w3.position.x)).toBe(true);
+    expect(beforeDespawn.selfC!.w2).toEqual({
+      ...TRANSFORM_2D_IDENTITY,
+      x: 7,
+      y: 3,
+    });
+    expect(beforeDespawn.selfC!.w3.position).toEqual({ x: 7, y: 3, z: 1 });
+    // Intermediate ancestor without LocalTransform breaks chain cleanly -> child falls back to own local
+    expect(beforeDespawn.underMid!.w2).toEqual({
+      ...TRANSFORM_2D_IDENTITY,
+      x: 4,
+      y: 2,
+    });
+    expect(beforeDespawn.underMid!.w3.position).toEqual({ x: 4, y: 2, z: 0 });
+    // Before despawn/detach, children inherit their parent offsets
+    expect(beforeDespawn.ephemeralChild!.w2.x).toBeCloseTo(53, 10);
+    expect(beforeDespawn.ephemeralChild!.w3.position.x).toBeCloseTo(53, 10);
+    expect(beforeDespawn.detachChild!.w2.x).toBeCloseTo(42, 10);
+    expect(beforeDespawn.detachChild!.w3.position.x).toBeCloseTo(42, 10);
+
+    // Despawn ephemeralParent (cascades to ephemeralChild via Descriptor.Hierarchy)
+    // and strip LocalTransform from detachParent -> detachChild cleanly falls back to own local!
+    expect(
+      runtime.tick(
+        Game.Schedule(
+          DespawnAndDetachParents,
+          Game.Schedule.applyDeferred(),
+          Prop2D,
+          Prop3D,
+        ),
+      ).ok,
+    ).toBe(true);
+
+    const afterDespawn = Inspector.run(runtime, ReadNodes);
+    expect(afterDespawn.ephemeralParent).toBeUndefined();
+    expect(afterDespawn.ephemeralChild).toBeUndefined();
+    expect(afterDespawn.detachChild!.w2.x).toBeCloseTo(2, 10);
+    expect(afterDespawn.detachChild!.w2.y).toBeCloseTo(6, 10);
+    expect(afterDespawn.detachChild!.w3.position).toEqual({
+      x: 2,
+      y: 6,
+      z: 0,
+    });
+  });
 });

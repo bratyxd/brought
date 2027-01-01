@@ -98,8 +98,10 @@ export interface ExtractTilemapSpawnsOptions {
   readonly visibleOnly?: boolean;
 }
 
-// Tiled encodes horizontal/vertical/diagonal flip flags in the top 3 bits of a uint32 GID.
-const TILED_GID_MASK = 0x1fffffff;
+// Tiled encodes horizontal (bit 31), vertical (bit 30), diagonal (bit 29), and
+// Tiled 1.10+ rotated-hex-120° (bit 28) flags in the top 4 bits of a uint32 GID.
+const TILED_GID_MASK = 0x0fffffff;
+const TILED_FLIP_MASK = 0xe0000000;
 
 function fail(
   format: 'tiled' | 'ldtk',
@@ -166,6 +168,17 @@ function stripTiledFlipFlags(rawGid: number): number {
     return 0;
   }
   return (rawGid & TILED_GID_MASK) >>> 0;
+}
+
+function extractTiledFlipFlags(rawGid: number): number {
+  if (!Number.isFinite(rawGid) || rawGid === 0) {
+    return 0;
+  }
+  const gid = (rawGid & TILED_GID_MASK) >>> 0;
+  if (gid === 0) {
+    return 0;
+  }
+  return (rawGid & TILED_FLIP_MASK) >>> 0;
 }
 
 /**
@@ -355,9 +368,23 @@ export function parseTiledMap(
       }
 
       if (layer.type === 'tilelayer') {
-        const lw = isPositiveInt(layer.width) ? layer.width : width;
-        const lh = isPositiveInt(layer.height) ? layer.height : height;
+        let lw =
+          typeof layer.width === 'number' &&
+          Number.isSafeInteger(layer.width) &&
+          layer.width >= 0
+            ? layer.width
+            : width;
+        let lh =
+          typeof layer.height === 'number' &&
+          Number.isSafeInteger(layer.height) &&
+          layer.height >= 0
+            ? layer.height
+            : height;
+        let layerOffsetX = offsetX;
+        let layerOffsetY = offsetY;
         let data: number[];
+        let flips: number[] | undefined;
+        let hasFlips = false;
 
         if (Array.isArray(layer.data)) {
           if (layer.data.length !== lw * lh) {
@@ -369,38 +396,156 @@ export function parseTiledMap(
             };
           }
           data = Array.from<number>({ length: layer.data.length });
+          flips = Array.from<number>({ length: layer.data.length }).fill(0);
           for (let j = 0; j < layer.data.length; j++) {
             const cell = layer.data[j];
-            data[j] =
-              typeof cell === 'number' ? stripTiledFlipFlags(cell) : 0;
+            if (typeof cell === 'number') {
+              data[j] = stripTiledFlipFlags(cell);
+              const flip = extractTiledFlipFlags(cell);
+              if (flip !== 0) {
+                flips[j] = flip;
+                hasFlips = true;
+              }
+            } else {
+              data[j] = 0;
+            }
           }
         } else if (Array.isArray(layer.chunks)) {
-          data = Array.from<number>({ length: lw * lh }).fill(0);
-          for (let c = 0; c < layer.chunks.length; c++) {
-            const chunk = layer.chunks[c];
-            if (
-              !isRecord(chunk) ||
-              !Array.isArray(chunk.data) ||
-              !isFiniteNumber(chunk.x) ||
-              !isFiniteNumber(chunk.y) ||
-              !isPositiveInt(chunk.width) ||
-              !isPositiveInt(chunk.height)
-            ) {
-              continue;
+          const rawStartX =
+            typeof layer.startx === 'number' && Number.isSafeInteger(layer.startx)
+              ? layer.startx
+              : undefined;
+          const rawStartY =
+            typeof layer.starty === 'number' && Number.isSafeInteger(layer.starty)
+              ? layer.starty
+              : undefined;
+
+          if (layer.chunks.length === 0) {
+            const startX = rawStartX ?? 0;
+            const startY = rawStartY ?? 0;
+            lw =
+              typeof layer.width === 'number' &&
+              Number.isSafeInteger(layer.width) &&
+              layer.width >= 0
+                ? layer.width
+                : 0;
+            lh =
+              typeof layer.height === 'number' &&
+              Number.isSafeInteger(layer.height) &&
+              layer.height >= 0
+                ? layer.height
+                : 0;
+            layerOffsetX += startX * tileWidth;
+            layerOffsetY += startY * tileHeight;
+            data = Array.from<number>({ length: lw * lh }).fill(0);
+          } else {
+            let minChunkX = Number.POSITIVE_INFINITY;
+            let minChunkY = Number.POSITIVE_INFINITY;
+            let maxChunkX = Number.NEGATIVE_INFINITY;
+            let maxChunkY = Number.NEGATIVE_INFINITY;
+
+            interface ValidatedChunk {
+              readonly x: number;
+              readonly y: number;
+              readonly width: number;
+              readonly height: number;
+              readonly data: readonly unknown[];
             }
-            for (let cy = 0; cy < chunk.height; cy++) {
-              const ty = chunk.y + cy;
-              if (ty < 0 || ty >= lh) {
-                continue;
+
+            const validChunks: ValidatedChunk[] = [];
+            for (let c = 0; c < layer.chunks.length; c++) {
+              const chunk = layer.chunks[c];
+              if (!isRecord(chunk)) {
+                return {
+                  _tag: 'TilemapParseError',
+                  format: 'tiled',
+                  path: `${layerPath}.chunks[${c}]`,
+                  message: `Tile layer "${name}" chunk ${c} must be an object.`,
+                };
               }
-              for (let cx = 0; cx < chunk.width; cx++) {
-                const tx = chunk.x + cx;
-                if (tx < 0 || tx >= lw) {
-                  continue;
+              if (!Array.isArray(chunk.data)) {
+                return {
+                  _tag: 'TilemapParseError',
+                  format: 'tiled',
+                  path: `${layerPath}.chunks[${c}].data`,
+                  message: `Tile layer "${name}" chunk ${c} requires a numeric data array (CSV/JSON encoding; base64/compressed chunks are not supported).`,
+                };
+              }
+              if (
+                typeof chunk.x !== 'number' ||
+                !Number.isSafeInteger(chunk.x) ||
+                typeof chunk.y !== 'number' ||
+                !Number.isSafeInteger(chunk.y) ||
+                !isPositiveInt(chunk.width) ||
+                !isPositiveInt(chunk.height)
+              ) {
+                return {
+                  _tag: 'TilemapParseError',
+                  format: 'tiled',
+                  path: `${layerPath}.chunks[${c}]`,
+                  message: `Tile layer "${name}" chunk ${c} requires integer x/y and positive integer width/height.`,
+                };
+              }
+              if (chunk.data.length !== chunk.width * chunk.height) {
+                return {
+                  _tag: 'TilemapParseError',
+                  format: 'tiled',
+                  path: `${layerPath}.chunks[${c}].data`,
+                  message: `Tile layer "${name}" chunk ${c} expected ${chunk.width * chunk.height} entries, received ${chunk.data.length}.`,
+                };
+              }
+
+              if (chunk.x < minChunkX) {
+                minChunkX = chunk.x;
+              }
+              if (chunk.y < minChunkY) {
+                minChunkY = chunk.y;
+              }
+              if (chunk.x + chunk.width > maxChunkX) {
+                maxChunkX = chunk.x + chunk.width;
+              }
+              if (chunk.y + chunk.height > maxChunkY) {
+                maxChunkY = chunk.y + chunk.height;
+              }
+              validChunks.push({
+                x: chunk.x,
+                y: chunk.y,
+                width: chunk.width,
+                height: chunk.height,
+                data: chunk.data,
+              });
+            }
+
+            const startX =
+              rawStartX !== undefined ? Math.min(rawStartX, minChunkX) : minChunkX;
+            const startY =
+              rawStartY !== undefined ? Math.min(rawStartY, minChunkY) : minChunkY;
+            lw = Math.max(1, maxChunkX - startX);
+            lh = Math.max(1, maxChunkY - startY);
+            layerOffsetX += startX * tileWidth;
+            layerOffsetY += startY * tileHeight;
+
+            data = Array.from<number>({ length: lw * lh }).fill(0);
+            flips = Array.from<number>({ length: lw * lh }).fill(0);
+            for (let c = 0; c < validChunks.length; c++) {
+              const chunk = validChunks[c]!;
+              for (let cy = 0; cy < chunk.height; cy++) {
+                const ty = chunk.y - startY + cy;
+                for (let cx = 0; cx < chunk.width; cx++) {
+                  const tx = chunk.x - startX + cx;
+                  const rawVal = chunk.data[cy * chunk.width + cx];
+                  const dstIdx = ty * lw + tx;
+                  if (typeof rawVal === 'number') {
+                    data[dstIdx] = stripTiledFlipFlags(rawVal);
+                    const flip = extractTiledFlipFlags(rawVal);
+                    if (flip !== 0) {
+                      flips[dstIdx] = flip;
+                      hasFlips = true;
+                    }
+                  } else {
+                    data[dstIdx] = 0;
+                  }
                 }
-                const rawVal = chunk.data[cy * chunk.width + cx];
-                data[ty * lw + tx] =
-                  typeof rawVal === 'number' ? stripTiledFlipFlags(rawVal) : 0;
               }
             }
           }
@@ -420,19 +565,36 @@ export function parseTiledMap(
             (name.toLowerCase() === 'collision' ||
               name.toLowerCase() === 'collisions'));
 
-        layers.push({
-          kind: isCollisionLayer ? 'collision' : 'tile',
-          id,
-          name,
-          width: lw,
-          height: lh,
-          data,
-          visible,
-          opacity,
-          ...(offsetX !== 0 ? { offsetX } : {}),
-          ...(offsetY !== 0 ? { offsetY } : {}),
-          ...(properties !== undefined ? { properties } : {}),
-        });
+        if (isCollisionLayer) {
+          layers.push({
+            kind: 'collision',
+            id,
+            name,
+            width: lw,
+            height: lh,
+            data,
+            visible,
+            opacity,
+            ...(layerOffsetX !== 0 ? { offsetX: layerOffsetX } : {}),
+            ...(layerOffsetY !== 0 ? { offsetY: layerOffsetY } : {}),
+            ...(properties !== undefined ? { properties } : {}),
+          });
+        } else {
+          layers.push({
+            kind: 'tile',
+            id,
+            name,
+            width: lw,
+            height: lh,
+            data,
+            ...(hasFlips && flips !== undefined ? { flips } : {}),
+            visible,
+            opacity,
+            ...(layerOffsetX !== 0 ? { offsetX: layerOffsetX } : {}),
+            ...(layerOffsetY !== 0 ? { offsetY: layerOffsetY } : {}),
+            ...(properties !== undefined ? { properties } : {}),
+          });
+        }
         continue;
       }
 
@@ -746,6 +908,8 @@ export function parseLdtkLevel(
           name: `${name}:tiles`,
           width: cWid,
           height: cHei,
+          tileWidth: gridSize,
+          tileHeight: gridSize,
           data: populateTileGrid(
             li.autoLayerTiles,
             cWid,
@@ -766,6 +930,8 @@ export function parseLdtkLevel(
         name,
         width: cWid,
         height: cHei,
+        tileWidth: gridSize,
+        tileHeight: gridSize,
         data: collisionData,
         visible,
         opacity,
@@ -788,6 +954,8 @@ export function parseLdtkLevel(
         name,
         width: cWid,
         height: cHei,
+        tileWidth: gridSize,
+        tileHeight: gridSize,
         data: populateTileGrid(rawTiles, cWid, cHei, gridSize, firstGid),
         visible,
         opacity,
@@ -952,6 +1120,18 @@ export function extractTilemapColliders(
     const consumed = new Uint8Array(width * height);
     const ox = layer.offsetX ?? 0;
     const oy = layer.offsetY ?? 0;
+    const layerTileWidth =
+      layer.tileWidth !== undefined &&
+      Number.isFinite(layer.tileWidth) &&
+      layer.tileWidth > 0
+        ? layer.tileWidth
+        : map.tileWidth;
+    const layerTileHeight =
+      layer.tileHeight !== undefined &&
+      Number.isFinite(layer.tileHeight) &&
+      layer.tileHeight > 0
+        ? layer.tileHeight
+        : map.tileHeight;
 
     for (let row = 0; row < height; row++) {
       for (let col = 0; col < width; col++) {
@@ -992,10 +1172,10 @@ export function extractTilemapColliders(
           }
         }
 
-        const rx = (ox + col * map.tileWidth) * invScale;
-        const ry = (oy + row * map.tileHeight) * invScale;
-        const rw = cols * map.tileWidth * invScale;
-        const rh = rows * map.tileHeight * invScale;
+        const rx = (ox + col * layerTileWidth) * invScale;
+        const ry = (oy + row * layerTileHeight) * invScale;
+        const rw = cols * layerTileWidth * invScale;
+        const rh = rows * layerTileHeight * invScale;
 
         rects.push({
           x: rx,

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { FakeLiveOpsClock, createLiveOpsHub } from '../../src/liveops/index';
 import {
   BroughtDiagnosticBundleSchema,
   createBroughtLogger,
@@ -350,5 +351,121 @@ describe('brought/logging privacy redaction & Diagnostic Feedback Bundles', () =
       { fetch: mockFetch },
     );
     expect(rejectedScheme.ok).toBe(false);
+  });
+
+  it('handles maxLogEntries > 500, camelCase secret redaction on unredacted loggers, space-containing Windows home paths, and LiveOpsHub summary fidelity', async () => {
+    const fixedNow = Date.UTC(2027, 3, 15, 12, 0, 0, 0);
+
+    // 1. Windows & POSIX usernames containing spaces are fully masked without leaking surnames.
+    const spacedWin = redactString('C:\\Users\\John Doe\\AppData\\Local\\Game\\save.json');
+    expect(spacedWin).not.toContain('John');
+    expect(spacedWin).not.toContain('Doe');
+    expect(spacedWin).toContain('<USER_HOME>/AppData\\Local\\Game\\save.json');
+
+    const spacedPosix = redactString('Saved at /Users/Mary Jane/Library/Application Support/save.json');
+    expect(spacedPosix).not.toContain('Mary');
+    expect(spacedPosix).not.toContain('Jane');
+    expect(spacedPosix).toContain('<USER_HOME>/Library/Application Support/save.json');
+
+    // 2. Unredacted logger (redact: false) with camelCase secrets + >500 log entries exports cleanly.
+    const logger = createBroughtLogger({
+      level: 'info',
+      maxEntries: 700,
+      redact: false,
+      now: () => fixedNow,
+    });
+
+    logger.info('Auth payload logged raw', {
+      clientSecret: 'cs_super_secret_001',
+      accessToken: 'at_super_secret_002',
+      sessionId: 'sid_super_secret_003',
+      userPassword: 'pw_super_secret_004',
+      apiKey: 'ak_super_secret_005',
+      safeMode: 'coop',
+    });
+    for (let i = 1; i < 600; i++) {
+      logger.info(`Tick checkpoint #${i}`, { step: i });
+    }
+
+    // 3. Live LiveOpsHub.getDiagnosticSummary() plugs directly into exportDiagnosticBundle with zero lost metrics.
+    const clock = new FakeLiveOpsClock('2027-04-15T12:00:00.000Z');
+    const hub = createLiveOpsHub({
+      clock,
+      profile: { playerId: 'alice.private@studio.dev', displayName: 'Alice Private' },
+      economy: { currencies: [{ id: 'gold', name: 'Gold', initialBalance: 100 }] },
+      inventory: {
+        catalog: [{ id: 'potion', name: 'Potion', stackable: true, maxStack: 10 }],
+      },
+      events: {
+        events: [
+          {
+            id: 'spring-clash',
+            name: 'Spring Clash',
+            schedule: {
+              kind: 'fixed',
+              startAtMs: Date.parse('2027-04-01T00:00:00.000Z'),
+              endAtMs: Date.parse('2027-04-30T00:00:00.000Z'),
+            },
+          },
+        ],
+      },
+    });
+    hub.profile.addXp(250);
+    hub.economy.credit('gold', 50, { txId: 'tx-diag-1', reason: 'quest' });
+    hub.inventory.grant('potion', 2);
+
+    const liveSummary = hub.getDiagnosticSummary();
+    expect(liveSummary.redactedLedger).toHaveLength(1);
+
+    const manySlots = Array.from({ length: 520 }, (_, idx) => ({
+      slotId: `slot-${idx + 1}`,
+      savedAt: '2027-04-15T12:00:00.000Z',
+    }));
+
+    const bundle = await exportDiagnosticBundle({
+      game: { id: 'big-log-game', name: 'Big Log Game', version: '1.0.0' },
+      logger,
+      maxLogEntries: 600,
+      liveops: liveSummary,
+      saves: {
+        backend: 'memory',
+        slots: manySlots,
+      },
+      now: () => fixedNow,
+    });
+
+    const parsed = BroughtDiagnosticBundleSchema.parse(bundle);
+    expect(parsed.logs.entries).toHaveLength(600);
+    expect(parsed.logs.formattedTail).toHaveLength(600);
+    expect(parsed.saves?.slots).toHaveLength(520);
+
+    // Zero camelCase secret leaks in entries[0].data, entries[0].formatted, or formattedTail[0]!
+    const serialized = JSON.stringify(parsed);
+    expect(serialized).not.toContain('cs_super_secret_001');
+    expect(serialized).not.toContain('at_super_secret_002');
+    expect(serialized).not.toContain('sid_super_secret_003');
+    expect(serialized).not.toContain('pw_super_secret_004');
+    expect(serialized).not.toContain('ak_super_secret_005');
+    expect(serialized).not.toContain('alice.private@studio.dev');
+    expect(serialized).not.toContain('Alice Private');
+    expect(parsed.logs.entries[0]!.formatted).toContain('[REDACTED]');
+    expect(parsed.logs.formattedTail[0]!).toContain('[REDACTED]');
+    expect(parsed.logs.entries[0]!.data?.safeMode).toBe('coop');
+
+    // LiveOps recentLedger and extra summary metrics are preserved verbatim!
+    expect(parsed.liveops?.activeEvents).toEqual(['spring-clash']);
+    expect(parsed.liveops?.recentLedger).toHaveLength(1);
+    expect(parsed.liveops?.recentLedger?.[0]).toMatchObject({
+      txId: 'tx-diag-1',
+      currencyId: 'gold',
+      amount: 50,
+    });
+    expect(parsed.liveops?.extra?.level).toBe(liveSummary.level);
+    expect(parsed.liveops?.extra?.currencyBalances).toEqual({ gold: 150 });
+    expect(parsed.liveops?.extra?.committedRunCount).toBe(0);
+    expect(parsed.liveops?.extra?.inventorySlotCount).toBe(1);
+    expect(parsed.liveops?.extra?.activeEventDetails).toHaveLength(1);
+
+    hub.dispose();
   });
 });

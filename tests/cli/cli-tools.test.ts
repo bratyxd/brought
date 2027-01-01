@@ -7,6 +7,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { inflateRawSync } from 'node:zlib';
@@ -233,6 +234,33 @@ describe('brought preview, clean, and draco helpers', () => {
       const wasmRes = await fetch(`${srv.url}wasm/engine.wasm`);
       expect(wasmRes.status).toBe(200);
       expect(wasmRes.headers.get('content-type')).toBe('application/wasm');
+
+      // Raw HTTP path traversal probes (/my-game/../secret.txt and /my-game/%2e%2e/secret.txt) MUST be blocked!
+      writeFileSync(path.join(projectDir, 'secret.txt'), 'TOP_SECRET_OUTSIDE_DIST_WEB', 'utf8');
+      const rawGet = (reqPath: string): Promise<{ status: number; body: string }> =>
+        new Promise((resolve, reject) => {
+          const req = http.request(
+            { host: '127.0.0.1', port: srv.port, path: reqPath, method: 'GET' },
+            (res) => {
+              let body = '';
+              res.setEncoding('utf8');
+              res.on('data', (chunk) => {
+                body += chunk;
+              });
+              res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+            },
+          );
+          req.on('error', reject);
+          req.end();
+        });
+
+      const dotDotProbe = await rawGet('/my-game/../secret.txt');
+      expect(dotDotProbe.status).toBe(403);
+      expect(dotDotProbe.body).not.toContain('TOP_SECRET_OUTSIDE_DIST_WEB');
+
+      const encodedProbe = await rawGet('/my-game/%2e%2e/secret.txt');
+      expect(encodedProbe.status).toBe(403);
+      expect(encodedProbe.body).not.toContain('TOP_SECRET_OUTSIDE_DIST_WEB');
     } finally {
       await srv.close();
     }
@@ -421,10 +449,10 @@ describe('hardened brought doctor checks', () => {
     expect(driftCheck?.status).toBe('fail');
     expect(driftCheck?.summary).toContain('outDir drift');
 
-    // brought.config.json invalid logging / save / liveops sections fail.
+    // brought.config.json invalid logging / save / liveops sections fail (including maxFileLines / crashLogMaxLines < 100).
     const badSubCfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
     badSubCfg.web = { base: './', outDir: 'dist-web' };
-    badSubCfg.logging = { level: 'verbose' };
+    badSubCfg.logging = { level: 'verbose', maxFileLines: 50, crashLogMaxLines: 10 };
     badSubCfg.save = { defaultCompression: 'lzma' };
     badSubCfg.liveops = { syncIntervalMs: 50 };
     writeFileSync(cfgPath, JSON.stringify(badSubCfg, null, 2), 'utf8');
@@ -433,6 +461,8 @@ describe('hardened brought doctor checks', () => {
     );
     expect(badSubCheck?.status).toBe('fail');
     expect(badSubCheck?.summary).toContain('logging.level');
+    expect(badSubCheck?.summary).toContain('logging.maxFileLines');
+    expect(badSubCheck?.summary).toContain('logging.crashLogMaxLines');
     expect(badSubCheck?.summary).toContain('save.defaultCompression');
     expect(badSubCheck?.summary).toContain('liveops.syncIntervalMs');
 

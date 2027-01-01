@@ -43,6 +43,7 @@ import {
   steerFlee,
   steerSeek,
   steerSeparate,
+  tickTweenProgress,
   tickTweenSchema,
   valueNoise2D,
   valueNoise3D,
@@ -760,5 +761,51 @@ describe('deterministic gameplay utilities (easings, tweens, buffers, multi-cloc
     expect(confirmedCues.filter((c) => c === 'shot:0')).toHaveLength(1);
     expect(confirmedCues.filter((c) => c === 'shot:1')).toHaveLength(1);
     netConsumer0.close();
+  });
+
+  it('keeps tickTweenProgress consistent on durationSteps <= 0, rejects scoped spawn without spawnIn, and guards NaN octaves in fbm2D/fbm3D', () => {
+    const step = Clock.hz(60);
+    const tBefore: Clock.Time<60> = { step: 4, hz: 60, dt: step.dt };
+    const tAt: Clock.Time<60> = { step: 5, hz: 60, dt: step.dt };
+    const zeroDurTween = {
+      startStep: 5,
+      durationSteps: 0,
+      from: 10,
+      to: 100,
+      ease: 'linear' as const,
+    };
+    expect(isTickTweenDone(zeroDurTween, tBefore)).toBe(false);
+    expect(tickTweenProgress(zeroDurTween, tBefore)).toBe(0);
+    expect(evalTickTween(zeroDurTween, tBefore)).toBe(10);
+
+    expect(isTickTweenDone(zeroDurTween, tAt)).toBe(true);
+    expect(tickTweenProgress(zeroDurTween, tAt)).toBe(1);
+    expect(evalTickTween(zeroDurTween, tAt)).toBe(100);
+
+    const spawner = createLevelSpawner({
+      prefabs: {
+        Item: {
+          schema: z.object({ x: z.number() }),
+          build: (p) => ({ kind: 'item', x: p.x }),
+        },
+      },
+    });
+    const spawned: unknown[] = [];
+    expect(() =>
+      spawner.spawn(
+        { id: 'lvl', entities: [{ prefab: 'Item', params: { x: 1 } }] },
+        { spawn: (d) => spawned.push(d) },
+        'my-scope',
+      ),
+    ).toThrow(/spawnIn/i);
+    expect(spawned).toHaveLength(0);
+
+    // fbm2D / fbm3D guard NaN octaves by falling back to 4 octaves instead of returning 0
+    expect(fbm2D(0.4, 0.9, 77, { octaves: Number.NaN })).toBe(
+      fbm2D(0.4, 0.9, 77, { octaves: 4 }),
+    );
+    expect(fbm3D(0.4, 0.9, 1.3, 77, { octaves: Number.NaN })).toBe(
+      fbm3D(0.4, 0.9, 1.3, 77, { octaves: 4 }),
+    );
   });
 });

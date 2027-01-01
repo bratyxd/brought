@@ -254,6 +254,10 @@ interface TrackedHandle extends AudioPlaybackHandle {
 
 const FADE_TICK_MS = 16;
 
+// Track per-instance playback generation because `@pixi/sound`'s `WebAudioInstance`
+// preserves `this.id` across pool reuses (`_pool.pop()` -> `init()`).
+const instancePlayGenerations = new WeakMap<object, number>();
+
 function clamp(value: number, min: number, max: number): number {
   if (!Number.isFinite(value)) {
     return min;
@@ -941,6 +945,7 @@ export function createAudioServiceFromLibrary(
     let endedNotified = false;
     let instanceRef: MediaInstanceWithFilters | null = null;
     let instanceId: number | null = null;
+    let instanceGeneration: number | null = null;
     let fadeTimer: ReturnType<typeof setTimeout> | null = null;
     const endListeners = new Set<() => void>();
     if (typeof playOptions?.onEnd === 'function') {
@@ -985,10 +990,18 @@ export function createAudioServiceFromLibrary(
       if (!active || instanceRef === null) {
         return null;
       }
-      // Guard against @pixi/sound instance pooling / recycling.
-      if (instanceId !== null && instanceRef.id !== instanceId) {
+      // Guard against @pixi/sound instance pooling / recycling using both our
+      // WeakMap play generation counter (catches recycled WebAudioInstance reuse
+      // with unchanged `id`) and `instanceRef.id`.
+      const currentGen = instancePlayGenerations.get(instanceRef);
+      if (
+        (instanceGeneration !== null && currentGen !== instanceGeneration) ||
+        (instanceId !== null && instanceRef.id !== instanceId)
+      ) {
         active = false;
         instanceRef = null;
+        instanceId = null;
+        instanceGeneration = null;
         cancelFade();
         activeHandles.delete(handle);
         destroyOwnedStereoFilter();
@@ -1024,6 +1037,7 @@ export function createAudioServiceFromLibrary(
       active = false;
       instanceRef = null;
       instanceId = null;
+      instanceGeneration = null;
       activeHandles.delete(handle);
       if (stopUnderlying && inst !== null) {
         try {
@@ -1051,8 +1065,11 @@ export function createAudioServiceFromLibrary(
       }
 
       const typedInst = inst as MediaInstanceWithFilters;
+      const nextGeneration = (instancePlayGenerations.get(typedInst) ?? 0) + 1;
+      instancePlayGenerations.set(typedInst, nextGeneration);
       instanceRef = typedInst;
       instanceId = typedInst.id;
+      instanceGeneration = nextGeneration;
       typedInst.volume = computeEffectiveVolume();
       if (currentSpeed !== undefined && Number.isFinite(currentSpeed) && currentSpeed > 0) {
         typedInst.speed = currentSpeed;
@@ -1065,11 +1082,15 @@ export function createAudioServiceFromLibrary(
       }
 
       const onEnded = (): void => {
-        if (instanceRef === typedInst) {
+        if (
+          instanceRef === typedInst &&
+          instancePlayGenerations.get(typedInst) === nextGeneration
+        ) {
           cancelFade();
           active = false;
           instanceRef = null;
           instanceId = null;
+          instanceGeneration = null;
           activeHandles.delete(handle);
           destroyOwnedStereoFilter();
           notifyEnded();

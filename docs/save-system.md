@@ -51,23 +51,21 @@ const saveSystem = createUnifiedSaveSystem({
 });
 
 const saves = createGameSaveCoordinator({
+  gameId: config.id,
   saveSystem,
   logger: logger.child('save-coordinator'),
 });
 
 // Save & restore Ritmo ECS runtime (automatically uses Snapshot.save/restore + migrations)
 await saves.saveRuntimeSlot('slot-1', runtime, {
-  schemaVersion: 1,
   label: 'Chapter 2 — Harbor',
   playtimeSteps: time.step,
 });
 await saves.loadRuntimeSlot('slot-1', runtime);
 
 // Portable CRC32-verified save export / import for player backups or support recovery
-const exported = await saves.exportSlotTransfer('slot-1');
-if (exported.ok) {
-  await saves.importSlotTransfer('slot-2', exported.payload);
-}
+const exported = await saves.exportTransferBundle({ slotIds: ['slot-1'] });
+await saves.importTransferBundle(exported.json);
 ```
 
 ### Headless Migration Testing (`brought/testing`)

@@ -863,6 +863,48 @@ describe('createMusicController', () => {
 
     music.dispose();
   });
+
+  it('preserves active BGM when play/crossfadeTo receives a missing alias and supports concurrent keyed ducking', async () => {
+    const mock = createControllableAudioService();
+    await mock.service.load('town', 'town.ogg');
+
+    const music = createMusicController(mock.service);
+    expect(music.play('town')).toBe(true);
+    const townHandle = mock.handles[0]!;
+    expect(music.currentTrack).toBe('town');
+    expect(music.isPlaying).toBe(true);
+
+    // Missing alias must NOT stop or fade out the currently active BGM.
+    expect(music.play('does-not-exist')).toBe(false);
+    expect(music.currentTrack).toBe('town');
+    expect(music.isPlaying).toBe(true);
+    expect(townHandle.stopped).toBe(false);
+
+    expect(music.crossfadeTo('also-missing', 1)).toBe(false);
+    expect(music.currentTrack).toBe('town');
+    expect(music.isCrossfading).toBe(false);
+    expect(townHandle.stopped).toBe(false);
+
+    // Concurrent keyed ducking: lowest active factor wins and releasing one token restores to the other.
+    music.duck(0.4, 0, 'dialogue');
+    expect(music.duckGain).toBeCloseTo(0.4, 5);
+    expect(music.isDucked).toBe(true);
+
+    music.duck(0.2, 0, 'pause');
+    expect(music.duckGain).toBeCloseTo(0.2, 5);
+
+    // Releasing 'pause' restores smoothly to 'dialogue' (0.4), NOT 1.0!
+    music.unduck(0, 'pause');
+    expect(music.duckGain).toBeCloseTo(0.4, 5);
+    expect(music.isDucked).toBe(true);
+
+    // Releasing 'dialogue' restores to 1.0.
+    music.unduck(0, 'dialogue');
+    expect(music.duckGain).toBeCloseTo(1, 5);
+    expect(music.isDucked).toBe(false);
+
+    music.dispose();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1037,6 +1079,51 @@ describe('createSpatialAudio3D', () => {
     emitEnd(1);
     expect(spatial3d.activeCount).toBe(0);
     expect(panner.disconnect).toHaveBeenCalled();
+
+    spatial3d.dispose();
+    service.dispose();
+  });
+
+  it('preserves PannerNode filter when playing while bus channel is paused and enforces cullBeyondMaxDistance in setBaseVolume', async () => {
+    const webAudio = createRichWebAudioMock({ includePanner: true });
+    const { service, instances } = createLibraryBackedService(webAudio.ctx);
+    await service.load('alarm', 'alarm.ogg', { channel: 'sfx', loop: false });
+    await service.load('hum', 'hum.ogg', { channel: 'sfx', loop: true });
+
+    const spatial3d = createSpatialAudio3D(service, {
+      refDistance: 2,
+      maxDistance: 20,
+      cullBeyondMaxDistance: true,
+    });
+
+    // Pause 'sfx' channel before starting a one-shot 3D sound -> must NOT destroy PannerNode!
+    service.pauseChannel('sfx');
+    const pausedSrc = spatial3d.play('alarm', {
+      position: { x: 5, y: 0, z: 0 },
+      loop: false,
+    })!;
+    expect(pausedSrc).not.toBeNull();
+    expect(spatial3d.activeCount).toBe(1);
+    expect(webAudio.panners[0]!.disconnect).not.toHaveBeenCalled();
+
+    service.resumeChannel('sfx');
+    expect(pausedSrc.isPlaying).toBe(true);
+
+    // Beyond maxDistance in panner mode: setBaseVolume must keep handle culled at 0 until back in range.
+    const farSrc = spatial3d.play('hum', {
+      position: { x: 50, y: 0, z: 0 },
+      loop: true,
+      volume: 0.6,
+    })!;
+    const farInst = instances[instances.length - 1]!;
+    expect(farInst.volume).toBe(0);
+
+    farSrc.setBaseVolume(0.9);
+    expect(farInst.volume).toBe(0);
+
+    farSrc.setPosition(5, 0, 0);
+    spatial3d.update();
+    expect(farInst.volume).toBeCloseTo(0.9, 5);
 
     spatial3d.dispose();
     service.dispose();
@@ -1292,6 +1379,104 @@ describe('createProceduralSfx (upgraded synthesis & Node purity)', () => {
 
     sfx.dispose();
     sfxLinked.dispose();
+    service.dispose();
+  });
+
+  it('guards sound.context == null (after sound.close()) and useLegacy in brought/audio createProceduralSfx', async () => {
+    const webAudio = createRichWebAudioMock();
+    const channelSpy = vi.fn(() => ({
+      destination: { kind: 'pixi-channel-dest' } as unknown as AudioNode,
+    }));
+    const fakePixiSound: {
+      context: { audioContext: AudioContext } | null;
+      useLegacy: boolean;
+      supported: boolean;
+      channel: typeof channelSpy;
+    } = {
+      context: null,
+      useLegacy: false,
+      supported: true,
+      channel: channelSpy,
+    };
+
+    vi.resetModules();
+    vi.doMock('@pixi/sound', () => ({
+      Sound: class {},
+      SoundChannel: class {},
+      filters: {},
+      htmlaudio: {},
+      utils: {},
+      webaudio: {},
+      sound: fakePixiSound,
+    }));
+
+    try {
+      const audioIndex = await import('../../src/audio/index');
+      const sfx = audioIndex.createProceduralSfx();
+
+      // After sound.close() (`sound.context === null`), playTone safely returns false and NEVER touches sound.channel().
+      expect(sfx.playTone({ freq: 440, duration: 0.1 })).toBe(false);
+      expect(channelSpy).not.toHaveBeenCalled();
+
+      // Under useLegacy = true, playTone safely returns false and NEVER touches sound.channel().
+      fakePixiSound.context = { audioContext: webAudio.ctx };
+      fakePixiSound.useLegacy = true;
+      expect(sfx.playTone({ freq: 440, duration: 0.1 })).toBe(false);
+      expect(channelSpy).not.toHaveBeenCalled();
+
+      // With active Web Audio context and useLegacy = false, routes cleanly into sound.channel('sfx').destination.
+      fakePixiSound.useLegacy = false;
+      expect(sfx.playTone({ freq: 440, duration: 0.1, channel: 'sfx' })).toBe(true);
+      expect(channelSpy).toHaveBeenCalledWith('sfx');
+
+      sfx.dispose();
+    } finally {
+      vi.doUnmock('@pixi/sound');
+      vi.resetModules();
+    }
+  });
+
+  it('guards recycled @pixi/sound WebAudioInstance with unchanged id via WeakMap play generation', async () => {
+    const webAudio = createRichWebAudioMock();
+    const { service, library } = createLibraryBackedService(webAudio.ctx);
+    await service.load('ping', 'ping.ogg', { channel: 'sfx' });
+
+    // Simulate real @pixi/sound pooling: same object reference & SAME id reused without emitting 'stop'.
+    const pooledStopSpy = vi.fn();
+    const pooledInst = {
+      id: 77,
+      progress: 0,
+      paused: false,
+      volume: 1,
+      speed: 1,
+      loop: false,
+      muted: false,
+      filters: [] as Filter[],
+      stop: pooledStopSpy,
+      once: vi.fn(() => pooledInst),
+    } as unknown as IMediaInstance;
+
+    vi.spyOn(library, 'play').mockImplementation(() => pooledInst);
+
+    const handle1 = service.play('ping', { volume: 0.5 })!;
+    expect(handle1.isPlaying).toBe(true);
+
+    // Second play reuses the exact same pooledInst with unchanged id=77!
+    const handle2 = service.play('ping', { volume: 0.9 })!;
+    expect(handle2.isPlaying).toBe(true);
+    expect(pooledInst.volume).toBeCloseTo(0.9, 5);
+
+    // Stale handle1 must NOT mutate or stop handle2's live voice!
+    handle1.setVolume(0.1);
+    handle1.stop();
+    expect(pooledStopSpy).not.toHaveBeenCalled();
+    expect(pooledInst.volume).toBeCloseTo(0.9, 5);
+    expect(handle2.isPlaying).toBe(true);
+
+    // Live handle2 still controls the voice cleanly.
+    handle2.stop();
+    expect(pooledStopSpy).toHaveBeenCalledTimes(1);
+
     service.dispose();
   });
 });

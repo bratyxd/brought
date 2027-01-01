@@ -40,6 +40,12 @@ import type {
   Vec3Like,
 } from '../shared/types';
 import {
+  QUAT_IDENTITY,
+  quatMultiply,
+  quatNormalize,
+  vec3RotateByQuat,
+} from '../core/math3d';
+import {
   createWorld3D,
   isPhysics3DInitialized,
   normalizeCreateWorld3DOptions,
@@ -179,22 +185,6 @@ export const VELOCITY_3D_ZERO: Readonly<Velocity3DData> = Object.freeze({
   linear: Object.freeze({ x: 0, y: 0, z: 0 }),
   angular: Object.freeze({ x: 0, y: 0, z: 0 }),
 });
-
-const IDENTITY_QUAT: Readonly<QuatLike> = Object.freeze({
-  x: 0,
-  y: 0,
-  z: 0,
-  w: 1,
-});
-
-function multiplyQuat(a: QuatLike, b: QuatLike): QuatLike {
-  return {
-    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
-  };
-}
 
 // ── Typed Physics 3D ECS Event Payloads ─────────────────────────────────
 
@@ -740,10 +730,19 @@ export interface PhysicsWorld3DService {
 
   /**
    * Synchronizes Rapier collider poses and broad-phase BVH without advancing
-   * dynamics (`dt = 0` refresh) so queries work immediately after spawning or
+   * dynamics (`dt = 0` refresh) so scene queries (`raycastEntity3D`,
+   * `overlapEntities3D`, `moveCharacter3D`) work immediately after spawning or
    * rebuilding a world.
+   *
+   * Because Rapier 0.21 runs a zero-dt `world.step(...)` to refresh broad-phase
+   * and narrow-phase state, calling `syncBroadPhase()` **without** an
+   * `eventQueue` intentionally suppresses initial overlap events (used by
+   * `rebuildPhysicsWorld3D` after `Snapshot.restore` so restored overlaps do
+   * not re-emit duplicate events). Pass `service.eventQueue` (or a custom
+   * `RAPIER.EventQueue`) when calling after spawning new entities if initial
+   * `CollisionStarted` / `SensorEntered` events should be preserved.
    */
-  syncBroadPhase(): void;
+  syncBroadPhase(eventQueue?: RAPIER.EventQueue): void;
 
   /** Captures an immutable rollback snapshot of the world, handle maps, and controller configs. */
   captureSnapshot(): PhysicsWorld3DSnapshot;
@@ -1008,13 +1007,17 @@ export function createPhysicsWorld3DService(
       characterControllerConfigs.delete(entityId);
     },
 
-    syncBroadPhase(): void {
+    syncBroadPhase(queue?: RAPIER.EventQueue): void {
       assertAlive();
       world.propagateModifiedBodyPositionsToColliders();
       const prevDt = world.timestep;
       world.timestep = 0;
       try {
-        world.step();
+        if (queue !== undefined) {
+          world.step(queue);
+        } else {
+          world.step();
+        }
       } finally {
         world.timestep = prevDt;
       }
@@ -1399,15 +1402,24 @@ function buildColliderDesc3D(
       });
     }
   } else {
-    desc.setTranslation(
-      transform.position.x + (col.offset?.x ?? 0),
-      transform.position.y + (col.offset?.y ?? 0),
-      transform.position.z + (col.offset?.z ?? 0),
-    );
+    if (col.offset !== undefined) {
+      const rotatedOffset = vec3RotateByQuat(col.offset, transform.rotation);
+      desc.setTranslation(
+        transform.position.x + rotatedOffset.x,
+        transform.position.y + rotatedOffset.y,
+        transform.position.z + rotatedOffset.z,
+      );
+    } else {
+      desc.setTranslation(
+        transform.position.x,
+        transform.position.y,
+        transform.position.z,
+      );
+    }
     const rot =
       col.rotationOffset !== undefined
-        ? multiplyQuat(transform.rotation, col.rotationOffset)
-        : transform.rotation;
+        ? quatNormalize(quatMultiply(transform.rotation, col.rotationOffset))
+        : quatNormalize(transform.rotation);
     desc.setRotation({ x: rot.x, y: rot.y, z: rot.z, w: rot.w });
   }
 
@@ -1560,7 +1572,13 @@ export interface Physics3DSyncSystems<
     `${Prefix}/Spawn`,
     Needs
   >;
-  /** Pushes kinematic targets & velocities from ECS -> Rapier in `eachById` order. */
+  /**
+   * Pushes kinematic body targets (`kinematicPosition`) and velocities
+   * (`kinematicVelocity`) from ECS -> Rapier in `eachById` order.
+   * Note: `dynamic` body velocities are NOT pushed from ECS here — mutate
+   * dynamic bodies directly via `service.getBodyForEntity(id)?.setLinvel(...)`
+   * or `applyImpulse(...)`.
+   */
   readonly preStep: Schema.BoundSystem<
     S,
     Root,
@@ -1602,6 +1620,22 @@ export interface Physics3DSyncSystems<
  * 5. `Events`: drains `EventQueue` collision and contact-force events, resolves
  *    `ColliderHandle -> EntityId`, sorts deterministically by `(entityIdA, entityIdB)`,
  *    and emits typed Ritmo ECS events.
+ *
+ * @remarks
+ * **ECS <-> Rapier Sync Behavioral Contracts**:
+ * - **Dynamic body velocity writes**: `PreStep` pushes `Velocity3D` from ECS -> Rapier
+ *   only for `kinematicVelocity` bodies (and `Transform3D` for `kinematicPosition`
+ *   bodies). Direct ECS writes to `Velocity3D` on `dynamic` bodies are overwritten by
+ *   `Step` pulling Rapier's solved velocity — apply runtime impulses/velocities to
+ *   dynamic bodies via `service.getBodyForEntity(id)?.setLinvel(...)` or `applyImpulse(...)`.
+ * - **Post-spawn component edits**: `RigidBody3D` and `Collider3D` components are read
+ *   when first spawned (or during `rebuildPhysicsWorld3D`). Subsequent in-place edits
+ *   to those ECS components are NOT automatically pushed back to existing Rapier
+ *   handles; mutate the live Rapier body/collider directly, remove & re-add the
+ *   component, or invoke `rebuildPhysicsWorld3D`.
+ * - **Standalone heightfields**: Terrain added via {@link createHeightfieldCollider3D}
+ *   is not an ECS `ColliderShape3D` variant and is cleared by {@link rebuildPhysicsWorld3D};
+ *   re-attach terrain colliders after calling `rebuildPhysicsWorld3D`.
  */
 export function createPhysics3DSyncSystems<
   S extends Schema.Any,
@@ -2280,6 +2314,17 @@ export interface RebuildPhysicsWorld3DResult {
  * Tears down and cleanly rebuilds the Rapier 3D `World`, handle registries,
  * broad-phase BVH, and surviving character controllers from a restored Ritmo
  * ECS `Runtime` (e.g. immediately after `Snapshot.restore(runtime, save)`).
+ *
+ * Calls `service.syncBroadPhase()` without an `eventQueue` so restored
+ * overlapping bodies do not re-emit duplicate `CollisionStarted`/`SensorEntered`
+ * events.
+ *
+ * @remarks
+ * Because `createHeightfieldCollider3D` terrain is not represented as an ECS
+ * `ColliderShape3D` component, `rebuildPhysicsWorld3D` clears standalone
+ * heightfield colliders when resetting the Rapier `World`. Re-invoke
+ * {@link createHeightfieldCollider3D} (followed by `service.syncBroadPhase()`)
+ * after rebuilding if your scene uses heightfield terrain.
  */
 export function rebuildPhysicsWorld3D<S extends Schema.Any, Root>(
   options: RebuildPhysicsWorld3DOptions<S, Root>,
@@ -2569,7 +2614,7 @@ export function overlapEntities3D(
 ): readonly number[] {
   const service = resolvePhysicsWorld3D(physics);
   const rapierShape = createShape3D(options.shape);
-  const rot = options.rotation ?? IDENTITY_QUAT;
+  const rot = options.rotation ?? QUAT_IDENTITY;
   const { excludeCollider, excludeBody, predicate } = buildQueryFilters3D(
     service,
     options.excludeEntityId,
@@ -2793,6 +2838,11 @@ function isPhysics3DServiceTarget(
  * `cols` along X, `heights[row * cols + col]`) into Rapier's column-major
  * `ColliderDesc.heightfield(rows - 1, cols - 1, colMajorHeights, scale)` layout
  * so terrain physics aligns 1:1 with `@pixi/3d` terrain meshes.
+ *
+ * @remarks
+ * Standalone heightfields are not ECS `ColliderShape3D` components, so calling
+ * {@link rebuildPhysicsWorld3D} resets them; re-create heightfield colliders
+ * after rebuilding a physics world from a JSON snapshot.
  */
 export function createHeightfieldCollider3D(
   target: RAPIER.World | Physics3DServiceLike,

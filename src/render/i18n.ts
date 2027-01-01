@@ -113,9 +113,6 @@ function flattenDictionary(
 }
 
 function resolvePluralCategory(locale: string, count: number): string {
-  if (count === 0) {
-    return 'zero';
-  }
   if (typeof Intl !== 'undefined' && typeof Intl.PluralRules === 'function') {
     try {
       return new Intl.PluralRules(locale).select(count);
@@ -186,22 +183,40 @@ export function createI18n(options: I18nOptions): I18nHandle {
     return undefined;
   };
 
+  const resolvePluralInLocale = (
+    locale: string,
+    key: string,
+    count: number,
+  ): string | undefined => {
+    if (count === 0) {
+      const zeroForm = lookupInLocale(locale, `${key}.zero`);
+      if (zeroForm !== undefined) {
+        return zeroForm;
+      }
+    }
+    const category = resolvePluralCategory(locale, count);
+    const exactForm = lookupInLocale(locale, `${key}.${category}`);
+    if (exactForm !== undefined) {
+      return exactForm;
+    }
+    return lookupInLocale(locale, `${key}.other`);
+  };
+
   const resolveTemplate = (key: string, params?: I18nParams): string | undefined => {
     if (params !== undefined && typeof params.count === 'number') {
-      const category = resolvePluralCategory(activeLocale, params.count);
-      const exactPlural = lookupWithFallback(`${key}.${category}`);
-      if (exactPlural !== undefined) {
-        return exactPlural;
+      const primaryPlural = resolvePluralInLocale(activeLocale, key, params.count);
+      if (primaryPlural !== undefined) {
+        return primaryPlural;
       }
-      if (category === 'zero') {
-        const otherPlural = lookupWithFallback(`${key}.other`);
-        if (otherPlural !== undefined) {
-          return otherPlural;
+      if (fallbackLocale !== activeLocale) {
+        const fallbackPlural = resolvePluralInLocale(
+          fallbackLocale,
+          key,
+          params.count,
+        );
+        if (fallbackPlural !== undefined) {
+          return fallbackPlural;
         }
-      }
-      const otherFallback = lookupWithFallback(`${key}.other`);
-      if (otherFallback !== undefined) {
-        return otherFallback;
       }
     }
     return lookupWithFallback(key);

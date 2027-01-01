@@ -214,6 +214,19 @@ describe('3D Camera Rigs & unprojectPointerToRay3', () => {
     chase.update(0.05);
     expect(chase.getState().trauma).toBeLessThan(1);
     chase.dispose();
+
+    // minPitch is clamped strictly above -PI/2 (+0.02 margin) and maxPitch >= minPitch.
+    const clampedCamera = new Camera3D();
+    const clamped = createChaseCamera3D({
+      camera: clampedCamera,
+      minPitch: -Math.PI / 2,
+      maxPitch: -Math.PI, // below minPitch -> raised to minPitch
+      pitch: -Math.PI / 2,
+    });
+    expect(clamped.getState().pitch).toBeCloseTo(-Math.PI * 0.5 + 0.02, 5);
+    clamped.setAngles(0, -10);
+    expect(clamped.getState().pitch).toBeCloseTo(-Math.PI * 0.5 + 0.02, 5);
+    clamped.dispose();
   });
 
   it('isometric camera configures orthographic projection, clamps bounds, and resets history on snapTo', () => {

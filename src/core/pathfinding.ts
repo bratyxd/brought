@@ -246,6 +246,22 @@ export function findPathGrid2D(options: Grid2DPathOptions): Grid2DPathResult {
     };
   }
 
+  const totalCells = width * height;
+  const maxSteps =
+    options.maxSteps !== undefined && Number.isFinite(options.maxSteps)
+      ? Math.max(0, Math.floor(options.maxSteps))
+      : totalCells;
+
+  if (maxSteps === 0) {
+    return {
+      found: false,
+      path: [],
+      cost: 0,
+      explored: 0,
+      budgetExhausted: true,
+    };
+  }
+
   const startIdx = start.y * width + start.x;
   const goalIdx = goal.y * width + goal.x;
   if (startIdx === goalIdx) {
@@ -262,11 +278,6 @@ export function findPathGrid2D(options: Grid2DPathOptions): Grid2DPathResult {
   const dontCrossCorners = options.dontCrossCorners ?? true;
   const heuristic: GridHeuristic =
     options.heuristic ?? (allowDiagonal ? 'octile' : 'manhattan');
-  const totalCells = width * height;
-  const maxSteps =
-    options.maxSteps !== undefined
-      ? Math.max(0, Math.floor(options.maxSteps))
-      : totalCells;
 
   const dirs = allowDiagonal ? DIRS_8 : DIRS_4;
   const gScore = new Float64Array(totalCells);
@@ -388,6 +399,20 @@ export function findPathGraph<TNode extends string | number = number>(
   options: GraphPathOptions<TNode>,
 ): GraphPathResult<TNode> {
   const { start, goal, neighbors } = options;
+  const maxSteps =
+    options.maxSteps !== undefined && Number.isFinite(options.maxSteps)
+      ? Math.max(0, Math.floor(options.maxSteps))
+      : 10_000;
+  if (maxSteps === 0) {
+    return {
+      found: false,
+      path: [],
+      cost: 0,
+      explored: 0,
+      budgetExhausted: true,
+    };
+  }
+
   if (start === goal) {
     return {
       found: true,
@@ -398,10 +423,6 @@ export function findPathGraph<TNode extends string | number = number>(
     };
   }
 
-  const maxSteps =
-    options.maxSteps !== undefined
-      ? Math.max(0, Math.floor(options.maxSteps))
-      : 10_000;
   const heuristic = options.heuristic ?? (() => 0);
 
   const gScore = new Map<TNode, number>();

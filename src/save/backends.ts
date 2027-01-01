@@ -90,6 +90,7 @@ function parseSlotEnvelope<TSnapshot>(
 
 function buildSlotMethods(
   readRaw: (key: string) => Promise<string | null>,
+  readBackup: (key: string) => Promise<string | null>,
   writeWithBackup: (key: string, data: string, createBackup?: boolean) => Promise<void>,
   removeWithBackup: (key: string, removeBackup?: boolean) => Promise<void>,
   listKeys: (prefix?: string) => Promise<readonly string[]>,
@@ -110,13 +111,12 @@ function buildSlotMethods(
     async loadSlot<TSnapshot = unknown>(
       slotId: string,
     ): Promise<SaveSlotEnvelope<TSnapshot> | null> {
-      const primary = parseSlotEnvelope<TSnapshot>(await readRaw(slotKey(slotId)));
+      const key = slotKey(slotId);
+      const primary = parseSlotEnvelope<TSnapshot>(await readRaw(key));
       if (primary !== null) {
         return primary;
       }
-      return parseSlotEnvelope<TSnapshot>(
-        await readRaw(getBackupSaveKey(slotKey(slotId))),
-      );
+      return parseSlotEnvelope<TSnapshot>(await readBackup(key));
     },
     async deleteSlot(slotId: string): Promise<void> {
       await removeWithBackup(slotKey(slotId), true);
@@ -125,7 +125,9 @@ function buildSlotMethods(
       const keys = await listKeys(SLOT_STORAGE_PREFIX);
       const metas: SaveSlotMeta[] = [];
       for (const key of keys) {
-        const env = parseSlotEnvelope(await readRaw(key));
+        const env =
+          parseSlotEnvelope(await readRaw(key)) ??
+          parseSlotEnvelope(await readBackup(key));
         if (env !== null) {
           metas.push(env.meta);
         }
@@ -138,7 +140,7 @@ function buildSlotMethods(
       if (primary !== null) {
         return true;
       }
-      const backup = await readRaw(getBackupSaveKey(key));
+      const backup = await readBackup(key);
       return backup !== null;
     },
   };
@@ -364,7 +366,7 @@ export function createMemoryBackupStore(): MemoryBackupSaveStore {
     readBackupBytes,
     writeBytesRaw,
     writeBytesWithBackup,
-    ...buildSlotMethods(readRaw, writeWithBackup, removeWithBackup, listKeys),
+    ...buildSlotMethods(readRaw, readBackup, writeWithBackup, removeWithBackup, listKeys),
     listAllKeysIncludingBackups(): readonly string[] {
       return [...entries.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     },
@@ -516,7 +518,7 @@ export function createLocalStorageSaveStore(
     ): Promise<void> {
       await writeWithBackup(key, encodeBytesAsStorageString(data), createBackup);
     },
-    ...buildSlotMethods(readRaw, writeWithBackup, removeWithBackup, listKeys),
+    ...buildSlotMethods(readRaw, readBackup, writeWithBackup, removeWithBackup, listKeys),
   };
 }
 
@@ -750,7 +752,7 @@ export function createIndexedDbSaveStore(
     readBackupBytes,
     writeBytesRaw,
     writeBytesWithBackup,
-    ...buildSlotMethods(readRaw, writeWithBackup, removeWithBackup, listKeys),
+    ...buildSlotMethods(readRaw, readBackup, writeWithBackup, removeWithBackup, listKeys),
     dispose(): void {
       if (openDb !== null) {
         openDb.close();
@@ -805,9 +807,7 @@ export function createDesktopBackupSaveStore(
     }
     if (typeof bridge.readWithMeta === 'function') {
       const meta = await bridge.readWithMeta(key);
-      if (meta.loadedFromBackup) {
-        return meta.data;
-      }
+      return meta.loadedFromBackup ? meta.data : null;
     }
     return bridge.read(getBackupSaveKey(key));
   };
@@ -865,7 +865,7 @@ export function createDesktopBackupSaveStore(
       await writeWithBackup(key, encodeBytesAsStorageString(data), createBackup);
     },
     revealStorageDir: () => bridge.revealDir(),
-    ...buildSlotMethods(readRaw, writeWithBackup, removeWithBackup, listKeys),
+    ...buildSlotMethods(readRaw, readBackup, writeWithBackup, removeWithBackup, listKeys),
   };
 }
 

@@ -42,12 +42,16 @@ export function isWindowsReservedDeviceName(stem: string): boolean {
 }
 
 /**
- * Returns `true` when `key` is a backup (`*.bak`) or temporary (`*.tmp`)
+ * Returns `true` when `key` is a backup (`*.bak`) or temporary (`*.tmp` / `*.brought-tmp.*`)
  * internal file that MUST be excluded from player-facing save slot listings.
  */
 export function isBackupOrTempKey(key: string): boolean {
   const lower = key.trim().toLowerCase();
-  return lower.endsWith('.bak') || lower.endsWith('.tmp');
+  return (
+    lower.endsWith('.bak') ||
+    lower.endsWith('.tmp') ||
+    lower.includes('.brought-tmp.')
+  );
 }
 
 /**
@@ -105,6 +109,14 @@ function extractSafeBaseSegment(raw: string): string {
   return '';
 }
 
+function neutralizeInternalSuffixes(segment: string): string {
+  let out = segment.replace(/\.brought-tmp\./gi, '_brought-tmp_');
+  while (/\.(?:bak|tmp)$/i.test(out)) {
+    out = out.replace(/\.(bak|tmp)$/i, '_$1');
+  }
+  return out;
+}
+
 function sanitizeSegmentCore(raw: string): string {
   const base = extractSafeBaseSegment(raw);
   if (base.length === 0) {
@@ -150,6 +162,10 @@ function sanitizeSegmentCore(raw: string): string {
     return '';
   }
 
+  // Neutralize internal backup/temp sidecar suffixes (`.bak`, `.tmp`, `.brought-tmp.`)
+  // so user-supplied slot names can never collide with sidecar filters or Electron's guard.
+  cleaned = neutralizeInternalSuffixes(cleaned);
+
   // Prefix Windows reserved device names (checked on stem before first '.')
   const dotIdx = cleaned.indexOf('.');
   const stem = (dotIdx >= 0 ? cleaned.slice(0, dotIdx) : cleaned).trimEnd();
@@ -160,6 +176,21 @@ function sanitizeSegmentCore(raw: string): string {
   // Enforce 224-byte UTF-8 rune-boundary cap (safe under Linux 255B NAME_MAX with .bak/.tmp)
   cleaned = truncateUtf8RuneBoundary(cleaned, MAX_SAVE_KEY_UTF8_BYTES);
   cleaned = cleaned.replace(/^[\s.]+|[\s.]+$/g, '');
+  cleaned = neutralizeInternalSuffixes(cleaned);
+
+  if (cleaned.length === 0) {
+    return '';
+  }
+
+  // Re-verify reserved Windows stem in case truncation exposed one
+  const finalDotIdx = cleaned.indexOf('.');
+  const finalStem = (
+    finalDotIdx >= 0 ? cleaned.slice(0, finalDotIdx) : cleaned
+  ).trimEnd();
+  if (isWindowsReservedDeviceName(finalStem)) {
+    cleaned = truncateUtf8RuneBoundary(`_${cleaned}`, MAX_SAVE_KEY_UTF8_BYTES);
+    cleaned = cleaned.replace(/^[\s.]+|[\s.]+$/g, '');
+  }
 
   return cleaned;
 }

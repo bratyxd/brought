@@ -470,5 +470,31 @@ describe('EconomyService integer-only guard, atomic offer rollback, idempotency 
     expect(cappedEco.getBalance('gems')).toBe(50);
     expect(cappedEco.getBalance('gold')).toBe(90);
     expect(cappedEco.getLedger()).toHaveLength(0);
+
+    // Offer with profile rewards (xp / unlocks / entitlements) fails fast with PROFILE_REQUIRED BEFORE debiting currency!
+    const profileCheckEco = new EconomyService({
+      clock,
+      currencies: [{ id: 'gold', name: 'Gold', initialBalance: 500 }],
+    });
+    for (const [idx, rewards] of [
+      { xp: 500 },
+      { unlocks: ['vip-skin'] },
+      { entitlements: ['vip-pass'] },
+    ].entries()) {
+      const res = profileCheckEco.purchaseOffer(
+        {
+          id: `vip-offer-${idx}`,
+          name: `VIP Offer ${idx}`,
+          costs: { gold: 200 },
+          rewards,
+        },
+        { txId: `buy-no-profile-${idx}` },
+      );
+      expect(res).toMatchObject({ ok: false, code: 'PROFILE_REQUIRED' });
+      expect(profileCheckEco.getBalance('gold')).toBe(500);
+      expect(profileCheckEco.getLedger()).toHaveLength(0);
+      expect(profileCheckEco.getOfferPurchaseCount(`vip-offer-${idx}`)).toBe(0);
+      expect(profileCheckEco.isDirty()).toBe(false);
+    }
   });
 });

@@ -62,10 +62,14 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
 };
 
 /**
- * Normalizes a custom protocol scheme string (lowercased, trailing `:` stripped).
+ * Normalizes a custom protocol scheme string (lowercased, trailing `:` or `://` stripped).
  */
 export function normalizeScheme(scheme: string = DEFAULT_BROUGHT_DESKTOP_CONFIG.scheme): string {
-  const cleaned = scheme.trim().toLowerCase().replace(/:+$/, '');
+  const cleaned = scheme
+    .trim()
+    .toLowerCase()
+    .replace(/:(?:\/\/)?$/, '')
+    .replace(/:+$/, '');
   if (!/^[a-z][a-z0-9+.-]*$/.test(cleaned)) {
     throw new Error(`Invalid Electron protocol scheme "${scheme}".`);
   }

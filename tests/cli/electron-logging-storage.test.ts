@@ -2,10 +2,14 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSyn
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { defineGameConfig } from '../../src/core/runtime.js';
 import {
   createElectronLogManager,
   createRotatingLineFileLogWriter,
   createUserDataStorageManager,
+  isAllowedExternalUrl,
+  loadBroughtGameConfig,
+  resolveBroughtGameConfig,
   sanitizeSingleLogLine,
 } from '../../src/electron/index.js';
 import {
@@ -35,8 +39,10 @@ afterEach(() => {
 });
 
 describe('Electron Bring-style rotating line-capped logger (src/electron/logging.ts)', () => {
-  it('sanitizes CR/LF to single lines and truncates safely at UTF-8 boundaries', () => {
-    expect(sanitizeSingleLogLine('hello\r\nworld\nline3\0')).toBe('hello world line3');
+  it('sanitizes CR/LF and Unicode line separators (U+2028/U+2029) to single lines and truncates safely at UTF-8 boundaries', () => {
+    expect(sanitizeSingleLogLine('hello\r\nworld\nline3\u2028line4\u2029line5\0')).toBe(
+      'hello world line3 line4 line5',
+    );
     const emojiLine = '🚀'.repeat(40);
     const truncated = sanitizeSingleLogLine(emojiLine, 70);
     expect(Buffer.byteLength(truncated, 'utf8')).toBeLessThanOrEqual(70);
@@ -153,6 +159,66 @@ describe('Electron Bring-style rotating line-capped logger (src/electron/logging
     await logger.dispose();
     manager.dispose();
   });
+
+  it('enforces single-owner crash.log FIFO cap via recordCrash and supports read-only crash tail when externally managed', async () => {
+    const userDataDir = makeTempDir('brought-crash-single-owner-');
+    let seq = 0;
+    const manager = createElectronLogManager(userDataDir, {
+      crashMaxLines: 5,
+      now: () => `2027-01-01T00:00:${String(++seq).padStart(2, '0')}.000Z`,
+    });
+
+    // Interleave recordCrash, readTail, and flush: single owner strictly enforces crashMaxLines=5.
+    for (let i = 1; i <= 12; i++) {
+      const written = manager.recordCrash({
+        kind: 'render-process-gone',
+        message: `crash #${i}\u2028line2`,
+        details: { seq: i },
+      });
+      expect(written).not.toBeNull();
+      if (i === 4 || i === 8) {
+        await manager.readTail('crash.log', 20);
+        await manager.flush();
+      }
+    }
+
+    const tail = await manager.readTail('crash.log', 20);
+    expect(tail).toHaveLength(5);
+    const parsed = tail.map((line) => JSON.parse(line) as { details: { seq: number } });
+    expect(parsed.map((p) => p.details.seq)).toEqual([8, 9, 10, 11, 12]);
+    manager.dispose();
+
+    // Reopening preserves the exact cap across restarts without clobbering.
+    const reopened = createElectronLogManager(userDataDir, { crashMaxLines: 5 });
+    reopened.recordCrash({ kind: 'uncaughtException', message: 'crash #13', details: { seq: 13 } });
+    const afterRestart = await reopened.readTail('crash.log', 20);
+    expect(afterRestart).toHaveLength(5);
+    expect((JSON.parse(afterRestart[4]!) as { details: { seq: number } }).details.seq).toBe(13);
+    reopened.dispose();
+
+    // When manageCrashLog: false, readTail/flush/dispose never compact or overwrite external crash.log.
+    const extDir = makeTempDir('brought-crash-external-');
+    const extLogsDir = path.join(extDir, 'logs');
+    const extCrashPath = path.join(extLogsDir, 'crash.log');
+    const extManager = createElectronLogManager(extDir, {
+      crashMaxLines: 2,
+      manageCrashLog: false,
+    });
+    await extManager.append([
+      {
+        timestampMs: 1_700_000_000_000,
+        level: 'info',
+        category: 'boot',
+        message: 'boot line',
+        formatted: '[INFO] [boot] boot line',
+      },
+    ]);
+    writeFileSync(extCrashPath, 'c1\nc2\nc3\nc4\n', 'utf8');
+    expect(await extManager.readTail('crash.log', 10)).toEqual(['c1', 'c2', 'c3', 'c4']);
+    await extManager.flush();
+    extManager.dispose();
+    expect(readFileSync(extCrashPath, 'utf8')).toBe('c1\nc2\nc3\nc4\n');
+  });
 });
 
 describe('Electron storage readWithMeta, readBackup & brought/save end-to-end recovery', () => {
@@ -213,13 +279,140 @@ describe('Electron storage readWithMeta, readBackup & brought/save end-to-end re
     }
     expect(saveSystem.getStats().totalBackupRecoveries).toBe(1);
 
-    // Also verify SaveStorageService.saveSlot/loadSlot works directly against Electron's path jail (`slots/`).
+    // Also verify SaveStorageService.saveSlot/loadSlot/hasSlot works directly against Electron's path jail (`slots/`).
+    expect(await desktopStore.hasSlot('does-not-exist')).toBe(false);
+    expect(await desktopStore.loadSlot('does-not-exist')).toBeNull();
+
     await desktopStore.saveSlot('quicksave', {
       formatVersion: 1,
       meta: { slotId: 'quicksave', savedAt: '2027-01-01T00:00:00.000Z' },
       snapshot: { stage: 3 },
     });
+    await desktopStore.saveSlot('quicksave', {
+      formatVersion: 1,
+      meta: { slotId: 'quicksave', savedAt: '2027-01-01T00:01:00.000Z' },
+      snapshot: { stage: 4 },
+    });
+    expect(await desktopStore.hasSlot('quicksave')).toBe(true);
     const quick = await desktopStore.loadSlot<{ stage: number }>('quicksave');
-    expect(quick?.snapshot.stage).toBe(3);
+    expect(quick?.snapshot.stage).toBe(4);
+
+    // Corrupt primary slot file on disk -> desktopStore.loadSlot recovers from Electron's native `.bak` without throwing!
+    const quickPrimaryPath = path.join(storageRoot, 'slots', 'quicksave');
+    writeFileSync(quickPrimaryPath, '{CORRUPT_SLOT_JSON', 'utf8');
+    const recoveredQuick = await desktopStore.loadSlot<{ stage: number }>('quicksave');
+    expect(recoveredQuick?.snapshot.stage).toBe(3);
+
+    // Delete primary slot file -> desktopStore.hasSlot still sees native `.bak` without throwing!
+    unlinkSync(quickPrimaryPath);
+    expect(await desktopStore.hasSlot('quicksave')).toBe(true);
+    expect((await desktopStore.loadSlot<{ stage: number }>('quicksave'))?.snapshot.stage).toBe(3);
+  });
+
+  it('round-trips non-ASCII, space-containing, and .bak/.tmp/.brought-tmp keys end-to-end on Electron storage', async () => {
+    const storageRoot = makeTempDir('brought-save-electron-unicode-');
+    const storageManager = createUserDataStorageManager(storageRoot);
+    const desktopStore = createDesktopBackupSaveStore(storageManager);
+    const saveSystem = createUnifiedSaveSystem({ store: desktopStore });
+
+    const trickyKeys = [
+      '日本語_slot',
+      'café',
+      'my slot 1',
+      'my.bak',
+      'notes.tmp',
+      'foo.brought-tmp.1',
+    ];
+
+    for (let i = 0; i < trickyKeys.length; i++) {
+      const key = trickyKeys[i]!;
+      const wrote = await saveSystem.saveEnvelope(key, { index: i, label: key });
+      expect(wrote.ok, `saveEnvelope failed for ${key}`).toBe(true);
+      expect(await saveSystem.hasSlot(key)).toBe(true);
+
+      const loaded = await saveSystem.loadEnvelope<{ index: number; label: string }>(key);
+      expect(loaded.ok, `loadEnvelope failed for ${key}`).toBe(true);
+      if (loaded.ok) {
+        expect(loaded.data.snapshot).toEqual({ index: i, label: key });
+      }
+    }
+
+    const listedSlots = await saveSystem.listSlots();
+    expect(listedSlots).toHaveLength(trickyKeys.length);
+
+    // Also verify SaveStorageService slot methods with tricky keys.
+    for (const key of trickyKeys) {
+      await desktopStore.saveSlot(key, {
+        formatVersion: 1,
+        meta: { slotId: key, savedAt: '2027-01-01T00:00:00.000Z' },
+        snapshot: { key },
+      });
+      expect(await desktopStore.hasSlot(key)).toBe(true);
+      expect((await desktopStore.loadSlot<{ key: string }>(key))?.snapshot.key).toBe(key);
+    }
+  });
+
+  it('preserves logging/save/liveops, scheme://, and tuio/hub identically across core and electron config resolvers and tightens mailto validation', () => {
+    const fullConfig = {
+      id: 'ops-game',
+      name: 'Ops Game',
+      desktop: {
+        scheme: 'MyGame://',
+        tuio: { enabled: true, udpPort: 4444 },
+        hub: { enabled: true, allowedChannels: ['launch', 'quit'] },
+      },
+      logging: {
+        level: 'debug' as const,
+        maxEntries: 5000,
+        maxFileLines: 20000,
+        crashLogMaxLines: 1500,
+        redact: true,
+      },
+      save: {
+        namespace: 'ops-custom',
+        defaultCompression: 'deflate' as const,
+        maxUncompressedBytes: 8 * 1024 * 1024,
+        backupOnWrite: true,
+      },
+      liveops: {
+        enabled: true,
+        storageKey: 'custom-liveops-slot',
+        syncIntervalMs: 30_000,
+      },
+    };
+
+    const coreResolved = defineGameConfig(fullConfig);
+    const electronResolved = resolveBroughtGameConfig(fullConfig);
+    expect(electronResolved).toEqual(coreResolved);
+    expect(electronResolved.desktop.scheme).toBe('mygame');
+    expect(electronResolved.desktop.tuio).toEqual({
+      enabled: true,
+      udpPort: 4444,
+      udpHost: '0.0.0.0',
+    });
+    expect(electronResolved.desktop.hub).toEqual({
+      enabled: true,
+      allowedChannels: ['launch', 'quit'],
+    });
+    expect(electronResolved.logging).toEqual(fullConfig.logging);
+    expect(electronResolved.save).toEqual(fullConfig.save);
+    expect(electronResolved.liveops).toEqual(fullConfig.liveops);
+
+    // Also verify loadBroughtGameConfig reads and preserves logging/save/liveops from disk.
+    const cfgDir = makeTempDir('brought-cfg-ops-');
+    writeFileSync(path.join(cfgDir, 'brought.config.json'), JSON.stringify(fullConfig), 'utf8');
+    const loadedFromDisk = loadBroughtGameConfig(cfgDir);
+    expect(loadedFromDisk.logging).toEqual(fullConfig.logging);
+    expect(loadedFromDisk.save).toEqual(fullConfig.save);
+    expect(loadedFromDisk.liveops).toEqual(fullConfig.liveops);
+    expect(loadedFromDisk.desktop.scheme).toBe('mygame');
+
+    // Tightened mailto: URL validation rejects malformed recipients.
+    expect(isAllowedExternalUrl('mailto:support@example.com')).toBe(true);
+    expect(isAllowedExternalUrl('mailto:a@b.c@d.e')).toBe(false);
+    expect(isAllowedExternalUrl('mailto:a@.com')).toBe(false);
+    expect(isAllowedExternalUrl('mailto:a@b.')).toBe(false);
+    expect(isAllowedExternalUrl('mailto:a@b..c')).toBe(false);
+    expect(isAllowedExternalUrl('mailto:a@-bad.com')).toBe(false);
   });
 });

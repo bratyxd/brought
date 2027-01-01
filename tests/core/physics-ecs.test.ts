@@ -16,6 +16,9 @@ import {
   createBroughtClock,
   createTransform2DFragment,
   createTransform3DFragment,
+  quatAngleBetween,
+  quatFromAxisAngle,
+  quatFromEulerY,
   type Transform2DData,
   type Transform3DData,
 } from '../../src/core/index';
@@ -1641,5 +1644,285 @@ describe('brought/physics2d & brought/physics3d — Rapier <-> ECS integration',
     } finally {
       service.dispose();
     }
+  });
+
+  it('matches standalone rotated Collider2D & Collider3D offset/rotation 1:1 with fixed RigidBody colliders', () => {
+    // 2D parity: transform rotated π/2 at (10, -4) with local offset (2, 1) and rotationOffset 0.25
+    const Root2D = Schema.defineRoot('Standalone2D');
+    const t2d = createTransform2DFragment('Standalone2D');
+    const phys2 = createPhysics2DFragment(Root2D, 'Standalone2D');
+    const Game2D = Schema.bind(t2d, phys2, Root2D);
+    const Svc2D = Descriptor.Service<PhysicsWorld2DService>()(
+      'Standalone2D/Physics',
+    );
+    const sync2D = createPhysics2DSyncSystems(Game2D, {
+      physics: Svc2D,
+      transform: t2d.Transform,
+      fragment: phys2,
+    });
+
+    const transform2: Transform2DData = {
+      x: 10,
+      y: -4,
+      rotation: Math.PI / 2,
+      scaleX: 1,
+      scaleY: 1,
+    };
+    const collider2 = {
+      shape: { kind: 'cuboid' as const, hx: 0.5, hy: 0.25 },
+      offset: { x: 2, y: 1 },
+      rotationOffset: 0.25,
+    };
+
+    const Spawn2 = Game2D.System(
+      'Standalone2D/Spawn',
+      {
+        commands: Command.allow(
+          Command.spawns(t2d.Transform, phys2.RigidBody, phys2.Collider),
+        ),
+      },
+      ({ commands }) => {
+        // Entity 1: with fixed RigidBody2D
+        commands.spawn(
+          Game2D.Command.spawn(
+            [t2d.Transform, transform2],
+            [phys2.RigidBody, { type: 'fixed' }],
+            [phys2.Collider, collider2],
+          ),
+        );
+        // Entity 2: standalone Collider2D (no RigidBody2D)
+        commands.spawn(
+          Game2D.Command.spawn(
+            [t2d.Transform, transform2],
+            [phys2.Collider, collider2],
+          ),
+        );
+      },
+    );
+
+    const svc2 = createPhysicsWorld2DService({ gravity: { x: 0, y: 0 } });
+    try {
+      const made2 = Game2D.Runtime.make({
+        services: Game2D.Runtime.services(Game2D.Runtime.service(Svc2D, svc2)),
+      });
+      expect(made2.ok).toBe(true);
+      if (!made2.ok) return;
+      expect(
+        made2.value.tick(
+          Game2D.Schedule(
+            Spawn2,
+            Game2D.Schedule.applyDeferred(),
+            sync2D.schedule,
+          ),
+        ).ok,
+      ).toBe(true);
+
+      const attachedCol2 = svc2.getColliderForEntity(1)!;
+      const standaloneCol2 = svc2.getColliderForEntity(2)!;
+      expect(attachedCol2).not.toBeNull();
+      expect(standaloneCol2).not.toBeNull();
+      // Local offset (2, 1) rotated +90° -> (-1, 2) => world (9, -2)
+      expect(standaloneCol2.translation().x).toBeCloseTo(
+        attachedCol2.translation().x,
+        5,
+      );
+      expect(standaloneCol2.translation().y).toBeCloseTo(
+        attachedCol2.translation().y,
+        5,
+      );
+      expect(standaloneCol2.translation().x).toBeCloseTo(9, 5);
+      expect(standaloneCol2.translation().y).toBeCloseTo(-2, 5);
+      expect(standaloneCol2.rotation()).toBeCloseTo(attachedCol2.rotation(), 5);
+    } finally {
+      svc2.dispose();
+    }
+
+    // 3D parity: transform rotated +90° Y at (10, 2, -5) with offset (0, 1, 3) and rotationOffset
+    const Root3D = Schema.defineRoot('Standalone3D');
+    const t3d = createTransform3DFragment('Standalone3D');
+    const phys3 = createPhysics3DFragment(Root3D, 'Standalone3D');
+    const Game3D = Schema.bind(t3d, phys3, Root3D);
+    const Svc3D = Descriptor.Service<PhysicsWorld3DService>()(
+      'Standalone3D/Physics',
+    );
+    const sync3D = createPhysics3DSyncSystems(Game3D, {
+      physics: Svc3D,
+      transform: t3d.Transform,
+      fragment: phys3,
+    });
+
+    const transform3: Transform3DData = {
+      position: { x: 10, y: 2, z: -5 },
+      rotation: quatFromEulerY(Math.PI / 2),
+      scale: { x: 1, y: 1, z: 1 },
+    };
+    const collider3 = {
+      shape: { kind: 'cuboid' as const, hx: 0.5, hy: 0.5, hz: 0.5 },
+      offset: { x: 0, y: 1, z: 3 },
+      rotationOffset: quatFromAxisAngle({ x: 1, y: 0, z: 0 }, 0.4),
+    };
+
+    const Spawn3 = Game3D.System(
+      'Standalone3D/Spawn',
+      {
+        commands: Command.allow(
+          Command.spawns(t3d.Transform, phys3.RigidBody, phys3.Collider),
+        ),
+      },
+      ({ commands }) => {
+        // Entity 1: with fixed RigidBody3D
+        commands.spawn(
+          Game3D.Command.spawn(
+            [t3d.Transform, transform3],
+            [phys3.RigidBody, { type: 'fixed' }],
+            [phys3.Collider, collider3],
+          ),
+        );
+        // Entity 2: standalone Collider3D (no RigidBody3D)
+        commands.spawn(
+          Game3D.Command.spawn(
+            [t3d.Transform, transform3],
+            [phys3.Collider, collider3],
+          ),
+        );
+      },
+    );
+
+    const svc3 = createPhysicsWorld3DService({
+      gravity: { x: 0, y: 0, z: 0 },
+    });
+    try {
+      const made3 = Game3D.Runtime.make({
+        services: Game3D.Runtime.services(Game3D.Runtime.service(Svc3D, svc3)),
+      });
+      expect(made3.ok).toBe(true);
+      if (!made3.ok) return;
+      expect(
+        made3.value.tick(
+          Game3D.Schedule(
+            Spawn3,
+            Game3D.Schedule.applyDeferred(),
+            sync3D.schedule,
+          ),
+        ).ok,
+      ).toBe(true);
+
+      const attachedCol3 = svc3.getColliderForEntity(1)!;
+      const standaloneCol3 = svc3.getColliderForEntity(2)!;
+      expect(attachedCol3).not.toBeNull();
+      expect(standaloneCol3).not.toBeNull();
+      // Offset (0, 1, 3) rotated +90° Y -> (3, 1, 0) => world (13, 3, -5)
+      expect(standaloneCol3.translation().x).toBeCloseTo(
+        attachedCol3.translation().x,
+        5,
+      );
+      expect(standaloneCol3.translation().y).toBeCloseTo(
+        attachedCol3.translation().y,
+        5,
+      );
+      expect(standaloneCol3.translation().z).toBeCloseTo(
+        attachedCol3.translation().z,
+        5,
+      );
+      expect(standaloneCol3.translation().x).toBeCloseTo(13, 5);
+      expect(standaloneCol3.translation().y).toBeCloseTo(3, 5);
+      expect(standaloneCol3.translation().z).toBeCloseTo(-5, 5);
+      expect(
+        quatAngleBetween(standaloneCol3.rotation(), attachedCol3.rotation()),
+      ).toBeLessThan(1e-5);
+    } finally {
+      svc3.dispose();
+    }
+  });
+
+  it('preserves initial CollisionStarted events when syncBroadPhase(eventQueue) is called with eventQueue (2D & 3D)', async () => {
+    const r2d = await initPhysics2D();
+    const r3d = await initPhysics3D();
+
+    // 2D: without eventQueue -> suppresses initial overlap event; with eventQueue -> preserves it!
+    const run2D = (passQueue: boolean): number => {
+      const svc = createPhysicsWorld2DService({ gravity: { x: 0, y: 0 } });
+      try {
+        const floor = svc.world.createRigidBody(
+          r2d.RigidBodyDesc.fixed().setTranslation(0, 0),
+        );
+        svc.world.createCollider(
+          r2d.ColliderDesc.cuboid(5, 0.5).setActiveEvents(
+            r2d.ActiveEvents.COLLISION_EVENTS,
+          ),
+          floor,
+        );
+        const ball = svc.world.createRigidBody(
+          r2d.RigidBodyDesc.dynamic().setTranslation(0, 0.2),
+        );
+        svc.world.createCollider(
+          r2d.ColliderDesc.ball(0.5).setActiveEvents(
+            r2d.ActiveEvents.COLLISION_EVENTS,
+          ),
+          ball,
+        );
+
+        if (passQueue) {
+          svc.syncBroadPhase(svc.eventQueue);
+        } else {
+          svc.syncBroadPhase();
+          svc.world.step(svc.eventQueue);
+        }
+
+        let started = 0;
+        svc.eventQueue.drainCollisionEvents((_h1, _h2, isStarted) => {
+          if (isStarted) started += 1;
+        });
+        return started;
+      } finally {
+        svc.dispose();
+      }
+    };
+    expect(run2D(false)).toBe(0);
+    expect(run2D(true)).toBe(1);
+
+    // 3D: same contract
+    const run3D = (passQueue: boolean): number => {
+      const svc = createPhysicsWorld3DService({
+        gravity: { x: 0, y: 0, z: 0 },
+      });
+      try {
+        const floor = svc.world.createRigidBody(
+          r3d.RigidBodyDesc.fixed().setTranslation(0, 0, 0),
+        );
+        svc.world.createCollider(
+          r3d.ColliderDesc.cuboid(5, 0.5, 5).setActiveEvents(
+            r3d.ActiveEvents.COLLISION_EVENTS,
+          ),
+          floor,
+        );
+        const ball = svc.world.createRigidBody(
+          r3d.RigidBodyDesc.dynamic().setTranslation(0, 0.2, 0),
+        );
+        svc.world.createCollider(
+          r3d.ColliderDesc.ball(0.5).setActiveEvents(
+            r3d.ActiveEvents.COLLISION_EVENTS,
+          ),
+          ball,
+        );
+
+        if (passQueue) {
+          svc.syncBroadPhase(svc.eventQueue);
+        } else {
+          svc.syncBroadPhase();
+          svc.world.step(svc.eventQueue);
+        }
+
+        let started = 0;
+        svc.eventQueue.drainCollisionEvents((_h1, _h2, isStarted) => {
+          if (isStarted) started += 1;
+        });
+        return started;
+      } finally {
+        svc.dispose();
+      }
+    };
+    expect(run3D(false)).toBe(0);
+    expect(run3D(true)).toBe(1);
   });
 });

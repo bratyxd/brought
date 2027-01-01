@@ -1024,7 +1024,14 @@ function checkBroughtConfig(projectDir: string): DoctorCheckResult {
       }
       const scheme = parsed.desktop.scheme;
       if (scheme !== undefined) {
-        const cleaned = typeof scheme === 'string' ? scheme.trim().toLowerCase().replace(/:+$/, '') : '';
+        const cleaned =
+          typeof scheme === 'string'
+            ? scheme
+                .trim()
+                .toLowerCase()
+                .replace(/:(?:\/\/)?$/, '')
+                .replace(/:+$/, '')
+            : '';
         if (!/^[a-z][a-z0-9+.-]*$/.test(cleaned)) {
           errors.push(`invalid desktop.scheme ${JSON.stringify(scheme)}`);
         }
@@ -1042,10 +1049,18 @@ function checkBroughtConfig(projectDir: string): DoctorCheckResult {
       ) {
         errors.push(`invalid logging.level ${JSON.stringify(parsed.logging.level)}`);
       }
-      for (const intKey of ['maxEntries', 'maxFileLines', 'crashLogMaxLines'] as const) {
+      if (
+        parsed.logging.maxEntries !== undefined &&
+        (typeof parsed.logging.maxEntries !== 'number' ||
+          !Number.isSafeInteger(parsed.logging.maxEntries) ||
+          parsed.logging.maxEntries < 1)
+      ) {
+        errors.push('"logging.maxEntries" must be an integer >= 1');
+      }
+      for (const intKey of ['maxFileLines', 'crashLogMaxLines'] as const) {
         const v = parsed.logging[intKey];
-        if (v !== undefined && (typeof v !== 'number' || !Number.isSafeInteger(v) || v <= 0)) {
-          errors.push(`"logging.${intKey}" must be a positive integer`);
+        if (v !== undefined && (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 100)) {
+          errors.push(`"logging.${intKey}" must be an integer >= 100`);
         }
       }
     }

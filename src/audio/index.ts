@@ -221,8 +221,8 @@ export function createProceduralSfx(
     options.audioContext !== undefined
       ? options.audioContext
       : () =>
-          !sound.useLegacy && sound.supported
-            ? sound.context?.audioContext
+          sound.context != null && !sound.useLegacy && sound.supported
+            ? sound.context.audioContext
             : null;
 
   const sharedOutput =
@@ -230,9 +230,9 @@ export function createProceduralSfx(
       ? options.outputNode
       : options.audioContext === undefined
         ? (channel: Parameters<NonNullable<Exclude<ProceduralSfxOptions['outputNode'], AudioNode>>>[0]) =>
-            !sound.useLegacy && sound.supported
+            sound.context != null && !sound.useLegacy && sound.supported
               ? (sound.channel(channel).destination ??
-                sound.context?.audioContext?.destination ??
+                sound.context.audioContext?.destination ??
                 null)
               : null
         : undefined;

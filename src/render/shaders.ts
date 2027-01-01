@@ -120,13 +120,17 @@ export function createDualFilter(options: DualFilterOptions): Filter {
     'wgslFragment',
   );
 
-  const glVertex = options.glVertex ?? defaultFilterVert;
+  const glVertex =
+    options.glVertex !== undefined
+      ? assertNonEmptyShader(options.glVertex, 'glVertex')
+      : defaultFilterVert;
   const vertexEntry = options.wgslVertexEntryPoint ?? 'mainVertex';
   const fragmentEntry = options.wgslFragmentEntryPoint ?? 'mainFragment';
 
   let wgslSource: string;
   if (options.wgslVertex !== undefined) {
-    wgslSource = `${options.wgslVertex}\n${wgslFragment}`;
+    const wgslVertex = assertNonEmptyShader(options.wgslVertex, 'wgslVertex');
+    wgslSource = `${wgslVertex}\n${wgslFragment}`;
   } else if (/@vertex\b/.test(wgslFragment)) {
     wgslSource = wgslFragment;
   } else {
@@ -675,7 +679,12 @@ export const DEFAULT_QUALITY_TIER_PROFILES: Readonly<
 });
 
 export interface QualityTierPasses {
-  readonly ssao?: (Pick<SsaoEffect, 'enabled'> & { readonly sceneNormals?: boolean }) | null;
+  readonly ssao?:
+    | (Pick<SsaoEffect, 'enabled'> & {
+        readonly sceneNormals?: boolean;
+        readonly requiredOutputs?: readonly { readonly name?: string }[];
+      })
+    | null;
   readonly bloom?: Pick<BloomEffect, 'enabled'> | null;
   readonly dof?: Pick<DepthOfFieldEffect, 'enabled'> | null;
   readonly fxaa?: Pick<FxaaEffect, 'enabled'> | null;
@@ -785,11 +794,20 @@ export function createQualityTierController(
       passes.bloom.enabled = profile.enableBloom;
     }
 
+    const ssaoUsesSceneNormals =
+      passes.ssao != null &&
+      (passes.ssao.sceneNormals === true ||
+        Boolean(
+          passes.ssao.requiredOutputs?.some(
+            (output) => output?.name === 'normal',
+          ),
+        ));
+
     const webglSceneNormalsConflict =
       backend === 'webgl' &&
       passes.ssao != null &&
       passes.ssao.enabled &&
-      passes.ssao.sceneNormals === true;
+      ssaoUsesSceneNormals;
 
     let webglSceneNormalsFallbackFxaa = false;
     if (passes.fxaa != null) {

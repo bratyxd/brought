@@ -36,6 +36,7 @@ export type EconomyErrorCode =
   | 'INVALID_OFFER'
   | 'PURCHASE_LIMIT_REACHED'
   | 'INVENTORY_REQUIRED'
+  | 'PROFILE_REQUIRED'
   | 'ITEM_LIMIT_EXCEEDED'
   | 'INVENTORY_FULL'
   | 'UNKNOWN_ITEM'
@@ -440,6 +441,18 @@ export class EconomyService {
         ok: false,
         code: 'INVENTORY_REQUIRED',
         message: `Offer "${offer.id}" grants items and requires an InventoryService.`,
+      };
+    }
+
+    const hasProfileRewards =
+      (offer.rewards.xp !== undefined && offer.rewards.xp > 0) ||
+      (offer.rewards.unlocks?.length ?? 0) > 0 ||
+      (offer.rewards.entitlements?.length ?? 0) > 0;
+    if (hasProfileRewards && options.profile === undefined) {
+      return {
+        ok: false,
+        code: 'PROFILE_REQUIRED',
+        message: `Offer "${offer.id}" grants XP, unlocks, or entitlements and requires a ProfileService.`,
       };
     }
 

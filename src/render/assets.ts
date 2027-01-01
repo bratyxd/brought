@@ -149,6 +149,49 @@ interface PrepareCapableRenderer {
   };
 }
 
+interface AssetsApiRefCounts {
+  readonly keys: Map<string, number>;
+  readonly bundles: Map<string, number>;
+}
+
+const assetsApiRefCounts = new WeakMap<PixiAssetsApiLike, AssetsApiRefCounts>();
+const audioServiceRefCounts = new WeakMap<AudioService, Map<string, number>>();
+
+function getAssetsApiRefCounts(api: PixiAssetsApiLike): AssetsApiRefCounts {
+  let entry = assetsApiRefCounts.get(api);
+  if (entry === undefined) {
+    entry = {
+      keys: new Map<string, number>(),
+      bundles: new Map<string, number>(),
+    };
+    assetsApiRefCounts.set(api, entry);
+  }
+  return entry;
+}
+
+function getAudioServiceRefCounts(audio: AudioService): Map<string, number> {
+  let entry = audioServiceRefCounts.get(audio);
+  if (entry === undefined) {
+    entry = new Map<string, number>();
+    audioServiceRefCounts.set(audio, entry);
+  }
+  return entry;
+}
+
+function retainRefCount(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
+}
+
+function releaseRefCount(map: Map<string, number>, key: string): boolean {
+  const current = map.get(key) ?? 0;
+  if (current <= 1) {
+    map.delete(key);
+    return true;
+  }
+  map.set(key, current - 1);
+  return false;
+}
+
 function prewarmAssetBvh(asset: unknown): void {
   if (typeof asset !== 'object' || asset === null) {
     return;
@@ -194,7 +237,9 @@ function prewarmAssetBvh(asset: unknown): void {
 export function createAssetScope(options: AssetScopeOptions = {}): AssetScope {
   const assetsApi: PixiAssetsApiLike =
     options.assetsApi ?? (Assets as unknown as PixiAssetsApiLike);
+  const refCounts = getAssetsApiRefCounts(assetsApi);
   const audio = options.audio ?? null;
+  const audioRefCounts = audio !== null ? getAudioServiceRefCounts(audio) : null;
   const renderer = options.renderer as unknown as PrepareCapableRenderer | null;
   const defaultPrepare = options.prepareOnLoad ?? false;
   const defaultBuildBvh = options.buildBvhOnLoad ?? false;
@@ -222,6 +267,9 @@ export function createAssetScope(options: AssetScopeOptions = {}): AssetScope {
         );
       }
       await audio.load(entry.alias, entry.src);
+      if (!audioKeys.has(entry.alias) && audioRefCounts !== null) {
+        retainRefCount(audioRefCounts, entry.alias);
+      }
       audioKeys.add(entry.alias);
       loadedValues.set(entry.alias, true);
       return true;
@@ -278,6 +326,9 @@ export function createAssetScope(options: AssetScopeOptions = {}): AssetScope {
       await renderer.prepare.upload(result);
     }
 
+    if (!pixiKeys.has(entry.alias)) {
+      retainRefCount(refCounts.keys, entry.alias);
+    }
     pixiKeys.add(entry.alias);
     loadedValues.set(entry.alias, result);
     return result;
@@ -394,6 +445,9 @@ export function createAssetScope(options: AssetScopeOptions = {}): AssetScope {
         }
       }
 
+      if (!bundleKeys.has(bundleId)) {
+        retainRefCount(refCounts.bundles, bundleId);
+      }
       bundleKeys.add(bundleId);
       bundleMemberKeys.set(bundleId, memberAliases);
 
@@ -449,11 +503,18 @@ export function createAssetScope(options: AssetScopeOptions = {}): AssetScope {
       if (pixiKeys.has(alias)) {
         pixiKeys.delete(alias);
         loadedValues.delete(alias);
-        await assetsApi.unload(alias);
+        if (releaseRefCount(refCounts.keys, alias)) {
+          await assetsApi.unload(alias);
+        }
       } else if (audioKeys.has(alias)) {
         audioKeys.delete(alias);
         loadedValues.delete(alias);
-        audio?.unload(alias);
+        if (
+          audio !== null &&
+          (audioRefCounts === null || releaseRefCount(audioRefCounts, alias))
+        ) {
+          audio.unload(alias);
+        }
       }
     },
     async unloadBundle(bundleId: string): Promise<void> {
@@ -465,10 +526,15 @@ export function createAssetScope(options: AssetScopeOptions = {}): AssetScope {
       bundleMemberKeys.delete(bundleId);
       if (members !== undefined) {
         for (const alias of members) {
-          loadedValues.delete(alias);
+          if (!pixiKeys.has(alias)) {
+            loadedValues.delete(alias);
+          }
         }
       }
-      if (typeof assetsApi.unloadBundle === 'function') {
+      if (
+        releaseRefCount(refCounts.bundles, bundleId) &&
+        typeof assetsApi.unloadBundle === 'function'
+      ) {
         await assetsApi.unloadBundle(bundleId);
       }
     },
@@ -487,15 +553,27 @@ export function createAssetScope(options: AssetScopeOptions = {}): AssetScope {
       audioKeys.clear();
       loadedValues.clear();
 
-      if (pixiList.length > 0) {
-        await assetsApi.unload(pixiList);
+      const pixiToUnload = pixiList.filter((alias) =>
+        releaseRefCount(refCounts.keys, alias),
+      );
+      const bundlesToUnload = bundleList.filter((bundleId) =>
+        releaseRefCount(refCounts.bundles, bundleId),
+      );
+
+      if (pixiToUnload.length > 0) {
+        await assetsApi.unload(pixiToUnload);
       }
-      if (bundleList.length > 0 && typeof assetsApi.unloadBundle === 'function') {
-        await assetsApi.unloadBundle(bundleList);
+      if (
+        bundlesToUnload.length > 0 &&
+        typeof assetsApi.unloadBundle === 'function'
+      ) {
+        await assetsApi.unloadBundle(bundlesToUnload);
       }
       if (audio !== null) {
         for (const alias of audioList) {
-          audio.unload(alias);
+          if (audioRefCounts === null || releaseRefCount(audioRefCounts, alias)) {
+            audio.unload(alias);
+          }
         }
       }
     },
@@ -870,31 +948,6 @@ interface AttachedBoneSocket {
   readonly offset?: BoneSocketOffset;
 }
 
-function quatMultiply(a: QuatLike, b: QuatLike): QuatLike {
-  return {
-    x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-    y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-    z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
-    w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
-  };
-}
-
-function quatRotateVec(q: QuatLike, v: Vec3Like): Vec3Like {
-  const qx = q.x;
-  const qy = q.y;
-  const qz = q.z;
-  const qw = q.w;
-  const ix = qw * v.x + qy * v.z - qz * v.y;
-  const iy = qw * v.y + qz * v.x - qx * v.z;
-  const iz = qw * v.z + qx * v.y - qy * v.x;
-  const iw = -qx * v.x - qy * v.y - qz * v.z;
-  return {
-    x: ix * qw + iw * -qx + iy * -qz - iz * -qy,
-    y: iy * qw + iw * -qy + iz * -qx - ix * -qz,
-    z: iz * qw + iw * -qz + ix * -qy - iy * -qx,
-  };
-}
-
 function normalizeQuat(q: QuatLike): QuatLike {
   const lenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
   if (!(lenSq > 1e-12)) {
@@ -904,10 +957,54 @@ function normalizeQuat(q: QuatLike): QuatLike {
   return { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv };
 }
 
-function computeBoneModelTRS(
+interface BindShapeInverseHolder {
+  readonly _bindShapeInverse?: Float32Array | readonly number[];
+}
+
+function loadBindShapeInverse(
+  bindShapeInv: Float32Array | readonly number[] | undefined,
+  out: Matrix4,
+): void {
+  if (bindShapeInv === undefined || bindShapeInv.length < 12) {
+    out.identity();
+    return;
+  }
+  const e = out.elements;
+  if (bindShapeInv.length >= 16) {
+    for (let i = 0; i < 16; i++) {
+      e[i] = bindShapeInv[i] ?? (i % 5 === 0 ? 1 : 0);
+    }
+    return;
+  }
+  // `@pixi/3d` stores `_bindShapeInverse` as 12 column-major floats (4x3 affine matrix).
+  e[0] = bindShapeInv[0] ?? 1;
+  e[1] = bindShapeInv[1] ?? 0;
+  e[2] = bindShapeInv[2] ?? 0;
+  e[3] = 0;
+  e[4] = bindShapeInv[3] ?? 0;
+  e[5] = bindShapeInv[4] ?? 1;
+  e[6] = bindShapeInv[5] ?? 0;
+  e[7] = 0;
+  e[8] = bindShapeInv[6] ?? 0;
+  e[9] = bindShapeInv[7] ?? 0;
+  e[10] = bindShapeInv[8] ?? 1;
+  e[11] = 0;
+  e[12] = bindShapeInv[9] ?? 0;
+  e[13] = bindShapeInv[10] ?? 0;
+  e[14] = bindShapeInv[11] ?? 0;
+  e[15] = 1;
+}
+
+function computeBoneModelMatrix(
   skeleton: Skeleton,
   boneIndex: number,
-): { position: Vec3Like; rotation: QuatLike; scale: Vec3Like } {
+  outMatrix: Matrix4,
+  scratchLocal: Matrix4,
+  scratchTemp: Matrix4,
+  scratchPos: Vector3,
+  scratchRot: Quaternion,
+  scratchScale: Vector3,
+): void {
   const chain: number[] = [];
   let cursor = boneIndex;
   let guard = 0;
@@ -917,116 +1014,36 @@ function computeBoneModelTRS(
     guard += 1;
   }
 
-  let pos: Vec3Like = { x: 0, y: 0, z: 0 };
-  let rot: QuatLike = { x: 0, y: 0, z: 0, w: 1 };
-  let scale: Vec3Like = { x: 1, y: 1, z: 1 };
+  const bindShapeInv = (skeleton as unknown as BindShapeInverseHolder)._bindShapeInverse;
+  loadBindShapeInverse(bindShapeInv, outMatrix);
 
   for (let c = chain.length - 1; c >= 0; c--) {
     const idx = chain[c]!;
     const p = idx * 3;
     const r = idx * 4;
 
-    const lPos: Vec3Like = {
-      x: skeleton.localPosition[p] ?? 0,
-      y: skeleton.localPosition[p + 1] ?? 0,
-      z: skeleton.localPosition[p + 2] ?? 0,
-    };
-    const lRot: QuatLike = normalizeQuat({
+    scratchPos.set(
+      skeleton.localPosition[p] ?? 0,
+      skeleton.localPosition[p + 1] ?? 0,
+      skeleton.localPosition[p + 2] ?? 0,
+    );
+    const lRot = normalizeQuat({
       x: skeleton.localRotation[r] ?? 0,
       y: skeleton.localRotation[r + 1] ?? 0,
       z: skeleton.localRotation[r + 2] ?? 0,
       w: skeleton.localRotation[r + 3] ?? 1,
     });
-    const lScale: Vec3Like = {
-      x: skeleton.localScale[p] ?? 1,
-      y: skeleton.localScale[p + 1] ?? 1,
-      z: skeleton.localScale[p + 2] ?? 1,
-    };
+    scratchRot.set(lRot.x, lRot.y, lRot.z, lRot.w);
+    scratchScale.set(
+      skeleton.localScale[p] ?? 1,
+      skeleton.localScale[p + 1] ?? 1,
+      skeleton.localScale[p + 2] ?? 1,
+    );
 
-    const scaledLocal: Vec3Like = {
-      x: lPos.x * scale.x,
-      y: lPos.y * scale.y,
-      z: lPos.z * scale.z,
-    };
-    const rotatedLocal = quatRotateVec(rot, scaledLocal);
-    pos = {
-      x: pos.x + rotatedLocal.x,
-      y: pos.y + rotatedLocal.y,
-      z: pos.z + rotatedLocal.z,
-    };
-    rot = normalizeQuat(quatMultiply(rot, lRot));
-    scale = {
-      x: scale.x * lScale.x,
-      y: scale.y * lScale.y,
-      z: scale.z * lScale.z,
-    };
+    scratchLocal.compose(scratchPos, scratchRot, scratchScale);
+    scratchTemp.multiplyMatrices(outMatrix, scratchLocal);
+    outMatrix.copyFrom(scratchTemp);
   }
-
-  return { position: pos, rotation: rot, scale };
-}
-
-function decomposeMatrix4TRS(
-  matrix: Matrix4,
-  outPos: Vector3,
-  outRot: Quaternion,
-  outScale: Vector3,
-): void {
-  const e = matrix.elements;
-  outPos.set(e[12]!, e[13]!, e[14]!);
-
-  const sx = Math.hypot(e[0]!, e[1]!, e[2]!);
-  const sy = Math.hypot(e[4]!, e[5]!, e[6]!);
-  const sz = Math.hypot(e[8]!, e[9]!, e[10]!);
-  outScale.set(sx || 1, sy || 1, sz || 1);
-
-  const invSx = sx > 1e-8 ? 1 / sx : 0;
-  const invSy = sy > 1e-8 ? 1 / sy : 0;
-  const invSz = sz > 1e-8 ? 1 / sz : 0;
-
-  const m00 = e[0]! * invSx;
-  const m10 = e[1]! * invSx;
-  const m20 = e[2]! * invSx;
-  const m01 = e[4]! * invSy;
-  const m11 = e[5]! * invSy;
-  const m21 = e[6]! * invSy;
-  const m02 = e[8]! * invSz;
-  const m12 = e[9]! * invSz;
-  const m22 = e[10]! * invSz;
-
-  const trace = m00 + m11 + m22;
-  let qx: number;
-  let qy: number;
-  let qz: number;
-  let qw: number;
-
-  if (trace > 0) {
-    const s = 0.5 / Math.sqrt(trace + 1);
-    qw = 0.25 / s;
-    qx = (m21 - m12) * s;
-    qy = (m02 - m20) * s;
-    qz = (m10 - m01) * s;
-  } else if (m00 > m11 && m00 > m22) {
-    const s = 2 * Math.sqrt(1 + m00 - m11 - m22);
-    qw = (m21 - m12) / s;
-    qx = 0.25 * s;
-    qy = (m01 + m10) / s;
-    qz = (m02 + m20) / s;
-  } else if (m11 > m22) {
-    const s = 2 * Math.sqrt(1 + m11 - m00 - m22);
-    qw = (m02 - m20) / s;
-    qx = (m01 + m10) / s;
-    qy = 0.25 * s;
-    qz = (m12 + m21) / s;
-  } else {
-    const s = 2 * Math.sqrt(1 + m22 - m00 - m11);
-    qw = (m10 - m01) / s;
-    qx = (m02 + m20) / s;
-    qy = (m12 + m21) / s;
-    qz = 0.25 * s;
-  }
-
-  const n = normalizeQuat({ x: qx, y: qy, z: qz, w: qw });
-  outRot.set(n.x, n.y, n.z, n.w);
 }
 
 /**
@@ -1053,6 +1070,8 @@ export function createBoneSocketSync(
 
   const entries: AttachedBoneSocket[] = [];
   const scratchBoneMatrix = new Matrix4();
+  const scratchLocalMatrix = new Matrix4();
+  const scratchTempMatrix = new Matrix4();
   const scratchCombined = new Matrix4();
   const scratchPos = new Vector3();
   const scratchRot = new Quaternion();
@@ -1071,59 +1090,53 @@ export function createBoneSocketSync(
   };
 
   const syncEntry = (entry: AttachedBoneSocket): void => {
-    const base = computeBoneModelTRS(skeleton, entry.boneIndex);
-    let pos = base.position;
-    let rot = base.rotation;
-    let scale = base.scale;
+    computeBoneModelMatrix(
+      skeleton,
+      entry.boneIndex,
+      scratchBoneMatrix,
+      scratchLocalMatrix,
+      scratchTempMatrix,
+      scratchPos,
+      scratchRot,
+      scratchScale,
+    );
 
     if (entry.offset !== undefined) {
-      if (entry.offset.position !== undefined) {
-        const scaledOff: Vec3Like = {
-          x: entry.offset.position.x * scale.x,
-          y: entry.offset.position.y * scale.y,
-          z: entry.offset.position.z * scale.z,
-        };
-        const rotOff = quatRotateVec(rot, scaledOff);
-        pos = {
-          x: pos.x + rotOff.x,
-          y: pos.y + rotOff.y,
-          z: pos.z + rotOff.z,
-        };
-      }
-      if (entry.offset.rotation !== undefined) {
-        rot = normalizeQuat(quatMultiply(rot, entry.offset.rotation));
-      }
-      if (entry.offset.scale !== undefined) {
-        scale = {
-          x: scale.x * entry.offset.scale.x,
-          y: scale.y * entry.offset.scale.y,
-          z: scale.z * entry.offset.scale.z,
-        };
-      }
+      const offPos = entry.offset.position;
+      const offRot =
+        entry.offset.rotation !== undefined
+          ? normalizeQuat(entry.offset.rotation)
+          : { x: 0, y: 0, z: 0, w: 1 };
+      const offScale = entry.offset.scale;
+
+      scratchPos.set(offPos?.x ?? 0, offPos?.y ?? 0, offPos?.z ?? 0);
+      scratchRot.set(offRot.x, offRot.y, offRot.z, offRot.w);
+      scratchScale.set(offScale?.x ?? 1, offScale?.y ?? 1, offScale?.z ?? 1);
+      scratchLocalMatrix.compose(scratchPos, scratchRot, scratchScale);
+      scratchTempMatrix.multiplyMatrices(scratchBoneMatrix, scratchLocalMatrix);
+      scratchBoneMatrix.copyFrom(scratchTempMatrix);
     }
 
-    if (space === 'world' && typeof model.getGlobalTransform === 'function') {
-      const modelWorld = model.getGlobalTransform();
-      scratchPos.set(pos.x, pos.y, pos.z);
-      scratchRot.set(rot.x, rot.y, rot.z, rot.w);
-      scratchScale.set(scale.x, scale.y, scale.z);
-      scratchBoneMatrix.compose(scratchPos, scratchRot, scratchScale);
-      scratchCombined.multiplyMatrices(modelWorld, scratchBoneMatrix);
-      decomposeMatrix4TRS(scratchCombined, scratchPos, scratchRot, scratchScale);
-      entry.socket.position.set(scratchPos.x, scratchPos.y, scratchPos.z);
-      entry.socket.quaternion = {
-        x: scratchRot.x,
-        y: scratchRot.y,
-        z: scratchRot.z,
-        w: scratchRot.w,
-      };
-      entry.socket.scale.set(scratchScale.x, scratchScale.y, scratchScale.z);
-      return;
-    }
+    const finalMatrix =
+      space === 'world' && typeof model.getGlobalTransform === 'function'
+        ? scratchCombined.multiplyMatrices(
+            model.getGlobalTransform(),
+            scratchBoneMatrix,
+          )
+        : scratchBoneMatrix;
 
-    entry.socket.position.set(pos.x, pos.y, pos.z);
-    entry.socket.quaternion = rot;
-    entry.socket.scale.set(scale.x, scale.y, scale.z);
+    finalMatrix.decompose(scratchPos, scratchRot, scratchScale);
+
+    const safeRot = normalizeQuat({
+      x: Number.isFinite(scratchRot.x) ? scratchRot.x : 0,
+      y: Number.isFinite(scratchRot.y) ? scratchRot.y : 0,
+      z: Number.isFinite(scratchRot.z) ? scratchRot.z : 0,
+      w: Number.isFinite(scratchRot.w) ? scratchRot.w : 1,
+    });
+
+    entry.socket.position.set(scratchPos.x, scratchPos.y, scratchPos.z);
+    entry.socket.quaternion = safeRot;
+    entry.socket.scale.set(scratchScale.x, scratchScale.y, scratchScale.z);
   };
 
   return {

@@ -124,9 +124,15 @@ describe('userData atomic storage manager', () => {
       'CON',
       'NUL.json',
       'saves/slot.json.bak',
+      'saves/slot.tmp',
       'saves/slot.brought-tmp.1',
       'trailing-dot.',
-      'bad space key.json',
+      'trailing-space ',
+      ' leading-space',
+      'bad*char.json',
+      'bad?char.json',
+      'bad<char>.json',
+      'a'.repeat(241),
     ];
 
     for (const key of badKeys) {
@@ -134,6 +140,13 @@ describe('userData atomic storage manager', () => {
       await expect(storage.read(key)).rejects.toThrow();
       await expect(storage.write(key, 'x')).rejects.toThrow();
       await expect(storage.remove(key)).rejects.toThrow();
+    }
+
+    // Interior spaces and safe printable UTF-8 segments (Bring Unicode parity) are accepted.
+    for (const goodKey of ['my slot 1.json', 'slots/日本語_slot', 'slots/café']) {
+      expect(validateStorageKey(goodKey)).toBe(goodKey);
+      await storage.write(goodKey, '{"ok":true}');
+      expect(await storage.read(goodKey)).toBe('{"ok":true}');
     }
 
     await expect(storage.list('../')).rejects.toThrow();
@@ -293,6 +306,10 @@ describe('production crash logger, macOS menu, openExternal allowlist & smoke ve
       'https://example.com/\r\ninjected',
       'mailto:not-an-email',
       'mailto:@broken',
+      'mailto:a@b.c@d.e',
+      'mailto:a@.com',
+      'mailto:a@b.',
+      'mailto:a@b..c',
       '',
       'not-a-url',
     ];

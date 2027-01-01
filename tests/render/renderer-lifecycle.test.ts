@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   Application,
+  PIXI,
   Ticker,
   createBroughtRenderer,
   dracoDecoderUrls,
@@ -42,6 +43,9 @@ describe('resolveDracoDecoderUrl', () => {
     expect(
       resolveDracoDecoderUrl('brought://app/draco/draco_decoder.wasm', itchBase),
     ).toBe('brought://app/draco/draco_decoder.wasm');
+    expect(
+      resolveDracoDecoderUrl('file:///C:/game/draco/draco_decoder.wasm', itchBase),
+    ).toBe('file:///C:/game/draco/draco_decoder.wasm');
   });
 });
 
@@ -79,7 +83,10 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
 
   function stubApplicationInit(
     backendName: 'webgpu' | 'webgl',
-    opts?: { readonly gpuDeviceLost?: Promise<{ reason?: string }> },
+    opts?: {
+      readonly gpuDeviceLost?: Promise<{ reason?: string }>;
+      readonly omitContextChangeRunner?: boolean;
+    },
   ) {
     let capturedInitOptions: Partial<ApplicationOptions> | undefined;
     let dracoDuringInit: { jsUrl: string; wasmUrl: string } | undefined;
@@ -89,11 +96,16 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
 
     const rendererListeners = new Map<string, Set<(...args: unknown[]) => void>>();
     const canvasListeners = new Map<string, Set<(event: unknown) => void>>();
+    const contextChangeRunner = new PIXI.SystemRunner('contextChange');
 
     const emitRendererEvent = (name: string, ...args: unknown[]) => {
       for (const fn of rendererListeners.get(name) ?? []) {
         fn(...args);
       }
+    };
+
+    const emitContextChangeRunner = (context?: unknown) => {
+      contextChangeRunner.emit(context);
     };
 
     const emitCanvasEvent = (name: string, event: unknown) => {
@@ -131,6 +143,9 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
         screen: { width: 800, height: 600 },
         render: renderSpy,
         destroy: vi.fn(),
+        ...(opts?.omitContextChangeRunner
+          ? {}
+          : { runners: { contextChange: contextChangeRunner } }),
         on: (name: string, fn: (...args: unknown[]) => void) => {
           let set = rendererListeners.get(name);
           if (!set) {
@@ -160,6 +175,8 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
       destroySpy,
       queueResizeSpy,
       emitRendererEvent,
+      emitContextChangeRunner,
+      contextChangeRunner,
       emitCanvasEvent,
       rendererListeners,
       canvasListeners,
@@ -221,7 +238,7 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
     expect(stub.renderSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('resolves relative Draco paths against document.baseURI on subpath static hosts', async () => {
+  it('resolves relative Draco paths and root "/" cleanly against document.baseURI on subpath static hosts', async () => {
     (globalThis as { document?: { baseURI: string } }).document = {
       baseURI: 'https://bratyxd.github.io/my-game/index.html',
     };
@@ -235,17 +252,28 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
       jsUrl: 'https://bratyxd.github.io/my-game/draco/draco_wasm_wrapper.js',
       wasmUrl: 'https://bratyxd.github.io/my-game/draco/draco_decoder.wasm',
     });
-
     handle.dispose();
+
+    // Root '/' must preserve leading slash and resolve to origin root, not subpath.
+    const rootStub = stubApplicationInit('webgpu');
+    const rootHandle = await createBroughtRenderer({
+      dracoDecoderPath: '/',
+    });
+    expect(rootStub.getDracoDuringInit()).toEqual({
+      jsUrl: 'https://bratyxd.github.io/draco_wasm_wrapper.js',
+      wasmUrl: 'https://bratyxd.github.io/draco_decoder.wasm',
+    });
+    rootHandle.dispose();
   });
 
-  it('wires ResizeObserver on element resizeTo, exposes onResize/onContextLost/onContextRestored, and cleans up on dispose', async () => {
-    let observerCallback: (() => void) | null = null;
+  it('wires ResizeObserver with 0x0 guard, subscribes to real runners.contextChange, tracks contextLossCount, and cleans up on dispose', async () => {
+    type FakeRoEntry = { contentRect: { width: number; height: number } };
+    let observerCallback: ((entries?: FakeRoEntry[]) => void) | null = null;
     const observeSpy = vi.fn();
     const disconnectSpy = vi.fn();
 
     class FakeResizeObserver {
-      constructor(cb: () => void) {
+      constructor(cb: (entries?: FakeRoEntry[]) => void) {
         observerCallback = cb;
       }
       observe(target: unknown) {
@@ -259,15 +287,23 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
     (globalThis as { ResizeObserver?: unknown }).ResizeObserver =
       FakeResizeObserver;
 
-    let resolveDeviceLost!: (info: { reason?: string }) => void;
-    const deviceLostPromise = new Promise<{ reason?: string }>((resolve) => {
-      resolveDeviceLost = resolve;
+    let resolveDeviceLost1!: (info: { reason?: string }) => void;
+    const deviceLostPromise1 = new Promise<{ reason?: string }>((resolve) => {
+      resolveDeviceLost1 = resolve;
+    });
+    let resolveDeviceLost2!: (info: { reason?: string }) => void;
+    const deviceLostPromise2 = new Promise<{ reason?: string }>((resolve) => {
+      resolveDeviceLost2 = resolve;
     });
 
     const stub = stubApplicationInit('webgpu', {
-      gpuDeviceLost: deviceLostPromise,
+      gpuDeviceLost: deviceLostPromise1,
     });
-    const fakeElement = { nodeType: 1 } as unknown as HTMLElement;
+    const fakeElement = {
+      nodeType: 1,
+      clientWidth: 0,
+      clientHeight: 0,
+    } as unknown as HTMLElement;
 
     const handle = await createBroughtRenderer({
       resizeTo: fakeElement,
@@ -275,9 +311,17 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
 
     expect(observeSpy).toHaveBeenCalledWith(fakeElement);
     expect(observerCallback).not.toBeNull();
+    expect(handle.contextLossCount).toBe(0);
 
-    // Trigger ResizeObserver -> queues Pixi resize.
-    observerCallback!();
+    // 0x0 / collapsed ResizeObserver entries must be ignored so WebGPU never creates a 0-size swapchain.
+    observerCallback!([{ contentRect: { width: 0, height: 0 } }]);
+    observerCallback!([{ contentRect: { width: 800, height: 0 } }]);
+    observerCallback!([{ contentRect: { width: 0, height: 600 } }]);
+    observerCallback!([]); // falls back to clientWidth=0, clientHeight=0
+    expect(stub.queueResizeSpy).toHaveBeenCalledTimes(0);
+
+    // Valid non-zero dimensions queue a Pixi resize.
+    observerCallback!([{ contentRect: { width: 800, height: 600 } }]);
     expect(stub.queueResizeSpy).toHaveBeenCalledTimes(1);
 
     // Subscribe to onResize, onContextLost, onContextRestored.
@@ -299,38 +343,85 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
     stub.emitRendererEvent('resize', 1920, 1080);
     expect(resizeCalls).toHaveLength(1);
 
-    // WebGPU device.lost triggers onContextLost.
-    resolveDeviceLost({ reason: 'destroyed' });
+    // 1st WebGPU device.lost triggers onContextLost and increments contextLossCount.
+    resolveDeviceLost1({ reason: 'destroyed' });
     await Promise.resolve();
     await Promise.resolve();
     expect(lostEvents).toHaveLength(1);
+    expect(handle.contextLossCount).toBe(1);
     expect(lostEvents[0]).toMatchObject({
       backend: 'webgpu',
       reason: 'destroyed',
     });
 
-    // Canvas webglcontextlost / webglcontextrestored and renderer contextChange fire hooks.
-    stub.emitCanvasEvent('webglcontextlost', { type: 'webglcontextlost' });
-    stub.emitCanvasEvent('webglcontextrestored', {
-      type: 'webglcontextrestored',
+    // Real PixiJS v8 SystemRunner `runners.contextChange` recovery notifies onContextRestored
+    // AND re-attaches to the newly restored GPUDevice.lost promise!
+    const restoredGpu = { device: { lost: deviceLostPromise2 } };
+    (handle.app.renderer as unknown as { gpu?: unknown }).gpu = restoredGpu;
+    stub.emitContextChangeRunner(restoredGpu);
+    expect(restoredEvents).toHaveLength(1);
+    expect(restoredEvents[0]).toMatchObject({
+      backend: 'webgpu',
+      reason: 'contextChange',
+      nativeEvent: restoredGpu,
     });
-    stub.emitRendererEvent('contextChange', { device: 'restored' });
+
+    // 2nd WebGPU device.lost fires cleanly after recovery!
+    resolveDeviceLost2({ reason: 'unknown' });
+    await Promise.resolve();
+    await Promise.resolve();
     expect(lostEvents).toHaveLength(2);
-    expect(restoredEvents).toHaveLength(2);
+    expect(handle.contextLossCount).toBe(2);
+    expect(lostEvents[1]).toMatchObject({
+      backend: 'webgpu',
+      reason: 'unknown',
+    });
 
     unsubLost();
     unsubRestored();
 
     handle.dispose();
     expect(disconnectSpy).toHaveBeenCalledTimes(1);
+    expect(stub.contextChangeRunner.items).toHaveLength(0);
     expect(stub.rendererListeners.get('resize')?.size ?? 0).toBe(0);
-    expect(stub.rendererListeners.get('contextChange')?.size ?? 0).toBe(0);
     expect(stub.canvasListeners.get('webglcontextlost')?.size ?? 0).toBe(0);
     expect(stub.canvasListeners.get('webglcontextrestored')?.size ?? 0).toBe(0);
 
     // Firing observer after dispose does not call queueResize.
-    observerCallback!();
+    observerCallback!([{ contentRect: { width: 1024, height: 768 } }]);
     expect(stub.queueResizeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('deduplicates WebGL runners.contextChange + canvas webglcontextrestored within the same restore cycle', async () => {
+    const stub = stubApplicationInit('webgl');
+    const handle = await createBroughtRenderer();
+
+    const lostEvents: unknown[] = [];
+    const restoredEvents: unknown[] = [];
+    handle.onContextLost((ev) => lostEvents.push(ev));
+    handle.onContextRestored((ev) => restoredEvents.push(ev));
+
+    stub.emitCanvasEvent('webglcontextlost', { type: 'webglcontextlost' });
+    expect(lostEvents).toHaveLength(1);
+    expect(handle.contextLossCount).toBe(1);
+
+    // On real PixiJS v8 WebGL, GlContextSystem runs first and emits runners.contextChange,
+    // immediately followed by our canvas 'webglcontextrestored' listener in the same turn.
+    stub.emitContextChangeRunner({ kind: 'gl-context' });
+    stub.emitCanvasEvent('webglcontextrestored', {
+      type: 'webglcontextrestored',
+    });
+    expect(restoredEvents).toHaveLength(1);
+
+    // After a microtask turn, a second independent restore cycle fires cleanly again.
+    await Promise.resolve();
+    stub.emitCanvasEvent('webglcontextrestored', {
+      type: 'webglcontextrestored',
+    });
+    expect(restoredEvents).toHaveLength(2);
+
+    handle.dispose();
+    expect(stub.contextChangeRunner.items).toHaveLength(0);
   });
 
   it('enforces desktop WebGPU policy (warns by default, throws and cleans up when webgpuRequiredOnDesktop is true)', async () => {

@@ -15,7 +15,10 @@ import {
   type BroughtDesktopBridge,
   type BroughtGameConfig,
   type BroughtHubConfig,
+  type BroughtLiveOpsConfig,
+  type BroughtLoggingConfig,
   type BroughtRendererBackend,
+  type BroughtSaveConfig,
   type BroughtTuioConfig,
   type ProceduralNoiseOptions,
   type ProceduralPresetName,
@@ -138,6 +141,67 @@ function normalizeHubConfig(
   };
 }
 
+function cloneLoggingConfig(
+  logging: BroughtLoggingConfig | undefined,
+): BroughtLoggingConfig | undefined {
+  if (logging === undefined) {
+    return undefined;
+  }
+  return {
+    ...(logging.level !== undefined ? { level: logging.level } : {}),
+    ...(logging.maxEntries !== undefined
+      ? { maxEntries: logging.maxEntries }
+      : {}),
+    ...(logging.maxFileLines !== undefined
+      ? { maxFileLines: logging.maxFileLines }
+      : {}),
+    ...(logging.crashLogMaxLines !== undefined
+      ? { crashLogMaxLines: logging.crashLogMaxLines }
+      : {}),
+    ...(logging.redact !== undefined ? { redact: logging.redact } : {}),
+  };
+}
+
+function cloneSaveConfig(
+  save: BroughtSaveConfig | undefined,
+): BroughtSaveConfig | undefined {
+  if (save === undefined) {
+    return undefined;
+  }
+  return {
+    ...(save.namespace !== undefined ? { namespace: save.namespace } : {}),
+    ...(save.defaultCompression !== undefined
+      ? { defaultCompression: save.defaultCompression }
+      : {}),
+    ...(save.maxUncompressedBytes !== undefined
+      ? { maxUncompressedBytes: save.maxUncompressedBytes }
+      : {}),
+    ...(save.backupOnWrite !== undefined
+      ? { backupOnWrite: save.backupOnWrite }
+      : {}),
+  };
+}
+
+function cloneLiveOpsConfig(
+  liveops: BroughtLiveOpsConfig | undefined,
+): BroughtLiveOpsConfig | undefined {
+  if (liveops === undefined) {
+    return undefined;
+  }
+  return {
+    ...(liveops.enabled !== undefined ? { enabled: liveops.enabled } : {}),
+    ...(liveops.storageKey !== undefined
+      ? { storageKey: liveops.storageKey }
+      : {}),
+    ...(liveops.remoteConfigUrl !== undefined
+      ? { remoteConfigUrl: liveops.remoteConfigUrl }
+      : {}),
+    ...(liveops.syncIntervalMs !== undefined
+      ? { syncIntervalMs: liveops.syncIntervalMs }
+      : {}),
+  };
+}
+
 /**
  * Canonical Brought game configuration resolver shared across runtime, CLI,
  * Vite, and Electron desktop entrypoints.
@@ -241,6 +305,10 @@ export function resolveBroughtGameConfig(
     ...(hub !== undefined ? { hub } : {}),
   };
 
+  const logging = cloneLoggingConfig(config.logging);
+  const save = cloneSaveConfig(config.save);
+  const liveops = cloneLiveOpsConfig(config.liveops);
+
   return {
     id,
     name,
@@ -254,6 +322,9 @@ export function resolveBroughtGameConfig(
       base: config.web?.base ?? './',
       outDir: config.web?.outDir ?? 'dist-web',
     },
+    ...(logging !== undefined ? { logging } : {}),
+    ...(save !== undefined ? { save } : {}),
+    ...(liveops !== undefined ? { liveops } : {}),
   };
 }
 

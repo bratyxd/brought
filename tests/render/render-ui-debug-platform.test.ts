@@ -195,6 +195,78 @@ describe('HUD Layout, Widgets & FocusManager', () => {
 
     focus.dispose();
   });
+
+  it('keeps default UiPanel passive for child controls, aligns nested FocusManager focusRing, and ignores right-clicks on UiToggle/UiSlider', () => {
+    const hudLayer = new Container();
+    const anchor = new HudAnchorContainer({ anchor: 'center' });
+    anchor.layout(800, 600); // anchor at (400, 300)
+    hudLayer.addChild(anchor);
+
+    const panel = new UiPanel({ width: 300, height: 200 });
+    expect(panel.eventMode).toBe('passive');
+    expect(panel.background.eventMode).toBe('none');
+    const blockingPanel = new UiPanel({
+      width: 300,
+      height: 200,
+      blockPointer: true,
+    });
+    expect(blockingPanel.eventMode).toBe('static');
+
+    const vstack = new VStack({ gap: 8, padding: 12 });
+    const btn1 = new UiButton({ label: 'One', width: 120, height: 40 });
+    const btn2 = new UiButton({ label: 'Two', width: 120, height: 40 });
+    vstack.addChild(btn1, btn2);
+    vstack.layout();
+    panel.content.addChild(vstack);
+    anchor.addChild(panel);
+
+    // btn2 local inside vstack is (12, 60); global inside hudLayer is (412, 360).
+    const focus = createFocusManager({ focusRingLayer: hudLayer });
+    focus.register(btn1);
+    focus.register(btn2);
+    expect(focus.focus(btn2)).toBe(true);
+    expect(focus.focusRing.visible).toBe(true);
+    expect(focus.focusRing.position.x).toBeCloseTo(412, 4);
+    expect(focus.focusRing.position.y).toBeCloseTo(360, 4);
+
+    // Also verifies scaled parent transform projects accurately into focusRingLayer.
+    panel.scale.set(2, 2);
+    focus.syncFocusRing();
+    expect(focus.focusRing.position.x).toBeCloseTo(400 + 12 * 2, 4);
+    expect(focus.focusRing.position.y).toBeCloseTo(300 + 60 * 2, 4);
+
+    // Right-click (button === 2) must be ignored by UiToggle and UiSlider.
+    const toggleCb = vi.fn();
+    const toggle = new UiToggle({ label: 'Audio', checked: false, onChange: toggleCb });
+    toggle.emit('pointertap', { button: 2 } as never);
+    expect(toggle.checked).toBe(false);
+    expect(toggleCb).not.toHaveBeenCalled();
+    toggle.emit('pointertap', { button: 0 } as never);
+    expect(toggle.checked).toBe(true);
+    expect(toggleCb).toHaveBeenCalledTimes(1);
+    // Plain FederatedEvent without button (AccessibilitySystem) still works.
+    toggle.emit('pointertap', {} as never);
+    expect(toggle.checked).toBe(false);
+    expect(toggleCb).toHaveBeenCalledTimes(2);
+
+    const sliderCb = vi.fn();
+    const slider = new UiSlider({
+      min: 0,
+      max: 1,
+      step: 0.1,
+      value: 0.2,
+      width: 100,
+      onChange: sliderCb,
+    });
+    slider.emit('pointerdown', { button: 2, global: new Point(90, 10) } as never);
+    expect(slider.value).toBeCloseTo(0.2, 5);
+    expect(sliderCb).not.toHaveBeenCalled();
+    slider.emit('pointerdown', { button: 0, global: new Point(80, 10) } as never);
+    expect(slider.value).toBeCloseTo(0.8, 5);
+    expect(sliderCb).toHaveBeenCalledTimes(1);
+
+    focus.dispose();
+  });
 });
 
 describe('DevOverlay & Rapier PhysicsDebugDraw 2D/3D', () => {
@@ -310,6 +382,19 @@ describe('i18n, InputPromptResolver, AccessibilityController & FatalErrorOverlay
 
     expect(i18n.t('does.not.exist')).toBe('does.not.exist');
     expect(missing).toHaveBeenCalledWith('does.not.exist', 'ja');
+
+    // French count === 0 uses CLDR Intl.PluralRules('fr').select(0) === 'one' when .zero is absent
+    // (and must not leak English fallback .zero).
+    i18n.addMessages('fr', {
+      coins: {
+        one: '{count} pièce',
+        other: '{count} pièces',
+      },
+    });
+    i18n.setLocale('fr');
+    expect(i18n.t('coins', { count: 0 })).toBe('0 pièce');
+    expect(i18n.t('coins', { count: 1 })).toBe('1 pièce');
+    expect(i18n.t('coins', { count: 2 })).toBe('2 pièces');
   });
 
   it('resolves input prompt glyphs across devices and manages reduced-motion & subtitle queues', () => {
@@ -499,6 +584,32 @@ describe('i18n, InputPromptResolver, AccessibilityController & FatalErrorOverlay
 
     overlay.update(new Error('Updated failure'));
     expect(overlay.getDiagnosticsText()).toContain('Updated failure');
+
+    // XSS safety (textContent-only, no innerHTML) + circular diagnostics.extra + BigInt safety.
+    const circular: Record<string, unknown> = { label: 'loop', big: 42n };
+    circular.self = circular;
+    const xssPayload = '<script>alert("xss")</script><img src=x onerror=alert(1)>';
+    expect(() =>
+      overlay.update(new Error(xssPayload), {
+        code: 'CIRCULAR_TEST',
+        extra: circular,
+      }),
+    ).not.toThrow();
+    const diagText = overlay.getDiagnosticsText();
+    expect(diagText).toContain('[Circular]');
+    expect(diagText).toContain('42n');
+    const parsedDiag = JSON.parse(diagText) as { message: string; extra: { big: string; self: string } };
+    expect(parsedDiag.message).toBe(xssPayload);
+    expect(parsedDiag.extra.big).toBe('42n');
+    expect(parsedDiag.extra.self).toBe('[Circular]');
+    // Ensure no innerHTML property was ever written anywhere in the mounted overlay tree.
+    const assertNoInnerHtml = (node: FakeEl): void => {
+      expect('innerHTML' in node).toBe(false);
+      for (const c of node.children) {
+        assertNoInnerHtml(c);
+      }
+    };
+    assertNoInnerHtml(body.children[0]!);
 
     overlay.dismiss();
     expect(body.children).toHaveLength(0);

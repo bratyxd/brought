@@ -19,7 +19,10 @@ export * as Ritmo from '@typeonce/ritmo';
 export * from '@typeonce/ritmo-math';
 export * as RitmoMath from '@typeonce/ritmo-math';
 
-// @typeonce/ritmo-browser (named namespaces + umbrella namespace; omits colliding `packageTag`)
+// @typeonce/ritmo-browser (named namespaces + umbrella namespace; omits colliding `packageTag`).
+// Note: `BrowserHostClock`, `BrowserTickSource`, and `BrowserVisibility` are pure,
+// parameter-injected host-side adapters (zero DOM/global reads at import or call time)
+// intended to be wired in host/view entrypoints rather than called inside `src/sim/` systems.
 export {
   BrowserHostClock,
   BrowserTickSource,
@@ -64,8 +67,9 @@ export * from './gameplay';
 // Pure headless Tiled (.tmj) & LDtk (.ldtk) tilemap parsers and collider/spawn extractors
 export * from './tilemap';
 
-// Runtime-agnostic save stores (memory, web, desktop) & save slot manager
-// Note: For full 3-lane CRC32/gzip/chunked + `.bak` recovery in host/view/meta code, use `brought/save`.
+// Pure headless in-memory save store & deterministic save slot manager (zero DOM/localStorage/Date).
+// Note: For browser/desktop persistence (`createAutoSaveStore`, IndexedDB, localStorage, Electron `userData`)
+// and 3-lane CRC32/gzip/chunked + `.bak` recovery in host/view/meta code, use `brought/save`.
 export * from './persistence';
 
 // Pure deterministic simulation log event schema & zero-side-effect no-op logger

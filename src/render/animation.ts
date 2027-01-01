@@ -93,25 +93,74 @@ export function createModelAnimator3D(
   let currentClip: string | null = null;
   let currentState: AnimationState | null = null;
   let fadingOutState: AnimationState | null = null;
+  let fadingOutSavedSpeed: number | null = null;
+  let fadingOutSavedLoop: boolean | null = null;
   let fadeElapsed = 0;
   let fadeDuration = 0;
   let disposed = false;
 
-  const clearFade = (): void => {
+  interface PendingOneShot {
+    readonly state: AnimationState;
+    readonly returnTo: string | null;
+    readonly fadeOut: number;
+    readonly speed: number;
+    readonly onComplete?: () => void;
+    completedNotified: boolean;
+    fadeOutStarted: boolean;
+  }
+
+  let pendingOneShot: PendingOneShot | null = null;
+  let fadingOutOneShot: PendingOneShot | null = null;
+
+  const clearFade = (notifyOneShot = false): void => {
     if (fadingOutState !== null) {
+      fadingOutState.onComplete = null;
+      if (fadingOutSavedSpeed !== null) {
+        fadingOutState.animationSpeed = fadingOutSavedSpeed;
+        fadingOutSavedSpeed = null;
+      }
+      if (fadingOutSavedLoop !== null) {
+        fadingOutState.loop = fadingOutSavedLoop;
+        fadingOutSavedLoop = null;
+      }
       fadingOutState.stop();
       fadingOutState.weight = 1;
       fadingOutState = null;
     }
+    const finishedOneShot = fadingOutOneShot;
+    fadingOutOneShot = null;
     fadeElapsed = 0;
     fadeDuration = 0;
+    if (
+      notifyOneShot &&
+      finishedOneShot !== null &&
+      !finishedOneShot.completedNotified
+    ) {
+      finishedOneShot.completedNotified = true;
+      finishedOneShot.onComplete?.();
+    }
+  };
+
+  const freezeStateAtEndPose = (state: AnimationState, speed: number): void => {
+    if (fadingOutSavedSpeed === null) {
+      fadingOutSavedSpeed = speed;
+      fadingOutSavedLoop = state.loop;
+    }
+    state.time = speed < 0 ? 0 : state.animation.duration;
+    state.animationSpeed = 0;
+    state.loop = true;
+    state.play();
   };
 
   const play = (
     clip: string,
     playOptions: ModelClipPlayOptions = {},
   ): AnimationState => {
-    clearFade();
+    pendingOneShot = null;
+    clearFade(false);
+    if (currentState !== null) {
+      currentState.onComplete = null;
+    }
     player.stop();
 
     const state = player.getState(clip);
@@ -152,10 +201,8 @@ export function createModelAnimator3D(
       return play(clip, { loop, speed, restart: currentState !== nextState });
     }
 
-    if (fadingOutState !== null) {
-      fadingOutState.stop();
-      fadingOutState.weight = 1;
-    }
+    pendingOneShot = null;
+    clearFade(false);
 
     fadingOutState = currentState;
     fadingOutState.onComplete = null;
@@ -178,6 +225,89 @@ export function createModelAnimator3D(
     return currentState;
   };
 
+  const beginOneShotFadeOut = (
+    oneShot: PendingOneShot,
+    alreadyAtEnd: boolean,
+  ): void => {
+    if (disposed || oneShot.fadeOutStarted) {
+      return;
+    }
+    oneShot.fadeOutStarted = true;
+    if (pendingOneShot === oneShot) {
+      pendingOneShot = null;
+    }
+
+    if (oneShot.returnTo === null) {
+      if (alreadyAtEnd && !oneShot.completedNotified) {
+        oneShot.completedNotified = true;
+        oneShot.onComplete?.();
+      }
+      return;
+    }
+
+    if (oneShot.fadeOut <= 0) {
+      if (!oneShot.completedNotified) {
+        oneShot.completedNotified = true;
+        oneShot.onComplete?.();
+      }
+      play(oneShot.returnTo, { loop: true, restart: true });
+      return;
+    }
+
+    const outgoing = oneShot.state;
+    const nextState = player.getState(oneShot.returnTo);
+    if (outgoing === nextState) {
+      if (alreadyAtEnd && !oneShot.completedNotified) {
+        oneShot.completedNotified = true;
+        oneShot.onComplete?.();
+      }
+      play(oneShot.returnTo, { loop: true, restart: true });
+      return;
+    }
+
+    clearFade(false);
+
+    if (alreadyAtEnd) {
+      // Hold the completed one-shot at its end pose while blending out so
+      // `@pixi/3d` blends both clips instead of snapping immediately to `returnTo`.
+      freezeStateAtEndPose(outgoing, oneShot.speed);
+    } else {
+      outgoing.onComplete = () => {
+        if (disposed) {
+          return;
+        }
+        outgoing.onComplete = null;
+        if (!oneShot.completedNotified) {
+          oneShot.completedNotified = true;
+          oneShot.onComplete?.();
+        }
+        if (
+          fadingOutState === outgoing &&
+          fadeDuration > 0 &&
+          fadeElapsed < fadeDuration
+        ) {
+          freezeStateAtEndPose(outgoing, oneShot.speed);
+        }
+      };
+    }
+
+    fadingOutState = outgoing;
+    fadingOutState.weight = 1;
+    fadingOutOneShot = oneShot;
+
+    currentState = nextState;
+    currentClip = oneShot.returnTo;
+    currentState.loop = true;
+    currentState.animationSpeed = 1;
+    currentState.weight = 0;
+    currentState.onComplete = null;
+    currentState.gotoAndPlay(0);
+    locomotionClip = oneShot.returnTo;
+
+    fadeElapsed = 0;
+    fadeDuration = oneShot.fadeOut;
+  };
+
   const playOneShot = (
     clip: string,
     oneShotOptions: ModelOneShotOptions = {},
@@ -192,19 +322,27 @@ export function createModelAnimator3D(
         ? crossFadeTo(clip, fadeIn, { loop: false, speed })
         : play(clip, { loop: false, speed, restart: true });
 
+    const oneShot: PendingOneShot = {
+      state,
+      returnTo,
+      fadeOut,
+      speed,
+      onComplete: oneShotOptions.onComplete,
+      completedNotified: false,
+      fadeOutStarted: false,
+    };
+    pendingOneShot = oneShot;
+
     state.onComplete = () => {
-      if (disposed) {
+      if (disposed || pendingOneShot !== oneShot) {
         return;
       }
       state.onComplete = null;
-      oneShotOptions.onComplete?.();
-      if (returnTo !== null) {
-        if (fadeOut > 0) {
-          crossFadeTo(returnTo, fadeOut, { loop: true });
-        } else {
-          play(returnTo, { loop: true, restart: true });
-        }
+      if (!oneShot.completedNotified) {
+        oneShot.completedNotified = true;
+        oneShot.onComplete?.();
       }
+      beginOneShotFadeOut(oneShot, true);
     };
 
     return state;
@@ -222,7 +360,8 @@ export function createModelAnimator3D(
     crossFadeTo,
     playOneShot,
     stop(): void {
-      clearFade();
+      pendingOneShot = null;
+      clearFade(false);
       if (currentState !== null) {
         currentState.onComplete = null;
       }
@@ -241,17 +380,33 @@ export function createModelAnimator3D(
         currentState.weight = t;
         fadingOutState.weight = 1 - t;
         if (t >= 1) {
-          fadingOutState.stop();
-          fadingOutState.weight = 1;
-          fadingOutState = null;
+          clearFade(true);
           currentState.weight = 1;
-          fadeElapsed = 0;
-          fadeDuration = 0;
         }
       }
 
       const ticker = prepareStepTicker(dtSeconds);
       player.update(ticker);
+
+      if (
+        pendingOneShot !== null &&
+        !pendingOneShot.fadeOutStarted &&
+        pendingOneShot.returnTo !== null &&
+        pendingOneShot.fadeOut > 0 &&
+        pendingOneShot.state.playing
+      ) {
+        const st = pendingOneShot.state;
+        const absSpeed = Math.abs(st.animationSpeed);
+        if (absSpeed > 0) {
+          const remaining =
+            st.animationSpeed > 0
+              ? (st.animation.duration - st.time) / absSpeed
+              : st.time / absSpeed;
+          if (remaining <= pendingOneShot.fadeOut + 1e-6) {
+            beginOneShotFadeOut(pendingOneShot, false);
+          }
+        }
+      }
     },
     getCurrentClip(): string | null {
       return currentClip;
@@ -264,7 +419,8 @@ export function createModelAnimator3D(
         return;
       }
       disposed = true;
-      clearFade();
+      pendingOneShot = null;
+      clearFade(false);
       if (currentState !== null) {
         currentState.onComplete = null;
       }
@@ -451,6 +607,7 @@ export function createSpriteAnimator2D(
   }
 
   let currentClip: string | null = null;
+  let lastLoopingClip: string | null = null;
   let speedMultiplier = options.speed ?? 1;
   let disposed = false;
 
@@ -476,6 +633,9 @@ export function createSpriteAnimator2D(
     }
 
     currentClip = clipName;
+    if (entry.loop) {
+      lastLoopingClip = clipName;
+    }
     if (switching) {
       // Assigning `.textures` in PixiJS stops playback and resets to frame 0;
       // we always explicitly call `gotoAndPlay(0)` below so it never freezes.
@@ -489,7 +649,7 @@ export function createSpriteAnimator2D(
 
   const playOneShot = (
     clipName: string,
-    returnTo: string | null = currentClip,
+    returnTo?: string | null,
     onComplete?: () => void,
   ): void => {
     if (disposed) {
@@ -502,7 +662,9 @@ export function createSpriteAnimator2D(
       );
     }
 
-    const fallbackClip = returnTo !== clipName ? returnTo : null;
+    const resolvedReturn =
+      returnTo !== undefined ? returnTo : (lastLoopingClip ?? currentClip);
+    const fallbackClip = resolvedReturn !== clipName ? resolvedReturn : null;
     currentClip = clipName;
     sprite.textures = entry.textures;
     sprite.loop = false;

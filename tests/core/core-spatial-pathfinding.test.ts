@@ -353,4 +353,233 @@ describe('deterministic SpatialHash2D/3D, Grid/Graph A*, and rewindable FlowFiel
     expect(createSnapshotableFlowField(0).ok).toBe(false);
     expect(createRewindableFlowField(-5).ok).toBe(false);
   });
+
+  it('handles SpatialHash2D/3D negative coordinates, multi-cell update/remove ghost checks, snapshot isolation, and rejects NaN/Infinity', () => {
+    // 2D negative coordinates + multi-cell update/remove ghost check
+    const sh2 = createSpatialHash2D(10);
+    sh2.insert(1, { minX: -25, minY: -15, maxX: 5, maxY: 15 });
+    sh2.insert(2, { minX: -40, minY: -40, maxX: -30, maxY: -30 });
+    expect(sh2.queryPoint({ x: -20, y: -10 })).toEqual([1]);
+    expect(sh2.queryPoint({ x: -35, y: -35 })).toEqual([2]);
+    expect(sh2.queryBox({ minX: -50, minY: -50, maxX: 10, maxY: 20 })).toEqual([
+      1, 2,
+    ]);
+
+    // Move multi-cell entity 1 to positive quadrant -> zero ghost entries left in negative cells
+    sh2.insert(1, { minX: 100, minY: 100, maxX: 120, maxY: 120 });
+    expect(sh2.queryBox({ minX: -25, minY: -15, maxX: 5, maxY: 15 })).toEqual([]);
+    expect(sh2.queryPoint({ x: 110, y: 110 })).toEqual([1]);
+
+    // Snapshot isolation: mutating snapshot or live hash does not cross-contaminate
+    const snap2 = sh2.snapshot();
+    (snap2.entries[0]![1] as { minX: number }).minX = -9999;
+    expect(sh2.getBounds(1)?.minX).toBe(100);
+    sh2.remove(1);
+    sh2.remove(2);
+    expect(sh2.size).toBe(0);
+    expect(sh2.queryBox({ minX: -100, minY: -100, maxX: 200, maxY: 200 })).toEqual(
+      [],
+    );
+
+    // NaN / Infinity rejection on 2D insert/insertPoint without corrupting existing entry
+    sh2.insert(7, { minX: 0, minY: 0, maxX: 5, maxY: 5 });
+    expect(() =>
+      sh2.insert(7, { minX: Number.NaN, minY: 0, maxX: 10, maxY: 10 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      sh2.insert(8, {
+        minX: Number.NEGATIVE_INFINITY,
+        minY: 0,
+        maxX: Number.POSITIVE_INFINITY,
+        maxY: 10,
+      }),
+    ).toThrow(RangeError);
+    expect(() => sh2.insertPoint(9, Number.NaN, 0, 1)).toThrow(RangeError);
+    expect(() =>
+      sh2.insertPoint(9, 0, 0, Number.POSITIVE_INFINITY),
+    ).toThrow(RangeError);
+    // Entity 7 survived failed update untouched, and failed inserts created 0 ghost entries
+    expect(sh2.size).toBe(1);
+    expect(sh2.queryPoint({ x: 2, y: 2 })).toEqual([7]);
+    // Queries with NaN / Infinity return [] without hanging
+    expect(
+      sh2.queryBox({
+        minX: Number.NEGATIVE_INFINITY,
+        minY: 0,
+        maxX: Number.POSITIVE_INFINITY,
+        maxY: 10,
+      }),
+    ).toEqual([]);
+    expect(
+      sh2.queryBox({ minX: Number.NaN, minY: 0, maxX: 10, maxY: 10 }),
+    ).toEqual([]);
+    expect(sh2.queryPoint({ x: Number.NaN, y: 0 })).toEqual([]);
+    expect(sh2.queryPoint({ x: Number.POSITIVE_INFINITY, y: 0 })).toEqual([]);
+    expect(sh2.queryRadius({ x: Number.NaN, y: 0 }, 5)).toEqual([]);
+    expect(
+      sh2.queryRadius({ x: 0, y: 0 }, Number.POSITIVE_INFINITY),
+    ).toEqual([]);
+
+    // 3D negative coordinates, multi-cell move/remove, snapshot isolation, NaN/Infinity guards
+    const sh3 = createSpatialHash3D(10);
+    sh3.insert(1, {
+      min: { x: -25, y: -15, z: -30 },
+      max: { x: 5, y: 15, z: 5 },
+    });
+    expect(sh3.queryPoint({ x: -20, y: -10, z: -20 })).toEqual([1]);
+
+    sh3.insert(1, {
+      min: { x: 50, y: 50, z: 50 },
+      max: { x: 60, y: 60, z: 60 },
+    });
+    expect(
+      sh3.queryBox({
+        min: { x: -25, y: -15, z: -30 },
+        max: { x: 5, y: 15, z: 5 },
+      }),
+    ).toEqual([]);
+    expect(sh3.queryPoint({ x: 55, y: 55, z: 55 })).toEqual([1]);
+
+    const snap3 = sh3.snapshot();
+    (snap3.entries[0]![1].min as { x: number }).x = -8888;
+    expect(sh3.getBounds(1)?.min.x).toBe(50);
+
+    expect(() =>
+      sh3.insert(1, {
+        min: { x: Number.NaN, y: 0, z: 0 },
+        max: { x: 1, y: 1, z: 1 },
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      sh3.insert(2, {
+        min: { x: Number.NEGATIVE_INFINITY, y: 0, z: 0 },
+        max: { x: Number.POSITIVE_INFINITY, y: 1, z: 1 },
+      }),
+    ).toThrow(RangeError);
+    expect(() => sh3.insertPoint(2, 0, Number.NaN, 0, 1)).toThrow(RangeError);
+    expect(sh3.size).toBe(1);
+    expect(sh3.queryPoint({ x: 55, y: 55, z: 55 })).toEqual([1]);
+
+    expect(
+      sh3.queryBox({
+        min: { x: Number.NEGATIVE_INFINITY, y: 0, z: 0 },
+        max: { x: Number.POSITIVE_INFINITY, y: 100, z: 100 },
+      }),
+    ).toEqual([]);
+    expect(sh3.queryPoint({ x: 0, y: Number.NaN, z: 0 })).toEqual([]);
+    expect(sh3.queryRadius({ x: 0, y: 0, z: Number.NaN }, 10)).toEqual([]);
+    expect(
+      sh3.queryRadius({ x: 0, y: 0, z: 0 }, Number.POSITIVE_INFINITY),
+    ).toEqual([]);
+  });
+
+  it('guards findPathGrid2D & findPathGraph against NaN/0 maxSteps, zero-weight cycles, and negative-weight edges', () => {
+    // Grid: maxSteps: NaN falls back to default grid budget (does not disable budget!)
+    const nanGrid = findPathGrid2D({
+      width: 4,
+      height: 4,
+      start: { x: 0, y: 0 },
+      goal: { x: 3, y: 3 },
+      isWalkable: () => true,
+      maxSteps: Number.NaN,
+    });
+    expect(nanGrid.found).toBe(true);
+    expect(nanGrid.budgetExhausted).toBe(false);
+
+    // Grid: maxSteps: 0 returns budgetExhausted: true cleanly (even on start === goal)
+    const zeroBudgetGridSame = findPathGrid2D({
+      width: 4,
+      height: 4,
+      start: { x: 1, y: 1 },
+      goal: { x: 1, y: 1 },
+      isWalkable: () => true,
+      maxSteps: 0,
+    });
+    expect(zeroBudgetGridSame).toEqual({
+      found: false,
+      path: [],
+      cost: 0,
+      explored: 0,
+      budgetExhausted: true,
+    });
+    const zeroBudgetGridDiff = findPathGrid2D({
+      width: 4,
+      height: 4,
+      start: { x: 0, y: 0 },
+      goal: { x: 3, y: 3 },
+      isWalkable: () => true,
+      maxSteps: 0,
+    });
+    expect(zeroBudgetGridDiff.budgetExhausted).toBe(true);
+    expect(zeroBudgetGridDiff.explored).toBe(0);
+
+    // Grid: zero-weight cells terminate cleanly, negative-weight cells are skipped
+    const zeroWeightGrid = findPathGrid2D({
+      width: 3,
+      height: 3,
+      start: { x: 0, y: 0 },
+      goal: { x: 2, y: 2 },
+      isWalkable: () => true,
+      cellCost: () => 0,
+    });
+    expect(zeroWeightGrid.found).toBe(true);
+    expect(zeroWeightGrid.cost).toBe(0);
+
+    const negWeightGrid = findPathGrid2D({
+      width: 3,
+      height: 1,
+      start: { x: 0, y: 0 },
+      goal: { x: 2, y: 0 },
+      isWalkable: () => true,
+      cellCost: (x) => (x === 1 ? -5 : 1),
+    });
+    expect(negWeightGrid.found).toBe(false);
+
+    // Graph: maxSteps: NaN falls back to default budget (10_000) instead of infinite expansion
+    const nanGraph = findPathGraph({
+      start: 0,
+      goal: -1, // unreachable on infinite positive chain 0 -> 1 -> 2 -> ...
+      neighbors: (n) => [{ to: n + 1, cost: 1 }],
+      maxSteps: Number.NaN,
+    });
+    expect(nanGraph.found).toBe(false);
+    expect(nanGraph.budgetExhausted).toBe(true);
+    expect(nanGraph.explored).toBe(10_000);
+
+    // Graph: maxSteps: 0 returns budgetExhausted: true cleanly
+    const zeroBudgetGraph = findPathGraph({
+      start: 'A',
+      goal: 'A',
+      neighbors: () => [],
+      maxSteps: 0,
+    });
+    expect(zeroBudgetGraph).toEqual({
+      found: false,
+      path: [],
+      cost: 0,
+      explored: 0,
+      budgetExhausted: true,
+    });
+
+    // Graph: zero-weight cycles terminate cleanly and negative-weight edges are ignored
+    const zeroCycleGraph: Record<string, readonly { to: string; cost: number }[]> = {
+      A: [
+        { to: 'B', cost: 0 },
+        { to: 'C', cost: -10 }, // invalid negative edge must be ignored
+      ],
+      B: [
+        { to: 'A', cost: 0 }, // zero-cost cycle back to A
+        { to: 'C', cost: 0 },
+      ],
+      C: [],
+    };
+    const zeroCycleRes = findPathGraph({
+      start: 'A',
+      goal: 'C',
+      neighbors: (n) => zeroCycleGraph[n] ?? [],
+    });
+    expect(zeroCycleRes.found).toBe(true);
+    expect(zeroCycleRes.path).toEqual(['A', 'B', 'C']);
+    expect(zeroCycleRes.cost).toBe(0);
+  });
 });

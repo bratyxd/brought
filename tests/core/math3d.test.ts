@@ -456,4 +456,245 @@ describe('brought deterministic 3D & quaternion math helpers', () => {
     expect(mid2.scaleY).toBe(2);
     expect(Math.abs(mid2.rotation)).toBeCloseTo(Math.PI, 6);
   });
+
+  it('handles Euler gimbal locks across all 6 orders, quatLookRotation matrix branches, 180-deg rotations, antipodal slerp, and quatSpring edge cases', () => {
+    const orders: readonly EulerOrder[] = [
+      'XYZ',
+      'YXZ',
+      'ZXY',
+      'ZYX',
+      'YZX',
+      'XZY',
+    ];
+    for (const order of orders) {
+      for (const sign of [1, -1] as const) {
+        const lockAngle = sign * (Math.PI / 2);
+        const middleAxis = order[1];
+        const sample =
+          middleAxis === 'Y'
+            ? { x: 0.4, y: lockAngle, z: -0.7 }
+            : middleAxis === 'X'
+              ? { x: lockAngle, y: 0.4, z: -0.7 }
+              : { x: 0.4, y: -0.7, z: lockAngle };
+        const q = quatFromEuler(sample, order);
+        const extracted = quatToEuler(q, order);
+        expect(Number.isFinite(extracted.x)).toBe(true);
+        expect(Number.isFinite(extracted.y)).toBe(true);
+        expect(Number.isFinite(extracted.z)).toBe(true);
+        const reconstructed = quatFromEuler(extracted, order);
+        expect(quatAngleBetween(q, reconstructed)).toBeLessThan(1e-6);
+      }
+    }
+
+    // quatLookRotation: all 4 matrix trace branches + antiparallel -up + zero up + zero forward
+    const lookCases: readonly {
+      readonly forward: { readonly x: number; readonly y: number; readonly z: number };
+      readonly up: { readonly x: number; readonly y: number; readonly z: number };
+    }[] = [
+      // trace > 0 (identity)
+      { forward: { x: 0, y: 0, z: 1 }, up: { x: 0, y: 1, z: 0 } },
+      // trace <= 0, m00 largest: xAxis=(1,0,0), yAxis=(0,-1,0), zAxis=(0,0,-1)
+      { forward: { x: 0, y: 0, z: -1 }, up: { x: 0, y: -1, z: 0 } },
+      // trace <= 0, m11 largest: xAxis=(-1,0,0), yAxis=(0,1,0), zAxis=(0,0,-1)
+      { forward: { x: 0, y: 0, z: -1 }, up: { x: 0, y: 1, z: 0 } },
+      // trace <= 0, m22 largest: xAxis=(-1,0,0), yAxis=(0,-1,0), zAxis=(0,0,1)
+      { forward: { x: 0, y: 0, z: 1 }, up: { x: 0, y: -1, z: 0 } },
+      // antiparallel -up
+      { forward: { x: 0, y: -1, z: 0 }, up: { x: 0, y: 1, z: 0 } },
+      { forward: { x: 0, y: 1, z: 0 }, up: { x: 0, y: -1, z: 0 } },
+      // zero up vector fallback
+      { forward: { x: 1, y: 2, z: -3 }, up: VEC3_ZERO },
+    ];
+    for (const c of lookCases) {
+      const q = quatLookRotation(c.forward, c.up);
+      expect(Number.isFinite(q.x)).toBe(true);
+      expect(Number.isFinite(q.y)).toBe(true);
+      expect(Number.isFinite(q.z)).toBe(true);
+      expect(Number.isFinite(q.w)).toBe(true);
+      const lenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+      expect(lenSq).toBeCloseTo(1, 10);
+      const expectedFwd = vec3NormalizeOr(c.forward, VEC3_FORWARD);
+      const actualFwd = quatForward(q);
+      expect(actualFwd.x).toBeCloseTo(expectedFwd.x, 10);
+      expect(actualFwd.y).toBeCloseTo(expectedFwd.y, 10);
+      expect(actualFwd.z).toBeCloseTo(expectedFwd.z, 10);
+    }
+    expect(quatLookRotation(VEC3_ZERO, VEC3_UP)).toEqual(QUAT_IDENTITY);
+
+    // quatFromToRotation: 180° along X, Y, Z, and arbitrary diagonal axes
+    const flipAxes = [
+      { x: 1, y: 0, z: 0 },
+      { x: 0, y: 1, z: 0 },
+      { x: 0, y: 0, z: 1 },
+      { x: 1, y: 2, z: -3 },
+    ];
+    for (const axis of flipAxes) {
+      const from = vec3NormalizeOr(axis, VEC3_RIGHT);
+      const to = { x: -from.x, y: -from.y, z: -from.z };
+      const q = quatFromToRotation(from, to);
+      const rotated = vec3RotateByQuat(from, q);
+      expect(rotated.x).toBeCloseTo(to.x, 10);
+      expect(rotated.y).toBeCloseTo(to.y, 10);
+      expect(rotated.z).toBeCloseTo(to.z, 10);
+      expect(quatAngleBetween(QUAT_IDENTITY, q)).toBeCloseTo(Math.PI, 9);
+    }
+    expect(quatFromToRotation(VEC3_ZERO, VEC3_UP)).toEqual(QUAT_IDENTITY);
+
+    // quatSlerp: antipodal (q, -q) and 180° separation
+    const sampleQ = quatFromEuler({ x: 0.3, y: -0.5, z: 0.2 });
+    const negSampleQ = {
+      x: -sampleQ.x,
+      y: -sampleQ.y,
+      z: -sampleQ.z,
+      w: -sampleQ.w,
+    };
+    const slerpAntipodal = quatSlerp(sampleQ, negSampleQ, 0.5);
+    expect(quatAngleBetween(sampleQ, slerpAntipodal)).toBeLessThan(1e-10);
+
+    const q180 = quatFromAxisAngle(VEC3_UP, Math.PI);
+    const slerpHalf180 = quatSlerp(QUAT_IDENTITY, q180, 0.5);
+    expect(Number.isFinite(slerpHalf180.w)).toBe(true);
+    expect(quatAngleBetween(QUAT_IDENTITY, slerpHalf180)).toBeCloseTo(
+      Math.PI / 2,
+      10,
+    );
+
+    // quatSpring at angle = π, dt = 0, dt = 1000, dampingRatio = 0
+    const piStart = { value: QUAT_IDENTITY, angularVelocity: VEC3_ZERO };
+    const springZeroDt = quatSpring(
+      piStart,
+      q180,
+      { frequencyHz: 4, dampingRatio: 1 },
+      0,
+    );
+    expect(springZeroDt).toEqual(piStart);
+
+    const springPiStep = quatSpring(
+      piStart,
+      q180,
+      { frequencyHz: 4, dampingRatio: 1 },
+      1 / 60,
+    );
+    expect(Number.isFinite(springPiStep.value.w)).toBe(true);
+    expect(Number.isFinite(springPiStep.angularVelocity.y)).toBe(true);
+
+    const springHugeDt = quatSpring(
+      piStart,
+      q180,
+      { frequencyHz: 4, dampingRatio: 1 },
+      1000,
+    );
+    expect(Number.isFinite(springHugeDt.value.w)).toBe(true);
+    expect(quatAngleBetween(springHugeDt.value, q180)).toBeLessThan(1e-6);
+
+    const springUndamped = quatSpring(
+      piStart,
+      quatFromEulerY(Math.PI / 2),
+      { frequencyHz: 2, dampingRatio: 0 },
+      1 / 60,
+    );
+    expect(Number.isFinite(springUndamped.value.w)).toBe(true);
+    expect(
+      springUndamped.value.x * springUndamped.value.x +
+        springUndamped.value.y * springUndamped.value.y +
+        springUndamped.value.z * springUndamped.value.z +
+        springUndamped.value.w * springUndamped.value.w,
+    ).toBeCloseTo(1, 10);
+  });
+
+  it('scales Plane.make constant for unnormalized normals and rejects inverted boxes and non-finite ray inputs', () => {
+    // 2y - 10 = 0  <=>  y - 5 = 0  (plane at y = 5)
+    const scaledPlane = Plane.make({ x: 0, y: 2, z: 0 }, -10);
+    expect(scaledPlane.normal).toEqual({ x: 0, y: 1, z: 0 });
+    expect(scaledPlane.constant).toBe(-5);
+    expect(Plane.distanceToPoint(scaledPlane, { x: 0, y: 5, z: 0 })).toBe(0);
+    expect(Plane.distanceToPoint(scaledPlane, { x: 0, y: 8, z: 0 })).toBe(3);
+
+    // 3x + 4y - 25 = 0  (|n| = 5 => (0.6, 0.8, 0), constant = -5)
+    const diagPlane = Plane.make({ x: 3, y: 4, z: 0 }, -25);
+    expect(diagPlane.normal.x).toBeCloseTo(0.6, 12);
+    expect(diagPlane.normal.y).toBeCloseTo(0.8, 12);
+    expect(diagPlane.constant).toBeCloseTo(-5, 12);
+    expect(Plane.distanceToPoint(diagPlane, { x: 3, y: 4, z: 0 })).toBeCloseTo(
+      0,
+      12,
+    );
+
+    // Inverted Box3 (min > max) MUST return null even for oblique rays
+    const invertedBox: Box3 = {
+      min: { x: 1, y: 1, z: 1 },
+      max: { x: -1, y: -1, z: -1 },
+    };
+    expect(
+      rayBox3(
+        { origin: { x: -5, y: -5, z: -5 }, direction: { x: 1, y: 1, z: 1 } },
+        invertedBox,
+      ),
+    ).toBeNull();
+    expect(
+      rayBox3(
+        { origin: { x: -5, y: 0, z: 0 }, direction: { x: 1, y: 0, z: 0 } },
+        { min: { x: 2, y: -1, z: -1 }, max: { x: -2, y: 1, z: 1 } },
+      ),
+    ).toBeNull();
+
+    // Non-finite ray/box/plane inputs return null (never NaN hit points)
+    const unitBox: Box3 = {
+      min: { x: -1, y: -1, z: -1 },
+      max: { x: 1, y: 1, z: 1 },
+    };
+    expect(
+      rayBox3(
+        {
+          origin: { x: 0, y: 0, z: -5 },
+          direction: { x: 0, y: 0, z: Number.POSITIVE_INFINITY },
+        },
+        unitBox,
+      ),
+    ).toBeNull();
+    expect(
+      rayBox3(
+        {
+          origin: { x: Number.NaN, y: 0, z: -5 },
+          direction: { x: 0, y: 0, z: 1 },
+        },
+        unitBox,
+      ),
+    ).toBeNull();
+    expect(
+      rayBox3(
+        { origin: { x: 0, y: 0, z: -5 }, direction: { x: 0, y: 0, z: 1 } },
+        {
+          min: { x: Number.NEGATIVE_INFINITY, y: -1, z: -1 },
+          max: { x: 1, y: 1, z: 1 },
+        },
+      ),
+    ).toBeNull();
+
+    const yPlane: Plane = { normal: VEC3_UP, constant: 0 };
+    expect(
+      rayPlane(
+        {
+          origin: { x: 0, y: 10, z: 0 },
+          direction: { x: 0, y: Number.NEGATIVE_INFINITY, z: 0 },
+        },
+        yPlane,
+      ),
+    ).toBeNull();
+    expect(
+      rayPlane(
+        {
+          origin: { x: 0, y: 10, z: 0 },
+          direction: { x: 0, y: Number.NaN, z: 0 },
+        },
+        yPlane,
+      ),
+    ).toBeNull();
+    expect(
+      rayPlane(
+        { origin: { x: 0, y: 10, z: 0 }, direction: { x: 0, y: -1, z: 0 } },
+        { normal: VEC3_UP, constant: Number.POSITIVE_INFINITY },
+      ),
+    ).toBeNull();
+  });
 });

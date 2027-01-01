@@ -750,7 +750,11 @@ export class SaveChunkWriter {
     value: unknown,
     flags: number = 0,
   ): boolean {
-    const encoded = textEncoder.encode(JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) {
+      return false;
+    }
+    const encoded = textEncoder.encode(serialized);
     return this.writeChunk(id, version, encoded, flags);
   }
 

@@ -58,6 +58,16 @@ describe('brought/save path hardening, IEEE CRC32, compression, BSAV & chunks', 
     expect(sanitizeSaveKey('settings.json')).toBe('settings.json');
     expect(sanitizeSaveKey('slot_1.bsav')).toBe('slot_1.bsav');
 
+    // Internal backup/temp suffixes (.bak, .tmp, .brought-tmp.*) are neutralized so user slots stay listable
+    expect(sanitizeSaveKey('my.bak')).toBe('my_bak');
+    expect(sanitizeSaveKey('MY.BAK')).toBe('MY_BAK');
+    expect(sanitizeSaveKey('draft.tmp')).toBe('draft_tmp');
+    expect(sanitizeSaveKey('foo.brought-tmp.1')).toBe('foo_brought-tmp_1');
+    expect(isBackupOrTempKey(sanitizeSaveKey('my.bak'))).toBe(false);
+    expect(isBackupOrTempKey(sanitizeSaveKey('draft.tmp'))).toBe(false);
+    expect(isBackupOrTempKey(sanitizeSaveKey('foo.brought-tmp.1'))).toBe(false);
+    expect(isBackupOrTempKey('foo.brought-tmp.1')).toBe(true);
+
     // Multi-byte UTF-8 224-byte rune-boundary cap (3-byte CJK & 4-byte emoji)
     const longCjk = '日本語保存'.repeat(30); // 150 chars = 450 UTF-8 bytes
     const safeCjk = sanitizeSaveKey(longCjk);
@@ -209,6 +219,10 @@ describe('brought/save path hardening, IEEE CRC32, compression, BSAV & chunks', 
 
     // Invalid ID 0n rejected cleanly
     expect(writer.writeChunk(0n, 1, new Uint8Array([1]))).toBe(false);
+
+    // Non-JSON-serializable values (undefined / functions) return false instead of writing a 0B corrupt chunk
+    expect(writer.writeJsonChunk('undef', 1, undefined)).toBe(false);
+    expect(writer.writeJsonChunk('fn', 1, () => {})).toBe(false);
 
     const bytes = writer.toUint8Array();
     const reader = SaveChunkReader.from(bytes);

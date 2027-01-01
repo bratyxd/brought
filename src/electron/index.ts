@@ -10,8 +10,13 @@ import {
   type BroughtDisplayInfo,
   type BroughtDisplaySelector,
   type BroughtGameConfig,
+  type BroughtHubConfig,
+  type BroughtLiveOpsConfig,
+  type BroughtLoggingConfig,
   type BroughtPowerEvent,
   type BroughtRendererBackend,
+  type BroughtSaveConfig,
+  type BroughtTuioConfig,
   type BroughtWindowMode,
   type ResolvedBroughtGameConfig,
   type TuioBridgeStatus,
@@ -443,6 +448,88 @@ export function configureWebGpuForElectron(
   };
 }
 
+function normalizeTuioConfig(
+  tuio: BroughtTuioConfig | undefined,
+): BroughtTuioConfig | undefined {
+  if (tuio === undefined) {
+    return undefined;
+  }
+  return {
+    enabled: tuio.enabled ?? false,
+    udpPort: tuio.udpPort ?? 3333,
+    udpHost: tuio.udpHost ?? '0.0.0.0',
+    ...(tuio.wsPort !== undefined ? { wsPort: tuio.wsPort } : {}),
+    ...(tuio.wsHost !== undefined ? { wsHost: tuio.wsHost } : {}),
+  };
+}
+
+function normalizeHubConfig(
+  hub: BroughtHubConfig | undefined,
+): BroughtHubConfig | undefined {
+  if (hub === undefined) {
+    return undefined;
+  }
+  return {
+    enabled: hub.enabled ?? false,
+    ...(hub.allowedChannels !== undefined
+      ? { allowedChannels: [...hub.allowedChannels] }
+      : {}),
+  };
+}
+
+function cloneLoggingConfig(
+  logging: BroughtLoggingConfig | undefined,
+): BroughtLoggingConfig | undefined {
+  if (logging === undefined) {
+    return undefined;
+  }
+  return {
+    ...(logging.level !== undefined ? { level: logging.level } : {}),
+    ...(logging.maxEntries !== undefined ? { maxEntries: logging.maxEntries } : {}),
+    ...(logging.maxFileLines !== undefined ? { maxFileLines: logging.maxFileLines } : {}),
+    ...(logging.crashLogMaxLines !== undefined
+      ? { crashLogMaxLines: logging.crashLogMaxLines }
+      : {}),
+    ...(logging.redact !== undefined ? { redact: logging.redact } : {}),
+  };
+}
+
+function cloneSaveConfig(
+  save: BroughtSaveConfig | undefined,
+): BroughtSaveConfig | undefined {
+  if (save === undefined) {
+    return undefined;
+  }
+  return {
+    ...(save.namespace !== undefined ? { namespace: save.namespace } : {}),
+    ...(save.defaultCompression !== undefined
+      ? { defaultCompression: save.defaultCompression }
+      : {}),
+    ...(save.maxUncompressedBytes !== undefined
+      ? { maxUncompressedBytes: save.maxUncompressedBytes }
+      : {}),
+    ...(save.backupOnWrite !== undefined ? { backupOnWrite: save.backupOnWrite } : {}),
+  };
+}
+
+function cloneLiveOpsConfig(
+  liveops: BroughtLiveOpsConfig | undefined,
+): BroughtLiveOpsConfig | undefined {
+  if (liveops === undefined) {
+    return undefined;
+  }
+  return {
+    ...(liveops.enabled !== undefined ? { enabled: liveops.enabled } : {}),
+    ...(liveops.storageKey !== undefined ? { storageKey: liveops.storageKey } : {}),
+    ...(liveops.remoteConfigUrl !== undefined
+      ? { remoteConfigUrl: liveops.remoteConfigUrl }
+      : {}),
+    ...(liveops.syncIntervalMs !== undefined
+      ? { syncIntervalMs: liveops.syncIntervalMs }
+      : {}),
+  };
+}
+
 /**
  * Normalizes a partial {@link BroughtGameConfig} by merging Brought's canonical
  * WebGPU-first renderer and borderless-fullscreen desktop defaults.
@@ -500,6 +587,8 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
   const title = gameConfig.desktop?.title ?? name;
   const appId =
     gameConfig.desktop?.appId ?? `com.brought.${id.replace(/[^a-zA-Z0-9.-]/g, '-')}`;
+  const tuio = normalizeTuioConfig(gameConfig.desktop?.tuio);
+  const hub = normalizeHubConfig(gameConfig.desktop?.hub);
 
   const desktop: ResolvedBroughtGameConfig['desktop'] = {
     ...DEFAULT_BROUGHT_DESKTOP_CONFIG,
@@ -516,7 +605,13 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
       ...(gameConfig.desktop?.allowedPermissions ??
         DEFAULT_BROUGHT_DESKTOP_CONFIG.allowedPermissions),
     ],
+    ...(tuio !== undefined ? { tuio } : {}),
+    ...(hub !== undefined ? { hub } : {}),
   };
+
+  const logging = cloneLoggingConfig(gameConfig.logging);
+  const save = cloneSaveConfig(gameConfig.save);
+  const liveops = cloneLiveOpsConfig(gameConfig.liveops);
 
   return {
     id,
@@ -531,6 +626,9 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
       base: gameConfig.web?.base ?? './',
       outDir: gameConfig.web?.outDir ?? 'dist-web',
     },
+    ...(logging !== undefined ? { logging } : {}),
+    ...(save !== undefined ? { save } : {}),
+    ...(liveops !== undefined ? { liveops } : {}),
   };
 }
 
@@ -755,6 +853,9 @@ export function createBroughtDesktopApp(
     }
   };
 
+  const useExternalCrashRotation =
+    opts.maxCrashLogBytes !== undefined || opts.maxCrashLogFiles !== undefined;
+
   const getCrashLogger = (): CrashLogger => {
     if (crashLogger === null) {
       crashLogger = createCrashLogger(path.join(getUserDataDir(), 'logs'), {
@@ -770,6 +871,7 @@ export function createBroughtDesktopApp(
       logManager = createElectronLogManager(getUserDataDir(), {
         engineMaxLines: config.logging?.maxFileLines,
         crashMaxLines: config.logging?.crashLogMaxLines,
+        manageCrashLog: !useExternalCrashRotation,
         openDir: async (dirPath) => {
           const result = await shell.openPath(dirPath);
           return result === '';
@@ -827,7 +929,11 @@ export function createBroughtDesktopApp(
   };
 
   const recordCrash = (entry: CrashLogEntry, smokeLabel?: string): void => {
-    getCrashLogger().log(entry);
+    if (useExternalCrashRotation) {
+      getCrashLogger().log(entry);
+    } else {
+      getLogManager().recordCrash(entry);
+    }
     try {
       opts.onCrash?.(entry);
     } catch {

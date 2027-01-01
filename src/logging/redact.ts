@@ -45,17 +45,17 @@ const AUTH_SCHEME_REGEX = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
 const EMAIL_REGEX =
   /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
-/** Matches inline query-string, header, or JSON key/value secrets. */
+/** Matches inline query-string, header, or JSON key/value secrets (including camelCase & prefixed/suffixed keys). */
 const INLINE_SECRET_REGEX =
-  /\b(access_token|refresh_token|id_token|api_key|apikey|token|password|passwd|secret|authorization|cookie|session_id|private_key)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&,;}"']+)/gi;
+  /\b([A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|authorization|cookie|session[_-]?id|private[_-]?key|credential)[A-Za-z0-9_-]*)(["']?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s&,;}"']+)/gi;
 
-/** Matches Windows user home paths (`C:\Users\<name>\`, `C:/Users/<name>/`, or JSON-escaped `C:\\Users\\<name>\\`). */
+/** Matches Windows user home paths (`C:\Users\<name>\`, `C:/Users/<name>/`, or JSON-escaped `C:\\Users\\<name>\\`, including space-containing usernames). */
 const WINDOWS_USER_HOME_REGEX =
-  /[A-Za-z]:[/\\]+Users[/\\]+[^/\\\s"'<>|]+([/\\]+)?/gi;
+  /[A-Za-z]:[/\\]+Users[/\\]+(?:[^/\\\s:*?"<>|\r\n,;()[\]{}]+(?: +[^\s/\\:*?"<>|\r\n,;()[\]{}]+){0,3}([/\\]+)|[^/\\\s:*?"<>|\r\n,;()[\]{}]+)/gi;
 
-/** Matches macOS (`/Users/<name>/`) and Linux (`/home/<name>/`) home paths. */
+/** Matches macOS (`/Users/<name>/`) and Linux (`/home/<name>/`) home paths (including space-containing usernames). */
 const POSIX_USER_HOME_REGEX =
-  /(^|[\s"'(=:,[])(?:\/Users\/|\/home\/)[^/\s"'<>|]+(\/)?/g;
+  /(^|[\s"'(=:,[])(?:\/Users\/|\/home\/)(?:[^/\s"'<>|\r\n,;()[\]{}]+(?: +[^\s/"'<>|\r\n,;()[\]{}]+){0,3}(\/)|[^/\s"'<>|\r\n,;()[\]{}]+)/g;
 
 const DEFAULT_REDACT_OPTIONS: Required<Omit<RedactOptions, 'extraSensitiveKeys'>> = {
   maxDepth: 10,

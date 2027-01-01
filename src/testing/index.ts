@@ -228,12 +228,26 @@ export function assertSnapshotRoundTrip(
 export interface VerifyDeterminismOptions<
   R extends Parameters<typeof Snapshot.save>[0],
 > {
-  /** Factory that builds a fresh, identically seeded Ritmo runtime. */
+  /**
+   * Pure, repeatable factory that builds a fresh, identically seeded Ritmo
+   * runtime on every invocation. Must not depend on external mutable counters
+   * or shared state because `verifyDeterminism` invokes it at least twice (and
+   * may invoke it again for `Determinism.check` or culprit-system tracing on
+   * divergence).
+   */
   readonly createRuntime: () => R;
   /** Number of fixed ticks to execute on both runtimes. */
   readonly ticks: number;
-  /** Runs one fixed tick on the supplied runtime. */
-  readonly step: (runtime: R, tickIndex: number) => Result.Result<void, unknown> | void;
+  /**
+   * Runs one fixed tick on the supplied runtime (e.g., to inject scripted
+   * per-tick inputs or run multiple schedules).
+   *
+   * Supply either `step` or `schedule`. When `step` is provided,
+   * `Determinism.check(schedule)` is intentionally skipped so `deepCheck` never
+   * contradicts a custom scripted `step`; on divergence with debug runtimes,
+   * culprit-system tracing replays `step` directly.
+   */
+  readonly step?: (runtime: R, tickIndex: number) => Result.Result<void, unknown> | void;
   /**
    * When `true` (default), compares `Snapshot.checksum` after every single tick
    * to pinpoint the exact first tick of divergence. Set `false` to compare only
@@ -246,15 +260,18 @@ export interface VerifyDeterminismOptions<
    */
   readonly verifySnapshotRoundTrip?: boolean;
   /**
-   * Enable deep `Desync.compare` + `Determinism.check` / system-trace diagnostics
-   * on divergence (and transient-component inspection when `schedule` + debug
-   * runtimes are supplied). Defaults to `true`.
+   * Enable deep `Desync.compare` + `Determinism.check` (when `step` is omitted)
+   * and system-trace diagnostics on divergence. Defaults to `true`.
    */
   readonly deep?: boolean;
   /**
-   * Optional single Ritmo schedule to inspect via `Determinism.check` (when runtimes
-   * are created with `Debug.enable(...)`), pinpointing exact diverging paths
-   * (including transient components) and culprit system names.
+   * Optional single Ritmo schedule to tick (when `step` is omitted) and inspect
+   * via `Determinism.check` on debug runtimes, pinpointing exact diverging
+   * paths (including transient components) and culprit system names.
+   *
+   * Use `schedule` without `step` to enable `Determinism.check`; pair with
+   * `step` only when custom per-tick scripting is needed (in which case
+   * `Determinism.check` is skipped).
    */
   readonly schedule?: ExecutableScheduleDefinition<any, any, any, any, any>;
   /** Optional `HostClock` used when running `Determinism.check`. Defaults to `HostClock.test()`. */
@@ -316,13 +333,14 @@ function stableSerialize(value: unknown): string {
 }
 
 function locateDivergingSystemWithStep<R extends Parameters<typeof Snapshot.save>[0]>(
-  options: VerifyDeterminismOptions<R>,
+  createRuntime: () => R,
+  runStep: (runtime: R, tickIndex: number) => Result.Result<void, unknown> | void,
   divergedAtTick: number,
 ): string | undefined {
   const stops: Array<() => void> = [];
   try {
-    const a = options.createRuntime();
-    const b = options.createRuntime();
+    const a = createRuntime();
+    const b = createRuntime();
     if (!hasDebugHandle(a) || !hasDebugHandle(b) || a === b) {
       return undefined;
     }
@@ -356,11 +374,11 @@ function locateDivergingSystemWithStep<R extends Parameters<typeof Snapshot.save
         }
       }
 
-      const rA = options.step(a, tick);
+      const rA = runStep(a, tick);
       if (rA !== undefined && !rA.ok) {
         return undefined;
       }
-      const rB = options.step(b, tick);
+      const rB = runStep(b, tick);
       if (rB !== undefined && !rB.ok) {
         return undefined;
       }
@@ -391,14 +409,32 @@ function locateDivergingSystemWithStep<R extends Parameters<typeof Snapshot.save
  * Runs two independently constructed Ritmo runtimes for `ticks` steps and
  * compares their canonical `Snapshot.checksum` values (and final snapshots).
  *
- * When runs diverge (or when `deep: true` with `schedule` + debug runtimes),
- * enriches the report with `Desync.compare` diffs and `Determinism.check` /
- * system-trace diagnostics naming the first diverging path and culprit system.
+ * `options.createRuntime` must be pure and repeatable (invoked at least twice,
+ * and re-invoked on divergence or when running `Determinism.check`).
+ *
+ * When `step` is omitted and `schedule` is supplied on debug runtimes, runs
+ * `Determinism.check` to inspect transient components and culprit systems.
+ * When a custom `step` is supplied, `Determinism.check(schedule)` is skipped so
+ * `deepCheck` never contradicts scripted inputs; on divergence with debug
+ * runtimes, `Desync.compare` + system-trace replay over `step` pinpoint the
+ * exact diverging path and culprit system.
  */
 export function verifyDeterminism<
   R extends Parameters<typeof Snapshot.save>[0],
 >(options: VerifyDeterminismOptions<R>): DeterminismReport {
   assertValidTickCount(options.ticks);
+  const hasCustomStep = options.step !== undefined;
+  if (!hasCustomStep && options.schedule === undefined) {
+    throw new Error('verifyDeterminism requires either `step` or `schedule`.');
+  }
+  const runStep: (
+    runtime: R,
+    tickIndex: number,
+  ) => Result.Result<void, unknown> | void =
+    options.step ??
+    ((runtime: R) =>
+      (runtime as unknown as TickableRuntime<unknown>).tick(options.schedule!));
+
   const checkEveryTick = options.checkEveryTick ?? true;
   const verifyRoundTrip = options.verifySnapshotRoundTrip ?? true;
   const deep = options.deep ?? true;
@@ -423,13 +459,13 @@ export function verifyDeterminism<
   };
 
   for (let i = 0; i < options.ticks; i++) {
-    const resA = options.step(runtimeA, i);
+    const resA = runStep(runtimeA, i);
     if (resA !== undefined && !resA.ok) {
       throw new Error(
         `Runtime A failed at tick ${i}: ${JSON.stringify(resA.error)}`,
       );
     }
-    const resB = options.step(runtimeB, i);
+    const resB = runStep(runtimeB, i);
     if (resB !== undefined && !resB.ok) {
       throw new Error(
         `Runtime B failed at tick ${i}: ${JSON.stringify(resB.error)}`,
@@ -483,7 +519,13 @@ export function verifyDeterminism<
   let divergingPath: string | undefined;
   let divergingSystem: string | undefined;
 
-  if (deep && options.schedule !== undefined && hasDebugHandle(runtimeA) && typeof runtimeA.tryTick === 'function') {
+  if (
+    !hasCustomStep &&
+    deep &&
+    options.schedule !== undefined &&
+    hasDebugHandle(runtimeA) &&
+    typeof runtimeA.tryTick === 'function'
+  ) {
     const schedule = options.schedule;
     const hostClock = options.hostClock ?? HostClock.test();
     deepCheck = Determinism.check(
@@ -521,7 +563,11 @@ export function verifyDeterminism<
     }
 
     if (divergingSystem === undefined && divergedAtTick !== null && hasDebugHandle(runtimeA)) {
-      divergingSystem = locateDivergingSystemWithStep(options, divergedAtTick);
+      divergingSystem = locateDivergingSystemWithStep(
+        options.createRuntime,
+        runStep,
+        divergedAtTick,
+      );
     }
   }
 

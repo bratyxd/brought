@@ -78,6 +78,35 @@ export interface FatalErrorOverlayHandle {
   dismiss(): void;
 }
 
+function safeJsonStringify(value: unknown, space?: number): string {
+  const seen = new WeakSet<object>();
+  try {
+    const serialized = JSON.stringify(
+      value,
+      (_key, val: unknown) => {
+        if (typeof val === 'bigint') {
+          return `${val.toString()}n`;
+        }
+        if (typeof val === 'object' && val !== null) {
+          if (seen.has(val)) {
+            return '[Circular]';
+          }
+          seen.add(val);
+        }
+        return val;
+      },
+      space,
+    );
+    return serialized ?? String(value);
+  } catch {
+    try {
+      return String(value);
+    } catch {
+      return '[Unserializable]';
+    }
+  }
+}
+
 function formatErrorMessage(error: unknown): {
   readonly message: string;
   readonly stack?: string;
@@ -91,11 +120,7 @@ function formatErrorMessage(error: unknown): {
   if (typeof error === 'string') {
     return { message: error };
   }
-  try {
-    return { message: JSON.stringify(error) };
-  } catch {
-    return { message: String(error) };
-  }
+  return { message: safeJsonStringify(error) };
 }
 
 function collectDiagnosticsText(
@@ -129,7 +154,28 @@ function collectDiagnosticsText(
     stack: formatted.stack,
   };
 
-  return JSON.stringify(payload, null, 2);
+  try {
+    const seen = new WeakSet<object>();
+    const serialized = JSON.stringify(
+      payload,
+      (_key, val: unknown) => {
+        if (typeof val === 'bigint') {
+          return `${val.toString()}n`;
+        }
+        if (typeof val === 'object' && val !== null) {
+          if (seen.has(val)) {
+            return '[Circular]';
+          }
+          seen.add(val);
+        }
+        return val;
+      },
+      2,
+    );
+    return serialized ?? safeJsonStringify({ ...payload, extra: '[Unserializable]' }, 2);
+  } catch {
+    return safeJsonStringify({ ...payload, extra: '[Unserializable]' }, 2);
+  }
 }
 
 function styleButton(

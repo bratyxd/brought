@@ -106,10 +106,15 @@ export interface MusicController {
   /**
    * Smoothly duck music gain to `factor` in `[0, 1]` over `attackSeconds`.
    * Applied per-instance so user `'music'` bus volume is never clobbered.
+   * Supply an optional `token` when multiple concurrent systems duck music simultaneously
+   * (the lowest active factor wins, and releasing one token restores to the next active token).
    */
-  duck(factor: number, attackSeconds?: number): void;
-  /** Smoothly restore music ducking back to `1` over `releaseSeconds`. */
-  unduck(releaseSeconds?: number): void;
+  duck(factor: number, attackSeconds?: number, token?: string): void;
+  /**
+   * Smoothly restore music ducking back toward `1` (or the next active duck token)
+   * over `releaseSeconds`.
+   */
+  unduck(releaseSeconds?: number, token?: string): void;
   /**
    * Advance active crossfades, fade-outs, and ducking ramps by `dtSeconds`.
    * Call once per frame from your game/view loop (never uses `Ticker.shared`).
@@ -209,11 +214,23 @@ export function createMusicController(
   let disposed = false;
 
   // Ducking ramp state (strictly independent of audio.getVolume('music')).
+  // Keyed duck stack prevents concurrent duck callers from clobbering each other.
+  const activeDucks = new Map<string, number>();
   let duckGain = 1;
   let duckStartGain = 1;
   let duckTargetGain = 1;
   let duckElapsed = 0;
   let duckDuration = 0;
+
+  const computeEffectiveDuckTarget = (): number => {
+    let target = 1;
+    for (const factor of activeDucks.values()) {
+      if (factor < target) {
+        target = factor;
+      }
+    }
+    return target;
+  };
 
   let activeTrack: ActiveMusicTrack | null = null;
   const fadingOut: FadingOutTrack[] = [];
@@ -342,13 +359,6 @@ export function createMusicController(
       return true;
     }
 
-    // Move currently active track to equal-power fade-out (or stop immediately).
-    if (crossfadeSeconds <= 0) {
-      stopAllFadingOut();
-    }
-    moveActiveToFadeOut(crossfadeSeconds);
-
-    const hasOutgoing = fadingOut.length > 0;
     const fadeDuration = crossfadeSeconds;
     const initialInGain = fadeDuration > 0 ? 0 : 1;
     const initialVolume = clamp01(
@@ -358,6 +368,8 @@ export function createMusicController(
     let initialPhase: 'intro' | 'loop' = 'loop';
     let handle: AudioPlaybackHandle | null = null;
 
+    // Start the incoming track BEFORE stopping or fading out the active track so
+    // a missing alias (`audio.play() === null`) preserves current BGM uninterrupted.
     if (introAlias !== undefined && introAlias.length > 0) {
       handle = audio.play(introAlias, {
         channel,
@@ -384,12 +396,14 @@ export function createMusicController(
     }
 
     if (handle === null) {
-      // If nothing could play and we weren't crossfading, ensure clean idle state.
-      if (!hasOutgoing) {
-        stopAllFadingOut();
-      }
       return false;
     }
+
+    // Now that the incoming track started cleanly, transition the outgoing track.
+    if (crossfadeSeconds <= 0) {
+      stopAllFadingOut();
+    }
+    moveActiveToFadeOut(crossfadeSeconds);
 
     const nextTrack: ActiveMusicTrack = {
       alias,
@@ -512,16 +526,33 @@ export function createMusicController(
     }
   };
 
-  const duck = (factor: number, attackSeconds?: number): void => {
+  const duck = (
+    factor: number,
+    attackSeconds?: number,
+    token = 'default',
+  ): void => {
+    if (disposed) {
+      return;
+    }
+    const clampedFactor = clamp01(factor);
+    if (clampedFactor >= 1) {
+      activeDucks.delete(token);
+    } else {
+      activeDucks.set(token, clampedFactor);
+    }
     startDuckRamp(
-      factor,
+      computeEffectiveDuckTarget(),
       attackSeconds !== undefined ? attackSeconds : defaultDuckAttackSeconds,
     );
   };
 
-  const unduck = (releaseSeconds?: number): void => {
+  const unduck = (releaseSeconds?: number, token = 'default'): void => {
+    if (disposed) {
+      return;
+    }
+    activeDucks.delete(token);
     startDuckRamp(
-      1,
+      computeEffectiveDuckTarget(),
       releaseSeconds !== undefined
         ? releaseSeconds
         : defaultUnduckReleaseSeconds,
@@ -583,6 +614,7 @@ export function createMusicController(
     }
     disposed = true;
     paused = false;
+    activeDucks.clear();
     moveActiveToFadeOut(0);
     stopAllFadingOut();
   };
