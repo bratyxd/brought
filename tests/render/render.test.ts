@@ -1,14 +1,45 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  BoxShape,
+  BroughtPixiNodeRegistry,
+  ConeShape,
+  Container,
   Container3D,
+  DOMContainer,
+  DepthMapViewer,
+  GlProgram,
+  GpuProgram,
+  GraphDebugOverlay,
+  NodeRegistry,
   Pixi3DNodeRegistry,
+  PointShape,
+  PostEffect,
+  Ray,
+  RenderSync,
+  RitmoRender,
+  SphereShape,
+  UniformGroup,
+  VelocityViewer,
+  WireframePass,
+  applyTransform2D,
   applyTransform3D,
   assertRendererBackend,
+  blendTransform2D,
   blendTransform3D,
+  createEntityPicker,
+  createNodePool,
+  createRaycastHit3D,
+  defaultFilterVert,
   isBroughtDesktopRuntime,
+  isWebGPUSupported,
+  packParticleColor,
+  raycastAll3D,
   resolveRendererPreference,
+  srgbToLinear,
   stepPixi3DUpdatables,
   type Container3DLike,
+  type RaycastHit3D,
+  type Transform2DData,
   type Transform3DData,
 } from '../../src/render/index';
 import { DEFAULT_BROUGHT_RENDERER_CONFIG } from '../../src/shared/types';
@@ -17,6 +48,33 @@ function quatFromAxisY(radians: number) {
   const half = radians / 2;
   return { x: 0, y: Math.sin(half), z: 0, w: Math.cos(half) };
 }
+
+describe('brought/render barrel re-exports', () => {
+  it('re-exports Ritmo render and Pixi/Pixi3D utility symbols cleanly', () => {
+    expect(NodeRegistry).toBeDefined();
+    expect(RenderSync).toBeDefined();
+    expect(RitmoRender.NodeRegistry).toBe(NodeRegistry);
+    expect(RitmoRender.RenderSync).toBe(RenderSync);
+    expect(typeof defaultFilterVert).toBe('string');
+    expect(typeof GlProgram).toBe('function');
+    expect(typeof GpuProgram).toBe('function');
+    expect(typeof UniformGroup).toBe('function');
+    expect(typeof PostEffect).toBe('function');
+    expect(typeof GraphDebugOverlay).toBe('function');
+    expect(typeof WireframePass).toBe('function');
+    expect(typeof DepthMapViewer).toBe('function');
+    expect(typeof VelocityViewer).toBe('function');
+    expect(typeof BoxShape).toBe('function');
+    expect(typeof ConeShape).toBe('function');
+    expect(typeof SphereShape).toBe('function');
+    expect(typeof PointShape).toBe('function');
+    expect(typeof packParticleColor).toBe('function');
+    expect(typeof srgbToLinear).toBe('function');
+    expect(typeof createRaycastHit3D).toBe('function');
+    expect(typeof DOMContainer).toBe('function');
+    expect(typeof isWebGPUSupported).toBe('function');
+  });
+});
 
 describe('resolveRendererPreference', () => {
   it('defaults to WebGPU first with WebGL2 fallback and never includes canvas', () => {
@@ -110,6 +168,119 @@ describe('isBroughtDesktopRuntime & assertRendererBackend', () => {
         warn,
       }),
     ).toThrow(/webgpuRequiredOnDesktop/i);
+  });
+});
+
+describe('BroughtPixiNodeRegistry, EntityPicker & raycastAll3D', () => {
+  it('supports removeFromParent, destroyed guard, onDetach, and node pooling', () => {
+    const world2d = new Container({ label: 'world2d' });
+    const resetSpy = vi.fn();
+    const disposeSpy = vi.fn();
+    const pool = createNodePool<Container>({
+      create: () => new Container(),
+      reset: (node) => {
+        node.position.set(0, 0);
+        resetSpy(node);
+      },
+      dispose: (node) => {
+        disposeSpy(node);
+        if (!node.destroyed) {
+          node.destroy({ children: true });
+        }
+      },
+      maxSize: 2,
+    });
+
+    const registry = BroughtPixiNodeRegistry.make(world2d, { pool });
+    const n1 = registry.ensure(1, () => pool.acquire());
+    const n2 = registry.ensure(2, () => pool.acquire(), 1);
+    expect(n1.parent).toBe(world2d);
+    expect(n2.parent).toBe(n1);
+
+    // Removing parent rescues child to world2d and returns parent to pool without destroying it.
+    expect(registry.remove(1)).toBe(true);
+    expect(n1.parent).toBeNull();
+    expect(n1.destroyed).toBe(false);
+    expect(n2.parent).toBe(world2d);
+    expect(pool.available).toBe(1);
+
+    // Re-acquiring recycles n1 and runs reset.
+    const recycled = registry.ensure(3, () => pool.acquire());
+    expect(recycled).toBe(n1);
+    expect(resetSpy).toHaveBeenCalledTimes(1);
+
+    registry.clear();
+    expect(pool.available).toBe(2);
+    pool.drain();
+    expect(disposeSpy).toHaveBeenCalledTimes(2);
+    expect(n1.destroyed).toBe(true);
+    expect(n2.destroyed).toBe(true);
+  });
+
+  it('destroys detached 2D nodes with { children: true } and skips already-destroyed nodes', () => {
+    const world2d = new Container();
+    const registry = BroughtPixiNodeRegistry.make(world2d);
+    const node = registry.ensure(10, () => new Container());
+    const destroySpy = vi.spyOn(node, 'destroy');
+    node.destroy({ children: true });
+    destroySpy.mockClear();
+
+    registry.remove(10);
+    expect(destroySpy).not.toHaveBeenCalled();
+  });
+
+  it('resolves entities via WeakMap ancestor traversal and trims raycastAll3D stale tail entries', () => {
+    const picker = createEntityPicker<number>();
+    const root3d = new Container3D({ label: 'enemy-root' });
+    const childMesh = new Container3D({ label: 'enemy-arm', parent: root3d });
+    picker.bind(root3d, 77);
+
+    expect(picker.get(root3d)).toBe(77);
+    expect(picker.get(childMesh)).toBeUndefined();
+    expect(picker.resolve(childMesh)).toBe(77);
+    expect(picker.pickFromEvent({ target3D: childMesh })).toBe(77);
+    expect(picker.pickFromHit({ node: childMesh })).toBe(77);
+    expect(picker.unbind(root3d)).toBe(true);
+    expect(picker.resolve(childMesh)).toBeUndefined();
+
+    // Simulate @pixi/3d's raycastAll pitfall: buffer retains 3 stale entries from a previous cast,
+    // while the second cast only returns count = 1 (or 2 hits on the same closed mesh).
+    const hitA = createRaycastHit3D();
+    hitA.node = root3d;
+    hitA.distance = 2;
+    const hitAExit = createRaycastHit3D();
+    hitAExit.node = root3d;
+    hitAExit.distance = 3;
+    const staleHit = createRaycastHit3D();
+    staleHit.node = childMesh;
+    staleHit.distance = 99;
+
+    const sharedBuffer: RaycastHit3D[] = [hitA, hitAExit, staleHit];
+    let nextCount = 2;
+    const mockView = {
+      raycastAll: vi.fn((_ray: Ray, hits: RaycastHit3D[]) => {
+        // Leaves staleHit at index 2 untouched, just like @pixi/3d does.
+        expect(hits).toBe(sharedBuffer);
+        return nextCount;
+      }),
+    };
+
+    const hits = raycastAll3D(mockView, new Ray(), { buffer: sharedBuffer });
+    expect(hits).toHaveLength(2);
+    expect(hits).not.toContain(staleHit);
+
+    // deduplicateNodes collapses closed-mesh entry/exit hits to one nearest hit per node.
+    const deduped = raycastAll3D(mockView, new Ray(), {
+      buffer: sharedBuffer,
+      deduplicateNodes: true,
+    });
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0]).toBe(hitA);
+
+    nextCount = 0;
+    expect(raycastAll3D(mockView, new Ray(), { buffer: sharedBuffer })).toEqual(
+      [],
+    );
   });
 });
 
@@ -245,8 +416,43 @@ describe('Pixi3DNodeRegistry', () => {
   });
 });
 
+describe('blendTransform2D & applyTransform2D', () => {
+  it('interpolates 2D transforms along shortest angular arc and applies cleanly to Container', () => {
+    const from: Transform2DData = {
+      x: 10,
+      y: 20,
+      rotation: Math.PI - 0.1,
+      scaleX: 1,
+      scaleY: 2,
+    };
+    const to: Transform2DData = {
+      x: 30,
+      y: 40,
+      rotation: -Math.PI + 0.1,
+      scaleX: 3,
+      scaleY: 4,
+    };
+
+    const mid = blendTransform2D(from, to, 0.5);
+    expect(mid.x).toBe(20);
+    expect(mid.y).toBe(30);
+    expect(mid.scaleX).toBe(2);
+    expect(mid.scaleY).toBe(3);
+    // Shortest arc across +/-PI lands near +/-PI, not 0.
+    expect(Math.abs(mid.rotation)).toBeCloseTo(Math.PI, 4);
+
+    const node = new Container();
+    applyTransform2D(node, mid);
+    expect(node.position.x).toBe(20);
+    expect(node.position.y).toBe(30);
+    expect(node.scale.x).toBe(2);
+    expect(node.scale.y).toBe(3);
+    expect(node.rotation).toBeCloseTo(mid.rotation, 6);
+  });
+});
+
 describe('blendTransform3D & applyTransform3D', () => {
-  it('linearly interpolates position and scale and slerps unit quaternions', () => {
+  it('linearly interpolates position and scale and slerps unit quaternions via core math3d', () => {
     const from: Transform3DData = {
       position: { x: 0, y: 2, z: -4 },
       rotation: quatFromAxisY(0),
@@ -281,7 +487,6 @@ describe('blendTransform3D & applyTransform3D', () => {
   it('takes the shortest spherical arc when target quaternion has negative dot product', () => {
     const qStart = quatFromAxisY(0.1);
     const qEnd = quatFromAxisY(0.3);
-    // Negated quaternion represents the exact same 3D orientation with negative dot product.
     const negatedEnd = {
       x: -qEnd.x,
       y: -qEnd.y,
@@ -303,7 +508,6 @@ describe('blendTransform3D & applyTransform3D', () => {
     const mid = blendTransform3D(from, to, 0.5);
     const expected = quatFromAxisY(0.2);
 
-    // Alignment |dot| with expected 0.2 rad rotation must be ~1 (not ~0 for the long arc).
     const alignment = Math.abs(
       mid.rotation.x * expected.x +
         mid.rotation.y * expected.y +
@@ -335,14 +539,11 @@ describe('blendTransform3D & applyTransform3D', () => {
     expect(node.scale.y).toBe(0.5);
     expect(node.scale.z).toBe(3);
 
-    // Euler rotation was never written.
     expect(node.rotation.x).toBe(0);
     expect(node.rotation.y).toBe(0);
     expect(node.rotation.z).toBe(0);
     expect(node.rotationDirty).toBe(false);
 
-    // Even after an external Euler write sets rotationDirty = true, applying the same
-    // quaternion must still switch the active rotation back to quaternion.
     node.rotation.y = 1.25;
     expect(node.rotationDirty).toBe(true);
     applyTransform3D(node, transform);
