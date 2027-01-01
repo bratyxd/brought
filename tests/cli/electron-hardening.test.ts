@@ -1,3 +1,4 @@
+import { execSync } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
@@ -163,6 +164,39 @@ describe('userData atomic storage manager', () => {
     if (symlinkCreated) {
       await expect(storage.read('escape.txt')).rejects.toThrow(/escapes/i);
     }
+  });
+
+  it('handles Windows 8.3 short-path root directories consistently with native realpath', async () => {
+    const longRoot = makeTempDir('brought-storage-long-shortpath-');
+    let rootToUse = longRoot;
+    if (process.platform === 'win32') {
+      try {
+        const shortRoot = execSync(`for %I in ("${longRoot}") do @echo %~sI`, {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+        if (shortRoot.length > 0 && existsSync(shortRoot)) {
+          rootToUse = shortRoot;
+        }
+      } catch {
+        // Fall back to longRoot if cmd.exe / 8.3 short names are unavailable.
+      }
+    }
+
+    const storage = createUserDataStorageManager(rootToUse);
+    expect(await storage.read('saves/slot-1.json')).toBeNull();
+    await storage.write('saves/slot-1.json', '{"hp":100}');
+    await storage.write('saves/slot-1.json', '{"hp":90}');
+    expect(await storage.read('saves/slot-1.json')).toBe('{"hp":90}');
+    expect(await storage.readBackup('saves/slot-1.json')).toBe('{"hp":100}');
+    expect(await storage.readWithMeta('saves/slot-1.json')).toEqual({
+      data: '{"hp":90}',
+      loadedFromBackup: false,
+      bytes: 9,
+    });
+    expect(await storage.list('saves/')).toEqual(['saves/slot-1.json']);
+    await storage.remove('saves/slot-1.json');
+    expect(await storage.read('saves/slot-1.json')).toBeNull();
   });
 });
 

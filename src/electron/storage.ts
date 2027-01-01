@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import {
   copyFile,
   lstat,
@@ -234,9 +234,9 @@ export function createUserDataStorageManager(
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
   const keyLocks = new Map<string, Promise<void>>();
 
-  const ensureRootRealPath = (): string => {
-    mkdirSync(resolvedRoot, { recursive: true });
-    return realpathSync(resolvedRoot);
+  const ensureRootRealPath = async (): Promise<string> => {
+    await mkdir(resolvedRoot, { recursive: true });
+    return realpath(resolvedRoot);
   };
 
   const resolveKeyPath = (rawKey: string): { readonly key: string; readonly fullPath: string } => {
@@ -300,7 +300,7 @@ export function createUserDataStorageManager(
     if (!existsSync(resolvedRoot)) {
       return null;
     }
-    const realRoot = realpathSync(resolvedRoot);
+    const realRoot = await realpath(resolvedRoot);
     await assertNoSymlinkEscape(fullPath, realRoot);
 
     try {
@@ -318,7 +318,7 @@ export function createUserDataStorageManager(
     if (!existsSync(resolvedRoot)) {
       return null;
     }
-    const realRoot = realpathSync(resolvedRoot);
+    const realRoot = await realpath(resolvedRoot);
     const bakPath = `${fullPath}${INTERNAL_BACKUP_SUFFIX}`;
     await assertNoSymlinkEscape(bakPath, realRoot);
 
@@ -337,7 +337,7 @@ export function createUserDataStorageManager(
     if (!existsSync(resolvedRoot)) {
       return { data: null, loadedFromBackup: false, bytes: 0 };
     }
-    const realRoot = realpathSync(resolvedRoot);
+    const realRoot = await realpath(resolvedRoot);
     await assertNoSymlinkEscape(fullPath, realRoot);
 
     try {
@@ -381,7 +381,7 @@ export function createUserDataStorageManager(
 
     const { key, fullPath } = resolveKeyPath(rawKey);
     await withKeyLock(key, async () => {
-      const realRoot = ensureRootRealPath();
+      const realRoot = await ensureRootRealPath();
       const parentDir = path.dirname(fullPath);
       await mkdir(parentDir, { recursive: true });
       await assertNoSymlinkEscape(fullPath, realRoot);
@@ -417,7 +417,7 @@ export function createUserDataStorageManager(
       if (!existsSync(resolvedRoot)) {
         return;
       }
-      const realRoot = realpathSync(resolvedRoot);
+      const realRoot = await realpath(resolvedRoot);
       await assertNoSymlinkEscape(fullPath, realRoot);
 
       const bakPath = `${fullPath}${INTERNAL_BACKUP_SUFFIX}`;
@@ -440,7 +440,7 @@ export function createUserDataStorageManager(
       return [];
     }
 
-    const realRoot = realpathSync(resolvedRoot);
+    const realRoot = await realpath(resolvedRoot);
     const results: string[] = [];
 
     const walk = async (dir: string, relPrefix: string): Promise<void> => {
@@ -473,7 +473,7 @@ export function createUserDataStorageManager(
   };
 
   const revealDir = async (): Promise<boolean> => {
-    const realRoot = ensureRootRealPath();
+    const realRoot = await ensureRootRealPath();
     if (!options.openDir) {
       return false;
     }
