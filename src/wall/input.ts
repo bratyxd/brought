@@ -149,12 +149,19 @@ export interface WallPointerTarget {
   };
   setPointerCapture?(pointerId: number): void;
   releasePointerCapture?(pointerId: number): void;
+  focus?(options?: { readonly preventScroll?: boolean }): void;
+  readonly ownerDocument?: {
+    readonly defaultView?: {
+      focus?(): void;
+    } | null;
+  } | null;
 }
 
 /** Structural blur host (usually `window`) releasing active pointer contacts on focus loss. */
 export interface WallBlurTarget {
   addEventListener(type: 'blur', listener: () => void): void;
   removeEventListener(type: 'blur', listener: () => void): void;
+  focus?(): void;
 }
 
 /** Options for {@link WallInputDevice.attachPointerFallback}. */
@@ -912,6 +919,45 @@ export function createWallInput(options: WallInputOptions = {}): WallInputDevice
       activePointers.clear();
     };
 
+    const focusPointerHost = (): void => {
+      // Calling event.preventDefault() on pointerdown suppresses compatibility mousedown
+      // and blocks Chromium/Electron from transferring focus into cross-origin iframes (OOPIFs).
+      // Focus the owning frame/window (and focusable target element) beforehand while the
+      // pointerdown user gesture is active.
+      const focused = new Set<unknown>();
+      const tryFocusView = (candidate: unknown): void => {
+        if (candidate === null || candidate === undefined || focused.has(candidate)) {
+          return;
+        }
+        if (
+          (typeof candidate === 'object' || typeof candidate === 'function') &&
+          typeof (candidate as { readonly focus?: unknown }).focus === 'function'
+        ) {
+          focused.add(candidate);
+          try {
+            (candidate as { focus(): void }).focus();
+          } catch {
+            // Ignore focus failures in headless or restricted contexts.
+          }
+        }
+      };
+
+      const ownerView = element.ownerDocument?.defaultView ?? null;
+      tryFocusView(ownerView);
+      tryFocusView(blurTarget);
+      if (typeof window !== 'undefined') {
+        tryFocusView(window);
+      }
+
+      if (!focused.has(element) && typeof element.focus === 'function') {
+        try {
+          element.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus failures on non-focusable or mock targets.
+        }
+      }
+    };
+
     const onDown = (event: WallPointerEventLike): void => {
       if (!enabled || !isTrackedType(event)) {
         return;
@@ -925,6 +971,7 @@ export function createWallInput(options: WallInputOptions = {}): WallInputDevice
       ) {
         return;
       }
+      focusPointerHost();
       if (preventDefault) {
         event.preventDefault?.();
       }

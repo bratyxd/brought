@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   Descriptor,
   InputCapture,
@@ -11,6 +11,7 @@ import {
   WallInput,
   wallToStage,
   type TuioFrame,
+  type WallBlurTarget,
   type WallInputDevice,
   type WallMessageEventLike,
   type WallPointerEventLike,
@@ -353,6 +354,153 @@ describe('WallInput Ritmo source & drivers (brought/wall)', () => {
     // Callable detach cleans up all listeners
     fallback();
     expect(listeners.get('pointerdown')?.size ?? 0).toBe(0);
+  });
+
+  it('focuses the owning window/frame before calling preventDefault on pointerdown (OOPIF keyboard focus)', () => {
+    expectTypeOf<HTMLCanvasElement>().toExtend<WallPointerTarget>();
+    expectTypeOf<Window>().toExtend<WallBlurTarget>();
+
+    const calls: string[] = [];
+    const listeners = new Map<string, Set<(event: WallPointerEventLike) => void>>();
+
+    const ownerView = {
+      focus() {
+        calls.push('ownerView.focus');
+      },
+    };
+    const fakeBlurTarget = {
+      addEventListener() {},
+      removeEventListener() {},
+      focus() {
+        calls.push('blurTarget.focus');
+      },
+    };
+    const fakeCanvas: WallPointerTarget = {
+      addEventListener(type, listener) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(listener);
+      },
+      removeEventListener(type, listener) {
+        listeners.get(type)?.delete(listener);
+      },
+      getBoundingClientRect() {
+        return { left: 0, top: 0, width: 1000, height: 500 };
+      },
+      ownerDocument: { defaultView: ownerView },
+      focus(options) {
+        calls.push(`element.focus:${String(options?.preventScroll)}`);
+      },
+    };
+
+    const windowFocus = vi.fn(() => {
+      calls.push('window.focus');
+    });
+    vi.stubGlobal('window', { focus: windowFocus });
+
+    try {
+      const wall = WallInput.create();
+      const fallback = wall.attachPointerFallback(fakeCanvas, {
+        blurTarget: fakeBlurTarget,
+      });
+
+      const preventDefault = vi.fn(() => {
+        calls.push('event.preventDefault');
+      });
+
+      for (const listener of listeners.get('pointerdown') ?? []) {
+        listener({
+          clientX: 500,
+          clientY: 250,
+          pointerId: 1,
+          pointerType: 'mouse',
+          button: 0,
+          preventDefault,
+        });
+      }
+
+      expect(preventDefault).toHaveBeenCalledTimes(1);
+      expect(windowFocus).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual([
+        'ownerView.focus',
+        'blurTarget.focus',
+        'window.focus',
+        'element.focus:true',
+        'event.preventDefault',
+      ]);
+
+      // Deduplicates when ownerView === blurTarget === window (standard browser canvas)
+      fallback();
+      calls.length = 0;
+      const sharedWindow = {
+        addEventListener() {},
+        removeEventListener() {},
+        focus() {
+          calls.push('sharedWindow.focus');
+        },
+      };
+      vi.stubGlobal('window', sharedWindow);
+      const sharedCanvas: WallPointerTarget = {
+        ...fakeCanvas,
+        ownerDocument: { defaultView: sharedWindow },
+      };
+      const fallback2 = wall.attachPointerFallback(sharedCanvas, {
+        blurTarget: sharedWindow,
+      });
+
+      for (const listener of listeners.get('pointerdown') ?? []) {
+        listener({
+          clientX: 250,
+          clientY: 250,
+          pointerId: 2,
+          pointerType: 'mouse',
+          button: 0,
+          preventDefault,
+        });
+      }
+      expect(calls).toEqual([
+        'sharedWindow.focus',
+        'element.focus:true',
+        'event.preventDefault',
+      ]);
+
+      // Guards safely when focus() throws on restricted/mock targets
+      fallback2();
+      const throwingCanvas: WallPointerTarget = {
+        ...fakeCanvas,
+        ownerDocument: {
+          defaultView: {
+            focus() {
+              throw new Error('blocked');
+            },
+          },
+        },
+        focus() {
+          throw new Error('blocked');
+        },
+      };
+      const fallback3 = wall.attachPointerFallback(throwingCanvas);
+      const preventDefaultAfterThrow = vi.fn();
+      for (const listener of listeners.get('pointerdown') ?? []) {
+        listener({
+          clientX: 500,
+          clientY: 250,
+          pointerId: 3,
+          pointerType: 'mouse',
+          button: 0,
+          preventDefault: preventDefaultAfterThrow,
+        });
+      }
+      expect(preventDefaultAfterThrow).toHaveBeenCalledTimes(1);
+      expect(wall.snapshot().pressed.some((pt) => pt.x === 0.5 && pt.y === 0.5)).toBe(true);
+
+      fallback3();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('subscribes to Electron desktop tuio bridge via attachTuioBridge and cleans up on dispose', () => {
