@@ -1,73 +1,96 @@
 /**
- * `brought/physics3d` — thin, typed, idempotent-init wrapper around
+ * `brought/physics3d` — deterministic Rapier 3D physics wrapper, collision
+ * layers, heightfield helpers, and full Ritmo ECS integration built on
  * `@dimforge/rapier3d-compat` (base64-inlined WASM; zero bundler plugins,
  * works identically in Vite dev, Electron ASAR, and headless Node Vitest).
+ *
+ * @remarks
+ * **Determinism & Cross-Architecture Caveat**:
+ * Standard npm `@dimforge/rapier3d-compat` is NOT compiled with Rust's
+ * `enhanced-determinism` feature. Same-architecture runs are bit-identical
+ * when stepped with fixed `timestep` and deterministic `eachById` sync;
+ * cross-architecture rollback requires a custom `enhanced-determinism` WASM
+ * build verified with `@typeonce/ritmo-devtools` (`Verify.acrossEngines`).
  */
 import RAPIER from '@dimforge/rapier3d-compat';
-
-import type { Vec3Like } from '../shared/types';
 
 export * from '@dimforge/rapier3d-compat';
 export { RAPIER };
 
-/** Type alias for the `@dimforge/rapier3d-compat` module namespace. */
-export type Rapier3DModule = typeof RAPIER;
+export {
+  DEFAULT_GRAVITY_3D,
+  createWorld3D,
+  initPhysics3D,
+  isPhysics3DInitialized,
+  type CreateWorld3DOptions,
+  type Rapier3DModule,
+} from './world';
 
-/** Default 3D gravity vector (`{ x: 0, y: -9.81, z: 0 }` m/s²). */
-export const DEFAULT_GRAVITY_3D: Vec3Like = Object.freeze({
-  x: 0,
-  y: -9.81,
-  z: 0,
-});
+export {
+  FULL_COLLISION_MASK,
+  MAX_COLLISION_LAYERS,
+  defineCollisionLayers,
+  type CollisionLayerInput,
+  type CollisionLayers,
+} from './layers';
 
-let initPromise: Promise<Rapier3DModule> | null = null;
-let initialized = false;
-
-/**
- * Returns `true` once {@link initPhysics3D} has finished initializing the
- * inlined Rapier 3D WASM module.
- */
-export function isPhysics3DInitialized(): boolean {
-  return initialized;
-}
-
-/**
- * Initializes `@dimforge/rapier3d-compat` once and returns the `RAPIER` module.
- *
- * Safe to call multiple times or concurrently — subsequent calls share the
- * same initialization promise and resolve immediately once ready.
- */
-export async function initPhysics3D(): Promise<Rapier3DModule> {
-  if (initialized) {
-    return RAPIER;
-  }
-  if (initPromise === null) {
-    initPromise = RAPIER.init()
-      .then(() => {
-        initialized = true;
-        return RAPIER;
-      })
-      .catch((error: unknown) => {
-        initPromise = null;
-        throw error;
-      });
-  }
-  return initPromise;
-}
-
-/**
- * Creates a new Rapier 3D `World` with the supplied gravity (defaults to
- * `{ x: 0, y: -9.81, z: 0 }`).
- *
- * Throws a clear error if {@link initPhysics3D} has not been awaited yet.
- */
-export function createWorld3D(
-  gravity: Vec3Like = DEFAULT_GRAVITY_3D,
-): RAPIER.World {
-  if (!initialized) {
-    throw new Error(
-      'Brought physics3d is not initialized. Call and await initPhysics3D() before createWorld3D().',
-    );
-  }
-  return new RAPIER.World({ x: gravity.x, y: gravity.y, z: gravity.z });
-}
+export {
+  VELOCITY_3D_ZERO,
+  activeEventsModeSchema,
+  collider3DSchema,
+  colliderShape3DSchema,
+  createHeightfieldCollider3D,
+  createPhysics3DFragment,
+  createPhysics3DSyncSystems,
+  createPhysicsWorld3DService,
+  createRewindablePhysics3D,
+  moveCharacter3D,
+  overlapEntities3D,
+  raycastAllEntities3D,
+  raycastEntity3D,
+  rebuildPhysicsWorld3D,
+  resolvePhysicsWorld3D,
+  rigidBody3DSchema,
+  rigidBodyTypeSchema,
+  velocity3DSchema,
+  type ActiveEventsInput,
+  type CharacterCollision3DInfo,
+  type CharacterController3DConfig,
+  type CharacterControllerAutostepConfig,
+  type CharacterMove3DOptions,
+  type CharacterMove3DResult,
+  type Collider3DComponentDescriptor,
+  type Collider3DData,
+  type ColliderShape3D,
+  type Collision3DEvent,
+  type CollisionEnded3DEventDescriptor,
+  type CollisionStarted3DEventDescriptor,
+  type ContactForce3DEvent,
+  type ContactForce3DEventDescriptor,
+  type CreateHeightfieldCollider3DOptions,
+  type EntityRaycastHit3D,
+  type HeightfieldCollider3DResult,
+  type Overlap3DOptions,
+  type Physics3DFragment,
+  type Physics3DRestoreError,
+  type Physics3DSchemaDefinition,
+  type Physics3DServiceLike,
+  type Physics3DSyncEventsConfig,
+  type Physics3DSyncOptions,
+  type Physics3DSyncSchedule,
+  type Physics3DSyncSystems,
+  type PhysicsWorld3DService,
+  type PhysicsWorld3DSnapshot,
+  type Raycast3DOptions,
+  type RebuildPhysicsWorld3DOptions,
+  type RebuildPhysicsWorld3DResult,
+  type RewindablePhysics3D,
+  type RigidBody3DComponentDescriptor,
+  type RigidBody3DData,
+  type RigidBodyKind,
+  type Sensor3DEvent,
+  type SensorEntered3DEventDescriptor,
+  type SensorExited3DEventDescriptor,
+  type Velocity3DComponentDescriptor,
+  type Velocity3DData,
+} from './ecs';
