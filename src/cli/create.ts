@@ -83,6 +83,10 @@ export function buildOxlintConfig(): Record<string, unknown> {
           'ritmo/keep-simulation-headless': [
             'error',
             {
+              // Note: `"brought/wall"` is intentionally omitted here because
+              // `@typeonce/oxlint-plugin-ritmo` matches `packages` entries by subpath prefix
+              // (`entry + "/"`), which would falsely block sim-safe `"brought/wall/sim"`.
+              // Host wall drivers (`brought/wall`) remain strictly forbidden in `src/sim/`.
               packages: [
                 'brought/render',
                 'brought/audio',
@@ -1973,6 +1977,7 @@ pnpm run check
 - \`pnpm run dev\` — Start Vite 8 web dev server (WebGPU-first, WebGL2 fallback)
 - \`pnpm run dev:desktop\` — Launch Electron 45 desktop shell (borderless fullscreen by default, \`F11\` toggles 1280×720 windowed mode)
 - \`pnpm run preview\` — Preview \`dist-web/\` locally (supports \`--coop\` and \`--base /subpath/\`)
+- \`pnpm run clean\` — Remove build and replay artifacts (\`dist-web/\`, \`release/\`, \`.replays/\`; supports \`--dry-run\`)
 - \`pnpm run build\` — Build standalone Web bundle to \`dist-web/\` (add \`--zip\` for itch.io)
 - \`pnpm run build:desktop\` — Build Web bundle + package desktop app with \`electron-builder\`
 - \`pnpm run build:desktop:unpack\` — Build unpacked desktop directory (\`--dir\`) for fast local smoke verification
@@ -1981,6 +1986,7 @@ pnpm run check
 - \`pnpm run sync-skills\` — Link official Ritmo, PixiJS / \`@pixi/3d\` / \`@pixi/sound\`, and Brought skills into \`.agents/skills/\`
 - \`pnpm run doctor\` — Validate Node, pnpm >= 12, TypeScript, locked Ritmo versions, skill links, \`.oxlintrc.json\`, and Electron readiness
 - \`pnpm run check\` — Run \`tsc --noEmit\`, \`oxlint --type-aware\`, \`ritmo-devtools lint src/lint.ts\`, and \`vitest run\`
+- Additional CLI tools: \`pnpm exec brought draco [--check]\` (self-host/verify Draco 1.5.7 decoders in \`public/draco/\`) and \`pnpm exec brought scan | verify | keyboard | layout\` (\`@typeonce/ritmo-devtools\` determinism scan, cross-engine replay verification, keyboard a11y, and responsive layout audits)
 
 ## AI Agents
 
@@ -2000,7 +2006,7 @@ function buildAgentsMd(title: string, hasLiveOps: boolean): string {
 
 1. **Strict 3-Layer Split (\`src/meta/\` -> \`src/sim/\` <- \`src/view/\`)**
    - Put ALL deterministic gameplay state, components, resources, events, and fixed-step systems inside \`src/sim/\`.
-   - \`src/sim/\` MUST remain 100% headless (NEVER import \`brought/render\`, \`brought/audio\`, \`brought/electron\`, \`brought/logging\`, \`brought/save\`, \`brought/liveops\`, \`pixi.js\`, \`@pixi/3d\`, \`@pixi/sound\`, or DOM/storage globals).
+   - \`src/sim/\` MUST remain 100% headless (NEVER import \`brought/render\`, \`brought/audio\`, \`brought/electron\`, \`brought/logging\`, \`brought/save\`, \`brought/liveops\`, \`brought/wall\` host drivers, \`pixi.js\`, \`@pixi/3d\`, \`@pixi/sound\`, or DOM/storage globals). For interactive-wall games, import only sim-safe \`brought/wall/sim\` inside \`src/sim/\` and attach live \`brought/wall\` drivers strictly in host/view code (note: \`"brought/wall"\` is intentionally omitted from \`ritmo/keep-simulation-headless\` \`packages\` because oxlint matches entries by subpath prefix and would falsely block \`brought/wall/sim\`).
    - Use Ritmo \`Clock\` (never \`Date.now\` or float \`dt\` timers), \`Ops\` + unified \`brought/core\` math (\`Vec2\`/\`Vec3\`/\`Quat\`/\`Box2\`/\`Box3\`, never \`Math.sin\`/\`cos\`/\`**\`), \`Random\` (never \`Math.random\`), and Zod 4 schemas.
    - Put ALL PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\` code strictly inside \`src/view/\`.
    - Put OOP meta-progression, inventory, economy, live events, and remote config strictly inside \`src/meta/\` using \`brought/liveops\`, crossing into \`src/sim/\` ONLY via \`LiveOpsSimBridge\` (\`prepareRun\` / \`commitRunOutcome\`).

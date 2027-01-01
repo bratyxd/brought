@@ -190,6 +190,12 @@ Because Brought is structured as a single publishable ESM package (zero internal
 
 ---
 
+## Continuous Integration
+
+Engine changes are validated automatically on Windows (`windows-latest`) via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check` (`typecheck`, `lint`, and Vitest suite), and an **Electron preload sandbox purity gate** verifying `dist/electron/preload.cjs` uses strictly `require("electron")` with zero Node built-ins or ESM imports.
+
+---
+
 ## Documentation Index
 
 - **[`AGENTS.md`](AGENTS.md)** — Authoritative AI-agent implementation guide (reading order, 3-layer rules, WebGPU & `@pixi/3d`, physics/audio, mandatory logging/saving/LiveOps, verification loop).

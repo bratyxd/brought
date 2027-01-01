@@ -166,6 +166,8 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
         '@pixi/sound',
       ]),
     );
+    // Prefix matching in @typeonce/oxlint-plugin-ritmo would falsely block sim-safe `brought/wall/sim`.
+    expect(headlessRule[1].packages).not.toContain('brought/wall');
   });
 
   const templates: readonly BroughtTemplate[] = ['mixed', '2d', '3d'];
@@ -232,7 +234,14 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
       expect(agentsMd).toContain('brought/logging');
       expect(agentsMd).toContain('brought/save');
       expect(agentsMd).toContain('brought/liveops');
+      expect(agentsMd).toContain('brought/wall/sim');
+      expect(agentsMd).toContain('brought/wall');
       expect(agentsMd).toContain('exportDiagnosticBundle');
+
+      const readmeMd = readFileSync(path.join(projectDir, 'README.md'), 'utf8');
+      expect(readmeMd).toContain('pnpm run clean');
+      expect(readmeMd).toContain('brought draco');
+      expect(readmeMd).toContain('scan | verify | keyboard | layout');
 
       const renderSrc = readFileSync(path.join(projectDir, 'src', 'view', 'render.ts'), 'utf8');
       expect(renderSrc).toContain('RenderSync.system');

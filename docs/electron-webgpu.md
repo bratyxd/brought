@@ -75,8 +75,8 @@ Key capabilities:
 - **Minimal macOS Production Menu**: Replaces Electron's default boilerplate macOS menu (Reload / Toggle DevTools / Learn More) with a clean game-only Hide/Quit menu (`buildMacOsProductionMenuTemplate`).
 - **Always-On Production Crash & GPU-Loss Logging**: Captures `uncaughtException`, `unhandledRejection`, `render-process-gone`, `child-process-gone` (GPU/Dawn crashes), and `did-fail-load` into `userData/logs/crash.log` (not just in smoke mode), with optional `crashReporter` config and `onCrash` hook.
 - **Bring-Style Rotating Engine Logs & Diagnostic Bundles**: `createElectronLogManager` writes structured renderer logs from `brought/logging` (`createDesktopIpcSink`) into a FIFO 10,000-line capped `userData/logs/engine.log` and writes privacy-redacted diagnostic bundles into `userData/diagnostics/*.json`.
-- **Atomic `userData` File Storage**: `createUserDataStorageManager` backs `window.broughtDesktop.storage` with strict key & symlink jailing, per-key write serialization, temp-file + `fsync` + `.bak` rotation + atomic rename, and `readWithMeta`/`readBackup` for seamless `.bak` corruption recovery in `brought/save`.
-- **Interactive Wall / Kiosk / Hub Support**: Configurable `display` (`'primary' | 'external' | number`), `kiosk`, `hideCursor`, `autoplayPolicy`, `backgroundThrottling`, `allowedPermissions`, `chromiumSwitches`, built-in TUIO 1.1 UDP receiver + optional WebSocket relay (`desktop.tuio`), and multi-game `desktop.hub` IPC.
+- **Atomic `userData` File Storage**: `createUserDataStorageManager` backs `window.broughtDesktop.storage` with strict key & symlink jailing, async `fs/promises` `realpath` normalization for Windows 8.3 short paths (e.g. `RUNNER~1` in temp/runner directories, commit `0e4f2b7`), per-key write serialization, temp-file + `fsync` + `.bak` rotation + atomic rename, and `readWithMeta`/`readBackup` for seamless `.bak` corruption recovery in `brought/save`.
+- **Interactive Wall / Kiosk / Hub Support**: Configurable `display` (`'primary' | 'external' | number`), `kiosk`, `hideCursor` (serialized race-free via `createCursorVisibilityController`), `autoplayPolicy`, `backgroundThrottling`, `allowedPermissions`, `chromiumSwitches`, built-in TUIO 1.1 UDP receiver + optional WebSocket relay (`desktop.tuio`), and multi-game `desktop.hub` IPC.
 
 ---
 
@@ -91,10 +91,13 @@ Key capabilities:
 Electron 45 removed legacy Node polyfill shims (`events`, `timers`, `url`) from sandboxed preload scripts. Brought compiles `src/electron/preload.ts` as a self-contained CommonJS file (`dist/electron/preload.cjs`) that imports **only** `electron` (`contextBridge`, `ipcRenderer`).
 
 It exposes the frozen, typed `BroughtDesktopBridge` at `window.broughtDesktop` (accessible safely via `getDesktopBridge()` / `isDesktopRuntime()` from `brought/core`):
-- Window & lifecycle: `getWindowMode()`, `setWindowMode(mode)`, `toggleWindowMode()`, `isFocused()`, `quit()`, `onWindowModeChange`, `onFocusChange`, `onPowerEvent`, `openExternal(url)`, `setCursorVisible(visible)`, `getDisplays()` (includes `displayFrequency`), `moveToDisplay(selector)`.
+- Window & lifecycle: `getWindowMode()`, `setWindowMode(mode)`, `toggleWindowMode()`, `isFocused()`, `quit()`, `onWindowModeChange`, `onFocusChange`, `onPowerEvent`, `openExternal(url)`, `setCursorVisible(visible)` (serialized through `createCursorVisibilityController` in `src/electron/cursor.ts` — a single promise queue tracking `desiredCursorVisible`, `cursorCssKey`, and document generation across navigations/reloads so concurrent IPC, `did-finish-load`, and `onReady` calls can never race `insertCSS`/`removeInsertedCSS` or leak hidden-cursor stylesheets, commit `b78b53a`), `getDisplays()` (includes `displayFrequency`), `moveToDisplay(selector)`.
 - Storage (`window.broughtDesktop.storage`): `read`, `readWithMeta`, `readBackup`, `write`, `remove`, `list`, `revealDir`.
 - Logs & diagnostics (`window.broughtDesktop.logs`): `append`, `flush`, `readTail`, `writeDiagnosticBundle` / `saveDiagnosticBundle`, `revealDir` / `revealLogsDir` / `revealDiagnosticsDir`.
 - Optional wall/hub bridges: `tuio` (`onFrame`, `getStatus`) and `hub` (`invoke`, `send`, `onMessage`).
+
+### Windows GitHub Actions CI & Preload Purity Gate (`.github/workflows/ci.yml`)
+Every push and pull request to `main` runs on `windows-latest` (`pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check`) and executes an automated **Electron preload sandbox purity gate** against `dist/electron/preload.cjs` that fails CI if the bundle contains any `require()` other than `"electron"`, any dynamic `require(...)`, any ESM `import`, or any Node built-in module, or if `contextBridge.exposeInMainWorld` is missing.
 
 ---
 
