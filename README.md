@@ -192,7 +192,9 @@ Because Brought is structured as a single publishable ESM package (zero internal
 
 ## Continuous Integration
 
-Engine changes are validated automatically on Windows (`windows-latest`) via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check` (`typecheck`, `lint`, and Vitest suite), and an **Electron preload sandbox purity gate** verifying `dist/electron/preload.cjs` uses strictly `require("electron")` with zero Node built-ins or ESM imports.
+Engine changes and `v*` release tags are validated automatically on Windows (`windows-latest`) via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): `pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check` (`typecheck`, `lint`, and Vitest suite), and an **Electron preload sandbox purity gate** verifying `dist/electron/preload.cjs` uses strictly `require("electron")` with zero Node built-ins or ESM imports.
+
+Every release version on `main` is pinned with an annotated semver tag (`git tag -a v<version> -m "Brought v<version>"` pushed via `git push origin main --follow-tags`) so downstream games can depend on an immutable GitHub ref such as `"github:bratyxd/brought#v0.2.1"`.
 
 ---
 
