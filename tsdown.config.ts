@@ -11,6 +11,7 @@ export default defineConfig([
       'physics2d/index': 'src/physics2d/index.ts',
       'physics3d/index': 'src/physics3d/index.ts',
       'audio/index': 'src/audio/index.ts',
+      'wall/index': 'src/wall/index.ts',
     },
     format: 'esm',
     platform: 'neutral',

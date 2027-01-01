@@ -61,6 +61,11 @@
       "brought-dev": "./src/audio/index.ts",
       "import": "./dist/audio/index.js"
     },
+    "./wall": {
+      "types": "./dist/wall/index.d.ts",
+      "brought-dev": "./src/wall/index.ts",
+      "import": "./dist/wall/index.js"
+    },
     "./electron": {
       "types": "./dist/electron/index.d.ts",
       "brought-dev": "./src/electron/index.ts",

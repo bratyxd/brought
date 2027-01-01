@@ -37,6 +37,8 @@ describe('broughtViteConfig', () => {
     expect(dedupe).toContain('@pixi/sound');
     expect(dedupe).toContain('@typeonce/ritmo');
     expect(dedupe).toContain('zod');
+    expect(dedupe).toContain('brought');
+    expect(dedupe).toContain('brought/wall');
 
     const allow = config.server?.fs?.allow ?? [];
     const normalizedAllow = allow.map((entry) =>

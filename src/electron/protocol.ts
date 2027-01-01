@@ -6,6 +6,14 @@ import type { Net, Protocol } from 'electron';
 import { DEFAULT_BROUGHT_DESKTOP_CONFIG } from '../shared/types.js';
 
 /**
+ * Dynamic per-hostname root directory resolver for multi-game `brought://<host>/...` hosting.
+ *
+ * Return an absolute directory path to serve files for `hostname` (jailed strictly
+ * inside that directory), or `null` to reject unknown hosts with `404 Not Found`.
+ */
+export type BroughtProtocolRootResolver = (hostname: string) => string | null;
+
+/**
  * Options for mounting the custom privileged desktop protocol (`brought://`).
  */
 export interface MountBroughtProtocolOptions {
@@ -231,20 +239,82 @@ export function registerBroughtScheme(
 }
 
 /**
- * Mounts a path-jailed `protocol.handle` serving static files from `distWebDir`
- * via `net.fetch(pathToFileURL(...))` with explicit `application/wasm` MIME handling
+ * Safely extracts and normalizes the hostname from a custom-scheme URL
+ * (e.g. `brought://game-asteroids/index.html` -> `'game-asteroids'`).
+ *
+ * Rejects malformed URLs, null bytes, backslashes, encoded characters, or
+ * dot-dot authority segments.
+ */
+export function extractSchemeHostname(requestUrl: string): string | null {
+  if (!requestUrl || requestUrl.includes('\0') || /%00/i.test(requestUrl)) {
+    return null;
+  }
+  const schemeEnd = requestUrl.indexOf('://');
+  if (schemeEnd === -1) {
+    return null;
+  }
+  const afterScheme = requestUrl.slice(schemeEnd + 3);
+  const endIdx = afterScheme.search(/[/?#]/);
+  const rawAuthority = endIdx === -1 ? afterScheme : afterScheme.slice(0, endIdx);
+  if (
+    rawAuthority.length === 0 ||
+    rawAuthority.includes('\\') ||
+    rawAuthority.includes('%') ||
+    rawAuthority.includes('@') ||
+    rawAuthority.includes('..')
+  ) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(requestUrl);
+  } catch {
+    return null;
+  }
+  const hostname = parsed.hostname.trim().toLowerCase();
+  if (
+    hostname.length === 0 ||
+    hostname.includes('..') ||
+    hostname.includes('/') ||
+    hostname.includes('\\') ||
+    hostname.includes('\0')
+  ) {
+    return null;
+  }
+  return hostname;
+}
+
+/**
+ * Mounts a path-jailed `protocol.handle` serving static files via
+ * `net.fetch(pathToFileURL(...))` with explicit `application/wasm` MIME handling
  * and optional COOP/COEP cross-origin isolation headers.
+ *
+ * Accepts either:
+ * - A single `distWebDir: string` (backwards-compatible single-game hosting), OR
+ * - A `resolveRoot: (hostname: string) => string | null` function for multi-host
+ *   `brought://<host>/...` routing (e.g. `brought://hub/*`, `brought://game-<slug>/*`)
+ *   with strict independent per-host path & symlink jailing.
  *
  * Call after `app.whenReady()`.
  */
 export function mountBroughtProtocol(
   scheme: string,
-  distWebDir: string,
+  distWebDirOrResolver: string | BroughtProtocolRootResolver,
   opts: MountBroughtProtocolOptions = {},
 ): void {
   const normalized = normalizeScheme(scheme);
-  const resolvedRoot = path.resolve(distWebDir);
-  const realRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot;
+
+  const staticRoot =
+    typeof distWebDirOrResolver === 'string'
+      ? {
+          resolved: path.resolve(distWebDirOrResolver),
+          real: existsSync(path.resolve(distWebDirOrResolver))
+            ? realpathSync(path.resolve(distWebDirOrResolver))
+            : path.resolve(distWebDirOrResolver),
+        }
+      : null;
+  const resolveRootFn =
+    typeof distWebDirOrResolver === 'function' ? distWebDirOrResolver : null;
 
   const electronApi = opts.protocol && opts.net ? undefined : loadElectronModule();
   const proto = opts.protocol ?? electronApi!.protocol;
@@ -252,6 +322,25 @@ export function mountBroughtProtocol(
   const crossOriginIsolated = opts.crossOriginIsolated === true;
 
   proto.handle(normalized, async (request: Request): Promise<Response> => {
+    let resolvedRoot: string;
+    let realRoot: string;
+
+    if (staticRoot !== null) {
+      resolvedRoot = staticRoot.resolved;
+      realRoot = staticRoot.real;
+    } else {
+      const hostname = extractSchemeHostname(request.url);
+      if (hostname === null) {
+        return new Response('Forbidden', { status: 403 });
+      }
+      const rootDir = resolveRootFn!(hostname);
+      if (rootDir === null || typeof rootDir !== 'string' || rootDir.trim().length === 0) {
+        return new Response('Not Found', { status: 404 });
+      }
+      resolvedRoot = path.resolve(rootDir);
+      realRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot;
+    }
+
     const resolvedPath = resolveSchemeFilePath(resolvedRoot, request.url);
     if (resolvedPath === null) {
       return new Response('Forbidden', { status: 403 });
@@ -272,7 +361,7 @@ export function mountBroughtProtocol(
         finalPath = indexPath;
       }
 
-      // Guard against symlinks inside dist-web escaping outside the real root directory.
+      // Guard against symlinks inside dist-web escaping outside this host's real root directory.
       const realFinal = realpathSync(finalPath);
       if (!isWithinRoot(realRoot, realFinal)) {
         return new Response('Forbidden', { status: 403 });

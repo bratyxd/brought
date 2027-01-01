@@ -76,6 +76,143 @@ export const DEFAULT_BROUGHT_RENDERER_CONFIG = {
 } as const satisfies Required<Omit<BroughtRendererConfig, 'resolution'>>;
 
 /**
+ * Target display selector for multi-monitor & wall-projector Electron launches.
+ *
+ * - `'primary'`: OS primary display (default).
+ * - `'external'`: First non-primary display (falls back to primary if only one display is attached).
+ * - `number`: 0-based index into `screen.getAllDisplays()`, or an Electron display `id`.
+ */
+export type BroughtDisplaySelector = 'primary' | 'external' | number;
+
+/**
+ * Chromium media autoplay policy configured before `app.whenReady()`.
+ *
+ * - `'no-user-gesture-required'`: Allows unattended kiosk/wall audio without a click.
+ * - `'default'`: Standard Chromium autoplay behavior.
+ */
+export type BroughtAutoplayPolicy = 'no-user-gesture-required' | 'default';
+
+/**
+ * TUIO 1.1 OSC profile address supported by Brought wall input.
+ */
+export type TuioProfile = '/tuio/2Dcur' | '/tuio/2Dobj' | '/tuio/2Dblb';
+
+/**
+ * Normalized 2D TUIO 1.1 cursor contact (`/tuio/2Dcur`).
+ */
+export interface TuioCursor {
+  readonly sessionId: number;
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly accel: number;
+}
+
+/**
+ * Normalized 2D TUIO 1.1 fiducial object (`/tuio/2Dobj`).
+ */
+export interface TuioObject {
+  readonly sessionId: number;
+  readonly classId: number;
+  readonly x: number;
+  readonly y: number;
+  readonly angle: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly vAngle: number;
+  readonly accel: number;
+  readonly rotAccel: number;
+}
+
+/**
+ * Normalized 2D TUIO 1.1 blob contact (`/tuio/2Dblb`).
+ */
+export interface TuioBlob {
+  readonly sessionId: number;
+  readonly x: number;
+  readonly y: number;
+  readonly angle: number;
+  readonly width: number;
+  readonly height: number;
+  readonly area: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly vAngle: number;
+  readonly accel: number;
+  readonly rotAccel: number;
+}
+
+/**
+ * Atomic TUIO 1.1 frame committed on `fseq`.
+ * Plain JSON-serializable so it crosses Electron IPC, `postMessage`, and WebSocket cleanly.
+ */
+export interface TuioFrame {
+  readonly profile: TuioProfile;
+  readonly fseq: number;
+  readonly source: string | null;
+  readonly timestamp: number;
+  readonly cursors: readonly TuioCursor[];
+  readonly objects: readonly TuioObject[];
+  readonly blobs: readonly TuioBlob[];
+}
+
+/**
+ * Diagnostic status reported by the main-process TUIO UDP/WebSocket bridge.
+ */
+export interface TuioBridgeStatus {
+  readonly enabled: boolean;
+  readonly listening: boolean;
+  readonly udpPort: number | null;
+  readonly udpHost: string | null;
+  readonly wsPort: number | null;
+  readonly packetsReceived: number;
+  readonly framesEmitted: number;
+  readonly activeCursors: number;
+  readonly lastFrameAt: number | null;
+}
+
+/**
+ * Serializable monitor descriptor returned by Electron display helpers.
+ */
+export interface BroughtDisplayInfo {
+  readonly id: number;
+  readonly index: number;
+  readonly label: string;
+  readonly primary: boolean;
+  readonly bounds: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly workArea: {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly scaleFactor: number;
+  readonly rotation: number;
+}
+
+/**
+ * Optional built-in TUIO 1.1 UDP receiver & WebSocket relay configuration for Electron shells.
+ */
+export interface BroughtTuioConfig {
+  /** Enable the main-process TUIO 1.1 UDP receiver. Defaults to `false`. */
+  readonly enabled?: boolean;
+  /** UDP listen port. Defaults to `3333`. */
+  readonly udpPort?: number;
+  /** UDP bind address. Defaults to `'0.0.0.0'`. */
+  readonly udpHost?: string;
+  /** Optional local WebSocket relay port for browser dev/Playwright clients. */
+  readonly wsPort?: number;
+  /** Optional WebSocket relay bind address. Defaults to `'127.0.0.1'`. */
+  readonly wsHost?: string;
+}
+
+/**
  * Desktop window and Electron runtime configuration.
  */
 export interface BroughtDesktopConfig {
@@ -128,6 +265,22 @@ export interface BroughtDesktopConfig {
   readonly distWebDir?: string;
   /** Optional path to the application window icon. */
   readonly icon?: string;
+  /**
+   * Chromium autoplay policy applied before `app.whenReady()`.
+   * Use `'no-user-gesture-required'` for unattended kiosk / interactive wall installations.
+   * Defaults to `'default'`.
+   */
+  readonly autoplayPolicy?: BroughtAutoplayPolicy;
+  /** Launch the window in locked OS kiosk mode. Defaults to `false`. */
+  readonly kiosk?: boolean;
+  /** Target monitor (`'primary'`, `'external'`, 0-based index, or display ID). Defaults to `'primary'`. */
+  readonly display?: BroughtDisplaySelector;
+  /** Hide the OS cursor inside the window via injected CSS. Defaults to `false`. */
+  readonly hideCursor?: boolean;
+  /** Extra Chromium command-line switches appended before `app.whenReady()`. */
+  readonly chromiumSwitches?: readonly string[];
+  /** Optional main-process TUIO 1.1 UDP receiver & WebSocket relay configuration. */
+  readonly tuio?: BroughtTuioConfig;
 }
 
 /**
@@ -148,8 +301,13 @@ export const DEFAULT_BROUGHT_DESKTOP_CONFIG = {
   webgpuUnsafe: false,
   scheme: 'brought',
   distWebDir: 'dist-web',
+  autoplayPolicy: 'default' as BroughtAutoplayPolicy,
+  kiosk: false,
+  display: 'primary' as BroughtDisplaySelector,
+  hideCursor: false,
+  chromiumSwitches: [] as readonly string[],
 } as const satisfies Required<
-  Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon'>
+  Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon' | 'tuio'>
 >;
 
 /**
@@ -173,6 +331,36 @@ export interface BroughtGameConfig {
     readonly base?: string;
     readonly outDir?: string;
   };
+}
+
+/**
+ * Sandboxed TUIO 1.1 bridge surface exposed on `window.broughtDesktop.tuio`.
+ */
+export interface BroughtDesktopTuioBridge {
+  /** Subscribe to atomic TUIO 1.1 frames forwarded from the Electron main process. Returns an unsubscribe callback. */
+  onFrame(listener: (frame: TuioFrame) => void): () => void;
+  /** Query the current status of the main-process TUIO UDP receiver / WS relay. */
+  getStatus(): Promise<TuioBridgeStatus>;
+}
+
+/**
+ * Envelope delivered over `window.broughtDesktop.hub.onMessage`.
+ */
+export interface BroughtHubMessage {
+  readonly channel: string;
+  readonly payload?: unknown;
+}
+
+/**
+ * Generic IPC bridge exposed on `window.broughtDesktop.hub` for multi-game host shells (e.g. SensorHub).
+ */
+export interface BroughtDesktopHubBridge {
+  /** Invoke a host-defined hub action and await its response. */
+  invoke<T = unknown>(channel: string, payload?: unknown): Promise<T>;
+  /** Send a fire-and-forget message to the host hub shell. */
+  send(channel: string, payload?: unknown): void;
+  /** Subscribe to hub messages sent from the Electron main process. Returns an unsubscribe callback. */
+  onMessage(listener: (message: BroughtHubMessage) => void): () => void;
 }
 
 /**
@@ -202,6 +390,16 @@ export interface BroughtDesktopBridge {
   quit(): Promise<void>;
   /** Subscribe to window mode changes initiated by OS shortcuts (such as `F11`). Returns an unsubscribe callback. */
   onWindowModeChange(listener: (mode: BroughtWindowMode) => void): () => void;
+  /** Toggle OS cursor visibility inside the window (`false` hides the cursor for wall/kiosk play). */
+  setCursorVisible?(visible: boolean): Promise<boolean>;
+  /** List all connected OS displays in deterministic order. */
+  getDisplays?(): Promise<readonly BroughtDisplayInfo[]>;
+  /** Move the window to the display matching the selector (`'primary'`, `'external'`, 0-based index, or display ID). */
+  moveToDisplay?(selector: BroughtDisplaySelector): Promise<BroughtDisplayInfo | null>;
+  /** Optional TUIO 1.1 frame & status bridge forwarded from the main-process UDP receiver. */
+  readonly tuio?: BroughtDesktopTuioBridge;
+  /** Optional generic hub IPC bridge for multi-game shells (such as SensorHub). */
+  readonly hub?: BroughtDesktopHubBridge;
 }
 
 /**

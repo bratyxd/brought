@@ -1,13 +1,18 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   configureWebGpuForElectron,
+  extractSchemeHostname,
+  listBroughtDisplays,
   loadBroughtGameConfig,
   mountBroughtProtocol,
   registerBroughtScheme,
   resolveSchemeFilePath,
+  resolveTargetDisplay,
+  type BroughtElectronDisplayLike,
+  type BroughtElectronScreenLike,
 } from '../../src/electron/index.js';
 
 const tempDirs: string[] = [];
@@ -142,6 +147,162 @@ describe('registerBroughtScheme & mountBroughtProtocol', () => {
 
     const missingRes = await handler!(new Request('brought://app/does-not-exist.js'));
     expect(missingRes.status).toBe(404);
+  });
+
+  it('supports multi-host resolveRoot routing with strict per-host path & symlink jailing', async () => {
+    const hubDir = makeTempDir('brought-hub-');
+    const gameADir = makeTempDir('brought-game-a-');
+    const gameBDir = makeTempDir('brought-game-b-');
+
+    writeFileSync(path.join(hubDir, 'index.html'), '<h1>hub</h1>', 'utf8');
+    writeFileSync(path.join(gameADir, 'index.html'), '<h1>game-a</h1>', 'utf8');
+    writeFileSync(path.join(gameBDir, 'index.html'), '<h1>game-b</h1>', 'utf8');
+    writeFileSync(path.join(gameBDir, 'secret.txt'), 'game-b-secret', 'utf8');
+
+    const hosts: Record<string, string> = {
+      hub: hubDir,
+      'game-a': gameADir,
+      'game-b': gameBDir,
+    };
+
+    const fetchedPaths: string[] = [];
+    let handler: ((request: Request) => Promise<Response> | Response) | undefined;
+
+    mountBroughtProtocol('brought', (hostname) => hosts[hostname] ?? null, {
+      protocol: {
+        handle(_scheme, fn) {
+          handler = fn;
+        },
+      },
+      net: {
+        async fetch(input) {
+          const urlStr = typeof input === 'string' ? input : input.url;
+          fetchedPaths.push(urlStr);
+          return new Response(urlStr, { status: 200 });
+        },
+      },
+    });
+
+    expect(extractSchemeHostname('brought://game-a/index.html')).toBe('game-a');
+    expect(extractSchemeHostname('brought://../evil/index.html')).toBeNull();
+    expect(extractSchemeHostname('brought://user@game-a/index.html')).toBeNull();
+
+    const hubRes = await handler!(new Request('brought://hub/index.html'));
+    expect(hubRes.status).toBe(200);
+    expect(await hubRes.text()).toContain('brought-hub-');
+
+    const gameARes = await handler!(new Request('brought://game-a/'));
+    expect(gameARes.status).toBe(200);
+    expect(await gameARes.text()).toContain('brought-game-a-');
+
+    // Unknown host -> 404
+    const unknownRes = await handler!(new Request('brought://game-unknown/index.html'));
+    expect(unknownRes.status).toBe(404);
+
+    // Path traversal attempting to escape game-a -> 403
+    const traversalReq = {
+      url: `brought://game-a/%2e%2e/${path.basename(gameBDir)}/secret.txt`,
+      method: 'GET',
+      headers: new Headers(),
+    } as unknown as Request;
+    expect((await handler!(traversalReq)).status).toBe(403);
+
+    const backslashReq = {
+      url: 'brought://game-a/..\\secret.txt',
+      method: 'GET',
+      headers: new Headers(),
+    } as unknown as Request;
+    expect((await handler!(backslashReq)).status).toBe(403);
+
+    // Optional symlink escape check (Windows unprivileged shells may restrict file symlinks)
+    let symlinkCreated = false;
+    try {
+      symlinkSync(path.join(gameBDir, 'secret.txt'), path.join(gameADir, 'escape.txt'));
+      symlinkCreated = true;
+    } catch {
+      symlinkCreated = false;
+    }
+    if (symlinkCreated) {
+      const symlinkRes = await handler!(new Request('brought://game-a/escape.txt'));
+      expect(symlinkRes.status).toBe(403);
+    }
+
+    expect(fetchedPaths).toHaveLength(2);
+  });
+});
+
+describe('configureWebGpuForElectron autoplay/switches & resolveTargetDisplay', () => {
+  it('applies autoplayPolicy=no-user-gesture-required and custom chromiumSwitches', () => {
+    const switches: Array<[string, string | undefined]> = [];
+    const mockApp = {
+      disableDomainBlockingFor3DAPIs() {},
+      commandLine: {
+        appendSwitch(name: string, value?: string) {
+          switches.push([name, value]);
+        },
+        getSwitchValue(name: string) {
+          const found = [...switches].reverse().find(([k]) => k === name);
+          return found?.[1] ?? '';
+        },
+      },
+    } as unknown as Parameters<typeof configureWebGpuForElectron>[0];
+
+    const result = configureWebGpuForElectron(
+      mockApp,
+      {
+        autoplayPolicy: 'no-user-gesture-required',
+        chromiumSwitches: ['--disable-pinch', 'force-device-scale-factor=1'],
+      },
+      'win32',
+    );
+
+    expect(result.autoplayNoUserGesture).toBe(true);
+    expect(result.appliedSwitches).toEqual(['disable-pinch', 'force-device-scale-factor=1']);
+    expect(switches).toContainEqual(['autoplay-policy', 'no-user-gesture-required']);
+    expect(switches).toContainEqual(['disable-pinch', undefined]);
+    expect(switches).toContainEqual(['force-device-scale-factor', '1']);
+  });
+
+  it('resolves primary, external, index, and display ID via resolveTargetDisplay and lists displays', () => {
+    const primary: BroughtElectronDisplayLike = {
+      id: 1001,
+      label: 'Operator Display',
+      bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+      workArea: { x: 0, y: 0, width: 1920, height: 1040 },
+      scaleFactor: 1,
+      rotation: 0,
+    };
+    const projector: BroughtElectronDisplayLike = {
+      id: 2002,
+      label: 'Wall Projector',
+      bounds: { x: 1920, y: 0, width: 1920, height: 1200 },
+      workArea: { x: 1920, y: 0, width: 1920, height: 1200 },
+      scaleFactor: 1,
+      rotation: 0,
+    };
+
+    const dualScreen: BroughtElectronScreenLike = {
+      getPrimaryDisplay: () => primary,
+      getAllDisplays: () => [primary, projector],
+    };
+
+    expect(resolveTargetDisplay(dualScreen, 'primary').id).toBe(1001);
+    expect(resolveTargetDisplay(dualScreen, 'external').id).toBe(2002);
+    expect(resolveTargetDisplay(dualScreen, 0).id).toBe(1001);
+    expect(resolveTargetDisplay(dualScreen, 1).id).toBe(2002);
+    expect(resolveTargetDisplay(dualScreen, 2002).id).toBe(2002);
+    expect(resolveTargetDisplay(dualScreen, 9999).id).toBe(1001);
+
+    const singleScreen: BroughtElectronScreenLike = {
+      getPrimaryDisplay: () => primary,
+      getAllDisplays: () => [primary],
+    };
+    expect(resolveTargetDisplay(singleScreen, 'external').id).toBe(1001);
+
+    const listed = listBroughtDisplays(dualScreen);
+    expect(listed).toHaveLength(2);
+    expect(listed[0]).toMatchObject({ id: 1001, index: 0, primary: true, label: 'Operator Display' });
+    expect(listed[1]).toMatchObject({ id: 2002, index: 1, primary: false, label: 'Wall Projector' });
   });
 });
 

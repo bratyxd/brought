@@ -22,6 +22,7 @@ export const BROUGHT_DEDUPE_PACKAGES = [
   '@typeonce/ritmo-devtools',
   'zod',
   'brought',
+  'brought/wall',
 ] as const;
 
 /**

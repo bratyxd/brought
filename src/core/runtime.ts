@@ -14,6 +14,7 @@ import {
   type BroughtGameConfig,
   type BroughtRendererBackend,
   type BroughtRendererConfig,
+  type BroughtTuioConfig,
 } from '../shared/types';
 
 /**
@@ -96,9 +97,10 @@ export interface ResolvedBroughtGameConfig extends BroughtGameConfig {
     }
   >;
   readonly desktop: Readonly<
-    Required<Omit<BroughtDesktopConfig, 'appId' | 'icon'>> & {
+    Required<Omit<BroughtDesktopConfig, 'appId' | 'icon' | 'tuio'>> & {
       readonly appId?: string;
       readonly icon?: string;
+      readonly tuio?: BroughtTuioConfig;
     }
   >;
   readonly web: {

@@ -1,4 +1,4 @@
-import type { BroughtWindowMode } from '../shared/types.js';
+import type { BroughtDisplaySelector, BroughtWindowMode } from '../shared/types.js';
 
 /**
  * IPC channel constants shared between the Electron main process and the
@@ -14,6 +14,14 @@ export const BROUGHT_IPC_CHANNELS = {
   isFocused: 'brought:window:is-focused',
   quit: 'brought:app:quit',
   windowModeChanged: 'brought:window:mode-changed',
+  setCursorVisible: 'brought:window:set-cursor-visible',
+  getDisplays: 'brought:display:get-all',
+  moveToDisplay: 'brought:display:move',
+  tuioFrame: 'brought:tuio:frame',
+  tuioGetStatus: 'brought:tuio:get-status',
+  hubInvoke: 'brought:hub:invoke',
+  hubSend: 'brought:hub:send',
+  hubMessage: 'brought:hub:message',
 } as const;
 
 /**
@@ -21,4 +29,14 @@ export const BROUGHT_IPC_CHANNELS = {
  */
 export function isBroughtWindowMode(value: unknown): value is BroughtWindowMode {
   return value === 'borderless' || value === 'windowed' || value === 'fullscreen';
+}
+
+/**
+ * Runtime type guard for {@link BroughtDisplaySelector}.
+ */
+export function isBroughtDisplaySelector(value: unknown): value is BroughtDisplaySelector {
+  if (value === 'primary' || value === 'external') {
+    return true;
+  }
+  return typeof value === 'number' && Number.isSafeInteger(value);
 }

@@ -2,27 +2,66 @@ import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { App, BrowserWindow, Input } from 'electron';
+import type { App, BrowserWindow, Display, Input, Screen } from 'electron';
 import {
   DEFAULT_BROUGHT_DESKTOP_CONFIG,
   DEFAULT_BROUGHT_RENDERER_CONFIG,
   type BroughtDesktopConfig,
+  type BroughtDisplayInfo,
+  type BroughtDisplaySelector,
   type BroughtGameConfig,
   type BroughtRendererConfig,
+  type BroughtTuioConfig,
   type BroughtWindowMode,
+  type TuioBridgeStatus,
 } from '../shared/types.js';
-import { BROUGHT_IPC_CHANNELS, isBroughtWindowMode } from './channels.js';
-import { mountBroughtProtocol, normalizeScheme, registerBroughtScheme } from './protocol.js';
+import {
+  BROUGHT_IPC_CHANNELS,
+  isBroughtDisplaySelector,
+  isBroughtWindowMode,
+} from './channels.js';
+import {
+  mountBroughtProtocol,
+  normalizeScheme,
+  registerBroughtScheme,
+  type BroughtProtocolRootResolver,
+} from './protocol.js';
+import {
+  createTuioUdpReceiver,
+  createTuioWebSocketRelay,
+  type TuioUdpReceiver,
+  type TuioWebSocketRelay,
+} from './tuio.js';
 
-export { BROUGHT_IPC_CHANNELS, isBroughtWindowMode } from './channels.js';
 export {
+  BROUGHT_IPC_CHANNELS,
+  isBroughtDisplaySelector,
+  isBroughtWindowMode,
+} from './channels.js';
+export {
+  extractSchemeHostname,
   getMimeTypeForPath,
   mountBroughtProtocol,
   normalizeScheme,
   registerBroughtScheme,
   resolveSchemeFilePath,
+  type BroughtProtocolRootResolver,
   type MountBroughtProtocolOptions,
 } from './protocol.js';
+export {
+  createTuioUdpReceiver,
+  createTuioUdpSender,
+  createTuioWebSocketRelay,
+  type SendTuio2DCurOptions,
+  type TuioUdpBindInfo,
+  type TuioUdpReceiver,
+  type TuioUdpReceiverOptions,
+  type TuioUdpSender,
+  type TuioUdpSenderOptions,
+  type TuioWebSocketRelay,
+  type TuioWebSocketRelayInfo,
+  type TuioWebSocketRelayOptions,
+} from './tuio.js';
 
 /**
  * Diagnostics returned by {@link configureWebGpuForElectron}.
@@ -32,10 +71,26 @@ export interface WebGpuElectronConfigResult {
   readonly linuxVulkan: boolean;
   readonly unsafeWebGpu: boolean;
   readonly swiftShader: boolean;
+  readonly autoplayNoUserGesture: boolean;
+  readonly appliedSwitches: readonly string[];
 }
 
 /**
- * Optional overrides passed to {@link createBroughtDesktopApp}.
+ * Lifecycle context passed to {@link CreateBroughtDesktopAppOptions} hooks.
+ */
+export interface BroughtDesktopLifecycleContext {
+  readonly app: App;
+  readonly config: ResolvedBroughtGameConfig;
+  readonly scheme: string;
+  readonly webgpu: WebGpuElectronConfigResult;
+  getWindow(): BrowserWindow | null;
+  getTuioReceiver(): TuioUdpReceiver | null;
+  getTuioWebSocketRelay(): TuioWebSocketRelay | null;
+  sendHubMessage(channel: string, payload?: unknown): void;
+}
+
+/**
+ * Optional overrides and composition hooks passed to {@link createBroughtDesktopApp}.
  */
 export interface CreateBroughtDesktopAppOptions {
   /** Project root directory (used to resolve `dist-web/` and relative icon paths). */
@@ -46,8 +101,48 @@ export interface CreateBroughtDesktopAppOptions {
   readonly preloadPath?: string;
   /** Override dev server URL (defaults to `process.env.BROUGHT_DEV_URL`). */
   readonly devUrl?: string;
+  /** Initial URL override (defaults to `devUrl ?? '${scheme}://app/index.html'`). */
+  readonly startUrl?: string;
   /** Platform override for testing. Defaults to `process.platform`. */
   readonly platform?: NodeJS.Platform;
+  /**
+   * Optional multi-host resolver for `brought://<host>/...` routing
+   * (overrides single-directory `distWebDir` hosting with per-host path jailing).
+   */
+  readonly protocolResolver?: BroughtProtocolRootResolver;
+  /**
+   * Synchronous hook invoked BEFORE `app.whenReady()` (right after WebGPU switches
+   * and privileged scheme registration). Ideal for extra Chromium switches or custom schemes.
+   */
+  readonly onBeforeReady?: (context: BroughtDesktopLifecycleContext) => void;
+  /**
+   * Hook invoked AFTER `app.whenReady()` and window creation/loading.
+   * Ideal for registering custom IPC handlers, sidecars, or multi-game hub controllers.
+   */
+  readonly onReady?: (
+    win: BrowserWindow,
+    context: BroughtDesktopLifecycleContext,
+  ) => Promise<void> | void;
+  /**
+   * Hook invoked during `app.on('will-quit')` for clean teardown of child processes or sensors.
+   */
+  readonly onWillQuit?: (context: BroughtDesktopLifecycleContext) => Promise<void> | void;
+  /**
+   * Optional handler for renderer `window.broughtDesktop.hub.invoke(channel, payload)` calls.
+   */
+  readonly onHubInvoke?: (
+    channel: string,
+    payload: unknown,
+    context: BroughtDesktopLifecycleContext,
+  ) => unknown;
+  /**
+   * Optional listener for renderer `window.broughtDesktop.hub.send(channel, payload)` calls.
+   */
+  readonly onHubMessage?: (
+    channel: string,
+    payload: unknown,
+    context: BroughtDesktopLifecycleContext,
+  ) => void;
 }
 
 /**
@@ -62,6 +157,12 @@ export interface BroughtDesktopAppHandle {
   getWindowMode(): BroughtWindowMode;
   setWindowMode(mode: BroughtWindowMode): BroughtWindowMode;
   toggleWindowMode(): BroughtWindowMode;
+  setCursorVisible(visible: boolean): Promise<boolean>;
+  getDisplays(): readonly BroughtDisplayInfo[];
+  moveToDisplay(selector: BroughtDisplaySelector): Promise<BroughtDisplayInfo | null>;
+  getTuioReceiver(): TuioUdpReceiver | null;
+  getTuioWebSocketRelay(): TuioWebSocketRelay | null;
+  sendHubMessage(channel: string, payload?: unknown): void;
 }
 
 /**
@@ -71,11 +172,26 @@ export interface ResolvedBroughtGameConfig extends BroughtGameConfig {
   readonly renderer: Required<Omit<BroughtRendererConfig, 'resolution'>> & {
     readonly resolution?: number;
   };
-  readonly desktop: Required<Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon'>> & {
+  readonly desktop: Required<Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon' | 'tuio'>> & {
     readonly title: string;
     readonly appId: string;
     readonly icon?: string;
+    readonly tuio?: BroughtTuioConfig;
   };
+}
+
+/** Minimal Electron `Display` shape used by {@link resolveTargetDisplay} and {@link listBroughtDisplays}. */
+export type BroughtElectronDisplayLike = Pick<
+  Display,
+  'id' | 'bounds' | 'workArea' | 'scaleFactor' | 'rotation'
+> & {
+  readonly label?: string;
+};
+
+/** Minimal Electron `Screen` shape accepted by {@link resolveTargetDisplay} and {@link listBroughtDisplays}. */
+export interface BroughtElectronScreenLike {
+  getPrimaryDisplay(): BroughtElectronDisplayLike;
+  getAllDisplays(): readonly BroughtElectronDisplayLike[];
 }
 
 interface SmokeReport {
@@ -96,6 +212,8 @@ interface SmokeReport {
   };
   readonly errors: readonly string[];
 }
+
+const HIDE_CURSOR_CSS = 'html, body, * { cursor: none !important; }';
 
 function loadElectronModule(): typeof import('electron') {
   const require = createRequire(import.meta.url);
@@ -118,14 +236,105 @@ function mergeCommandLineFeature(app: Pick<App, 'commandLine'>, feature: string)
   }
 }
 
+function appendParsedChromiumSwitch(
+  app: Pick<App, 'commandLine'>,
+  rawSwitch: string,
+): string | null {
+  const trimmed = rawSwitch.trim().replace(/^--+/, '');
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const eqIndex = trimmed.indexOf('=');
+  if (eqIndex !== -1) {
+    const name = trimmed.slice(0, eqIndex).trim();
+    const value = trimmed.slice(eqIndex + 1).trim();
+    if (name.length === 0) {
+      return null;
+    }
+    app.commandLine.appendSwitch(name, value);
+    return `${name}=${value}`;
+  }
+  app.commandLine.appendSwitch(trimmed);
+  return trimmed;
+}
+
 /**
- * Always enables WebGPU on Electron before `app.whenReady()`.
+ * Resolves the target Electron `Display` for a given {@link BroughtDisplaySelector}:
+ * - `'primary'` (or omitted): OS primary display.
+ * - `'external'`: First non-primary display (falls back to primary if only one monitor is attached).
+ * - Non-negative integer `< displays.length`: 0-based index into `screen.getAllDisplays()`.
+ * - Any other integer: matches `display.id` (falling back to primary if unmatched).
+ */
+export function resolveTargetDisplay<D extends BroughtElectronDisplayLike = Display>(
+  screen: Pick<Screen, 'getPrimaryDisplay' | 'getAllDisplays'> | BroughtElectronScreenLike,
+  selector: BroughtDisplaySelector = 'primary',
+): D {
+  const primary = screen.getPrimaryDisplay() as D;
+  const displays = screen.getAllDisplays() as readonly D[];
+
+  if (selector === 'primary') {
+    return primary;
+  }
+
+  if (selector === 'external') {
+    const external = displays.find((display) => display.id !== primary.id);
+    return external ?? primary;
+  }
+
+  if (typeof selector === 'number' && Number.isSafeInteger(selector)) {
+    if (selector >= 0 && selector < displays.length) {
+      return displays[selector]!;
+    }
+    const byId = displays.find((display) => display.id === selector);
+    if (byId) {
+      return byId;
+    }
+  }
+
+  return primary;
+}
+
+/**
+ * Converts Electron's `screen.getAllDisplays()` into plain serializable {@link BroughtDisplayInfo} entries.
+ */
+export function listBroughtDisplays(
+  screen: Pick<Screen, 'getPrimaryDisplay' | 'getAllDisplays'> | BroughtElectronScreenLike,
+): readonly BroughtDisplayInfo[] {
+  const primaryId = screen.getPrimaryDisplay().id;
+  return screen.getAllDisplays().map((display, index) => ({
+    id: display.id,
+    index,
+    label: typeof display.label === 'string' ? display.label : '',
+    primary: display.id === primaryId,
+    bounds: {
+      x: display.bounds.x,
+      y: display.bounds.y,
+      width: display.bounds.width,
+      height: display.bounds.height,
+    },
+    workArea: {
+      x: display.workArea.x,
+      y: display.workArea.y,
+      width: display.workArea.width,
+      height: display.workArea.height,
+    },
+    scaleFactor: display.scaleFactor,
+    rotation: display.rotation,
+  }));
+}
+
+/**
+ * Always enables WebGPU (and configured autoplay/kiosk Chromium switches) on Electron
+ * before `app.whenReady()`.
  *
  * - Always calls `app.disableDomainBlockingFor3DAPIs()`.
  * - On Linux, enables Vulkan (`enable-features=Vulkan`) and Wayland/X11 auto detection (`ozone-platform-hint=auto`).
  * - When `desktopConfig.webgpuUnsafe` or `BROUGHT_UNSAFE_WEBGPU=1` is set, appends
  *   `enable-unsafe-webgpu` and `ignore-gpu-blocklist`.
  * - When `BROUGHT_SWIFTSHADER=1` is set (headless CI), appends `enable-unsafe-swiftshader`.
+ * - When `desktopConfig.autoplayPolicy === 'no-user-gesture-required'`, appends
+ *   `autoplay-policy=no-user-gesture-required`.
+ * - Appends any custom `desktopConfig.chromiumSwitches` (`--flag` or `--key=value`).
  */
 export function configureWebGpuForElectron(
   app: Pick<App, 'disableDomainBlockingFor3DAPIs' | 'commandLine'>,
@@ -153,11 +362,28 @@ export function configureWebGpuForElectron(
     app.commandLine.appendSwitch('enable-unsafe-swiftshader');
   }
 
+  const autoplayNoUserGesture = desktopConfig?.autoplayPolicy === 'no-user-gesture-required';
+  if (autoplayNoUserGesture) {
+    app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+  }
+
+  const appliedSwitches: string[] = [];
+  if (desktopConfig?.chromiumSwitches) {
+    for (const rawSwitch of desktopConfig.chromiumSwitches) {
+      const applied = appendParsedChromiumSwitch(app, rawSwitch);
+      if (applied !== null) {
+        appliedSwitches.push(applied);
+      }
+    }
+  }
+
   return {
     webgpuEnabled: true,
     linuxVulkan,
     unsafeWebGpu,
     swiftShader,
+    autoplayNoUserGesture,
+    appliedSwitches,
   };
 }
 
@@ -188,6 +414,7 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
     title: gameConfig.desktop?.title ?? name,
     appId: gameConfig.desktop?.appId ?? `com.brought.${id.replace(/[^a-zA-Z0-9.-]/g, '-')}`,
     scheme: normalizeScheme(gameConfig.desktop?.scheme ?? DEFAULT_BROUGHT_DESKTOP_CONFIG.scheme),
+    chromiumSwitches: [...(gameConfig.desktop?.chromiumSwitches ?? DEFAULT_BROUGHT_DESKTOP_CONFIG.chromiumSwitches)],
   };
 
   return {
@@ -318,25 +545,41 @@ function parseSmokeDelayMs(): number | null {
   return Math.floor(parsed);
 }
 
+function createDisabledTuioStatus(): TuioBridgeStatus {
+  return {
+    enabled: false,
+    listening: false,
+    udpPort: null,
+    udpHost: null,
+    wsPort: null,
+    packetsReceived: 0,
+    framesEmitted: 0,
+    activeCursors: 0,
+    lastFrameAt: null,
+  };
+}
+
 /**
  * Bootstraps the security-hardened, WebGPU-first Brought Electron desktop shell.
  *
- * Defaults:
- * - WebGPU always enabled before `app.whenReady()` via {@link configureWebGpuForElectron}.
- * - Privileged secure `${scheme}://` protocol registered via {@link registerBroughtScheme}.
+ * Defaults & capabilities:
+ * - WebGPU & configured Chromium/autoplay switches always enabled before `app.whenReady()`
+ *   via {@link configureWebGpuForElectron}.
+ * - Privileged secure `${scheme}://` protocol registered via {@link registerBroughtScheme}
+ *   (supports single-game `distWebDir` OR multi-game `protocolResolver`).
  * - Borderless fullscreen by default (`windowMode: 'borderless'`) with reliable `F11`
- *   toggle to/from a centered resizable `1280x720` framed window.
+ *   toggle to/from a centered resizable `1280x720` framed window, plus optional kiosk mode,
+ *   multi-display targeting (`resolveTargetDisplay`), cursor hiding, and built-in TUIO 1.1 UDP/WS bridge.
  * - Strict Electron 45 security (`contextIsolation: true`, `nodeIntegration: false`,
  *   `sandbox: true`, `webSecurity: true`, restricted navigation & denied popups).
- * - Optional automated smoke-test mode via `BROUGHT_SMOKE_MS=<ms>` printing one
- *   `[BROUGHT_SMOKE] <json>` line and exiting cleanly with 0 or 1.
+ * - Lifecycle hooks (`onBeforeReady`, `onReady`, `onWillQuit`) for custom host shells like SensorHub.
  */
 export function createBroughtDesktopApp(
   gameConfig: BroughtGameConfig,
   opts: CreateBroughtDesktopAppOptions = {},
 ): BroughtDesktopAppHandle {
   const electron = loadElectronModule();
-  const { app, BrowserWindow: ElectronBrowserWindow, ipcMain, session } = electron;
+  const { app, BrowserWindow: ElectronBrowserWindow, ipcMain, screen, session } = electron;
 
   const config = resolveBroughtGameConfig(gameConfig);
   const { desktop } = config;
@@ -345,12 +588,17 @@ export function createBroughtDesktopApp(
   const devUrl = opts.devUrl ?? process.env.BROUGHT_DEV_URL;
   const smokeMs = parseSmokeDelayMs();
 
-  // 1. Always enable WebGPU & register secure scheme BEFORE app.whenReady().
+  // 1. Always enable WebGPU, autoplay/custom switches & register secure scheme BEFORE app.whenReady().
   const webgpu = configureWebGpuForElectron(app, desktop, platform);
   registerBroughtScheme(scheme, electron.protocol);
 
   let mainWindow: BrowserWindow | null = null;
+  let tuioReceiver: TuioUdpReceiver | null = null;
+  let tuioWsRelay: TuioWebSocketRelay | null = null;
   let currentMode: BroughtWindowMode = desktop.windowMode;
+  let cursorVisible = !desktop.hideCursor;
+  let cursorCssKey: string | null = null;
+
   const preferredFullscreenMode: BroughtWindowMode =
     desktop.windowMode === 'fullscreen' ? 'fullscreen' : 'borderless';
   let windowedBounds: { width: number; height: number; x?: number; y?: number } = {
@@ -358,10 +606,57 @@ export function createBroughtDesktopApp(
     height: desktop.height,
   };
 
+  const sendHubMessage = (channel: string, payload?: unknown): void => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(BROUGHT_IPC_CHANNELS.hubMessage, {
+        channel,
+        payload,
+      });
+    }
+  };
+
+  const lifecycleContext: BroughtDesktopLifecycleContext = {
+    app,
+    config,
+    scheme,
+    webgpu,
+    getWindow: () => mainWindow,
+    getTuioReceiver: () => tuioReceiver,
+    getTuioWebSocketRelay: () => tuioWsRelay,
+    sendHubMessage,
+  };
+
+  opts.onBeforeReady?.(lifecycleContext);
+
   const notifyWindowMode = (win: BrowserWindow, mode: BroughtWindowMode): void => {
     if (!win.isDestroyed()) {
       win.webContents.send(BROUGHT_IPC_CHANNELS.windowModeChanged, mode);
     }
+  };
+
+  const applyCursorVisibility = async (
+    win: BrowserWindow | null,
+    visible: boolean,
+  ): Promise<boolean> => {
+    cursorVisible = Boolean(visible);
+    if (!win || win.isDestroyed()) {
+      return cursorVisible;
+    }
+
+    if (!cursorVisible) {
+      if (cursorCssKey === null) {
+        cursorCssKey = await win.webContents.insertCSS(HIDE_CURSOR_CSS);
+      }
+    } else if (cursorCssKey !== null) {
+      const key = cursorCssKey;
+      cursorCssKey = null;
+      try {
+        await win.webContents.removeInsertedCSS(key);
+      } catch {
+        // Ignore if page navigated away and invalidated the CSS key.
+      }
+    }
+    return cursorVisible;
   };
 
   const applyWindowMode = (win: BrowserWindow, mode: BroughtWindowMode): BroughtWindowMode => {
@@ -390,6 +685,9 @@ export function createBroughtDesktopApp(
       win.setFullScreen(true);
       currentMode = 'fullscreen';
     } else {
+      if (win.isKiosk()) {
+        win.setKiosk(false);
+      }
       if (platform === 'darwin' && win.isSimpleFullScreen()) {
         win.setSimpleFullScreen(false);
       }
@@ -432,6 +730,82 @@ export function createBroughtDesktopApp(
     return applyWindowMode(mainWindow, mode);
   };
 
+  const moveWindowToDisplay = async (
+    win: BrowserWindow | null,
+    selector: BroughtDisplaySelector,
+  ): Promise<BroughtDisplayInfo | null> => {
+    const displays = listBroughtDisplays(screen);
+    if (displays.length === 0) {
+      return null;
+    }
+    const target = resolveTargetDisplay(screen, selector);
+    const info = displays.find((d) => d.id === target.id) ?? displays[0] ?? null;
+    if (!win || win.isDestroyed() || !info) {
+      return info;
+    }
+
+    const wasKiosk = win.isKiosk();
+    const wasFullscreen = win.isFullScreen();
+    const wasSimpleFullscreen = platform === 'darwin' && win.isSimpleFullScreen();
+
+    if (wasKiosk) {
+      win.setKiosk(false);
+    }
+    if (wasSimpleFullscreen) {
+      win.setSimpleFullScreen(false);
+    }
+    if (wasFullscreen) {
+      win.setFullScreen(false);
+    }
+
+    const targetWidth =
+      currentMode === 'windowed'
+        ? Math.min(windowedBounds.width, target.workArea.width)
+        : target.bounds.width;
+    const targetHeight =
+      currentMode === 'windowed'
+        ? Math.min(windowedBounds.height, target.workArea.height)
+        : target.bounds.height;
+    const targetX =
+      currentMode === 'windowed'
+        ? target.workArea.x + Math.max(0, Math.floor((target.workArea.width - targetWidth) / 2))
+        : target.bounds.x;
+    const targetY =
+      currentMode === 'windowed'
+        ? target.workArea.y + Math.max(0, Math.floor((target.workArea.height - targetHeight) / 2))
+        : target.bounds.y;
+
+    win.setBounds({
+      x: targetX,
+      y: targetY,
+      width: targetWidth,
+      height: targetHeight,
+    });
+
+    if (wasKiosk) {
+      win.setKiosk(true);
+    } else if (wasSimpleFullscreen) {
+      win.setSimpleFullScreen(true);
+    } else if (wasFullscreen) {
+      win.setFullScreen(true);
+    }
+
+    return info;
+  };
+
+  const getTuioStatus = (): TuioBridgeStatus => {
+    if (!tuioReceiver) {
+      return {
+        ...createDisabledTuioStatus(),
+        wsPort: tuioWsRelay?.getPort() ?? null,
+      };
+    }
+    return {
+      ...tuioReceiver.getStatus(),
+      wsPort: tuioWsRelay?.getPort() ?? null,
+    };
+  };
+
   const registerIpcHandlers = (): void => {
     const ensureSender = (sender: Electron.WebContents): BrowserWindow => {
       if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents !== sender) {
@@ -445,6 +819,12 @@ export function createBroughtDesktopApp(
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.toggleWindowMode);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.isFocused);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.quit);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.setCursorVisible);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.getDisplays);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.moveToDisplay);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.tuioGetStatus);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.hubInvoke);
+    ipcMain.removeAllListeners(BROUGHT_IPC_CHANNELS.hubSend);
 
     ipcMain.handle(BROUGHT_IPC_CHANNELS.getWindowMode, (event) => {
       ensureSender(event.sender);
@@ -473,6 +853,88 @@ export function createBroughtDesktopApp(
       ensureSender(event.sender);
       app.quit();
     });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.setCursorVisible, (event, visible: unknown) => {
+      const win = ensureSender(event.sender);
+      return applyCursorVisibility(win, Boolean(visible));
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.getDisplays, (event) => {
+      ensureSender(event.sender);
+      return listBroughtDisplays(screen);
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.moveToDisplay, (event, selector: unknown) => {
+      const win = ensureSender(event.sender);
+      if (!isBroughtDisplaySelector(selector)) {
+        throw new Error(`Invalid display selector: ${String(selector)}`);
+      }
+      return moveWindowToDisplay(win, selector);
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.tuioGetStatus, (event) => {
+      ensureSender(event.sender);
+      return getTuioStatus();
+    });
+
+    ipcMain.handle(
+      BROUGHT_IPC_CHANNELS.hubInvoke,
+      async (event, channel: unknown, payload: unknown) => {
+        ensureSender(event.sender);
+        if (typeof channel !== 'string' || channel.length === 0) {
+          throw new Error('Invalid hub channel.');
+        }
+        if (!opts.onHubInvoke) {
+          throw new Error(`No hub handler registered for channel "${channel}".`);
+        }
+        return opts.onHubInvoke(channel, payload, lifecycleContext);
+      },
+    );
+
+    ipcMain.on(BROUGHT_IPC_CHANNELS.hubSend, (event, channel: unknown, payload: unknown) => {
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents !== event.sender) {
+        return;
+      }
+      if (typeof channel !== 'string' || channel.length === 0) {
+        return;
+      }
+      opts.onHubMessage?.(channel, payload, lifecycleContext);
+    });
+  };
+
+  const startTuioServices = async (): Promise<void> => {
+    const tuioConfig = desktop.tuio;
+    if (!tuioConfig?.enabled) {
+      return;
+    }
+
+    if (tuioConfig.wsPort !== undefined) {
+      tuioWsRelay = createTuioWebSocketRelay({
+        port: tuioConfig.wsPort,
+        host: tuioConfig.wsHost ?? '127.0.0.1',
+      });
+      await tuioWsRelay.start();
+    }
+
+    tuioReceiver = createTuioUdpReceiver({
+      port: tuioConfig.udpPort ?? 3333,
+      host: tuioConfig.udpHost ?? '0.0.0.0',
+      onFrame: (frame) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(BROUGHT_IPC_CHANNELS.tuioFrame, frame);
+        }
+        tuioWsRelay?.broadcastFrame(frame);
+      },
+    });
+    await tuioReceiver.start();
+  };
+
+  const stopTuioServices = async (): Promise<void> => {
+    const receiver = tuioReceiver;
+    const relay = tuioWsRelay;
+    tuioReceiver = null;
+    tuioWsRelay = null;
+    await Promise.all([receiver?.stop(), relay?.stop()]);
   };
 
   const attachSmokeHarness = (win: BrowserWindow, delayMs: number): void => {
@@ -611,17 +1073,22 @@ export function createBroughtDesktopApp(
     });
   };
 
+  let protocolMounted = false;
+
   const createMainWindow = async (): Promise<BrowserWindow> => {
-    const projectDir = path.resolve(opts.projectDir ?? process.env.BROUGHT_PROJECT_DIR ?? app.getAppPath());
+    const projectDir = path.resolve(
+      opts.projectDir ?? process.env.BROUGHT_PROJECT_DIR ?? app.getAppPath(),
+    );
     const distWebDir = path.resolve(opts.distWebDir ?? path.join(projectDir, desktop.distWebDir));
     const preloadPath = path.resolve(opts.preloadPath ?? resolveDefaultPreloadPath());
 
-    if (!devUrl) {
-      mountBroughtProtocol(scheme, distWebDir, {
+    if (!protocolMounted && (opts.protocolResolver !== undefined || !devUrl)) {
+      mountBroughtProtocol(scheme, opts.protocolResolver ?? distWebDir, {
         crossOriginIsolated: desktop.crossOriginIsolated,
         protocol: electron.protocol,
         net: electron.net,
       });
+      protocolMounted = true;
     }
 
     const allowedPermissions = new Set(['fullscreen', 'pointerLock']);
@@ -632,12 +1099,27 @@ export function createBroughtDesktopApp(
       return allowedPermissions.has(permission);
     });
 
-    const startBorderless = desktop.windowMode === 'borderless';
-    const startFullscreen = desktop.windowMode === 'fullscreen';
+    const targetDisplay = resolveTargetDisplay(screen, desktop.display);
+    const startKiosk = desktop.kiosk === true;
+    const startBorderless = !startKiosk && desktop.windowMode === 'borderless';
+    const startFullscreen = !startKiosk && desktop.windowMode === 'fullscreen';
     const iconPath = desktop.icon ? path.resolve(projectDir, desktop.icon) : undefined;
+
+    const initialX =
+      startKiosk || startBorderless || startFullscreen
+        ? targetDisplay.bounds.x
+        : targetDisplay.workArea.x +
+          Math.max(0, Math.floor((targetDisplay.workArea.width - desktop.width) / 2));
+    const initialY =
+      startKiosk || startBorderless || startFullscreen
+        ? targetDisplay.bounds.y
+        : targetDisplay.workArea.y +
+          Math.max(0, Math.floor((targetDisplay.workArea.height - desktop.height) / 2));
 
     const win = new ElectronBrowserWindow({
       title: desktop.title,
+      x: initialX,
+      y: initialY,
       width: desktop.width,
       height: desktop.height,
       minWidth: desktop.minWidth,
@@ -645,7 +1127,13 @@ export function createBroughtDesktopApp(
       resizable: desktop.resizable,
       frame: true,
       fullscreenable: true,
-      fullscreen: platform === 'darwin' ? startFullscreen : startBorderless || startFullscreen,
+      kiosk: startKiosk,
+      fullscreen:
+        startKiosk
+          ? true
+          : platform === 'darwin'
+            ? startFullscreen
+            : startBorderless || startFullscreen,
       simpleFullscreen: platform === 'darwin' ? startBorderless : false,
       autoHideMenuBar: true,
       backgroundColor: desktop.backgroundColor,
@@ -663,6 +1151,7 @@ export function createBroughtDesktopApp(
     });
 
     mainWindow = win;
+    cursorCssKey = null;
     if (platform !== 'darwin') {
       win.setMenu(null);
       win.setMenuBarVisibility(false);
@@ -704,6 +1193,17 @@ export function createBroughtDesktopApp(
       }
     });
 
+    win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
+      if (isMainFrame) {
+        cursorCssKey = null;
+      }
+    });
+    win.webContents.on('did-finish-load', () => {
+      if (!cursorVisible) {
+        void applyCursorVisibility(win, false);
+      }
+    });
+
     win.webContents.on('before-input-event', (event, input) => {
       if (matchesToggleShortcut(input, desktop.toggleFullscreenKey)) {
         event.preventDefault();
@@ -723,6 +1223,7 @@ export function createBroughtDesktopApp(
     win.on('closed', () => {
       if (mainWindow === win) {
         mainWindow = null;
+        cursorCssKey = null;
       }
     });
 
@@ -730,8 +1231,9 @@ export function createBroughtDesktopApp(
       attachSmokeHarness(win, smokeMs);
     }
 
-    const startUrl = devUrl ?? `${scheme}://app/index.html`;
+    const startUrl = opts.startUrl ?? devUrl ?? `${scheme}://app/index.html`;
     await win.loadURL(startUrl);
+    await opts.onReady?.(win, lifecycleContext);
     return win;
   };
 
@@ -741,7 +1243,13 @@ export function createBroughtDesktopApp(
     }
   });
 
+  app.on('will-quit', () => {
+    void stopTuioServices();
+    void opts.onWillQuit?.(lifecycleContext);
+  });
+
   const ready = app.whenReady().then(async () => {
+    await startTuioServices();
     app.on('activate', () => {
       if (ElectronBrowserWindow.getAllWindows().length === 0) {
         void createMainWindow();
@@ -759,5 +1267,11 @@ export function createBroughtDesktopApp(
     getWindowMode: () => currentMode,
     setWindowMode,
     toggleWindowMode,
+    setCursorVisible: (visible) => applyCursorVisibility(mainWindow, visible),
+    getDisplays: () => listBroughtDisplays(screen),
+    moveToDisplay: (selector) => moveWindowToDisplay(mainWindow, selector),
+    getTuioReceiver: () => tuioReceiver,
+    getTuioWebSocketRelay: () => tuioWsRelay,
+    sendHubMessage,
   };
 }
