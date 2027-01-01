@@ -34,6 +34,7 @@ import {
   type CrashLogEntry,
   type CrashLogger,
 } from './crash.js';
+import { createCursorVisibilityController } from './cursor.js';
 import {
   createElectronLogManager,
   type ElectronLogManager,
@@ -80,6 +81,14 @@ export {
   type CrashLogger,
   type CrashLoggerOptions,
 } from './crash.js';
+export {
+  createCursorVisibilityController,
+  HIDE_CURSOR_CSS,
+  type CursorVisibilityController,
+  type CursorVisibilityControllerOptions,
+  type CursorVisibilityWebContentsLike,
+  type CursorVisibilityWindowLike,
+} from './cursor.js';
 export {
   createElectronLogManager,
   createRotatingLineFileLogWriter,
@@ -269,8 +278,6 @@ export interface BroughtElectronScreenLike {
   getPrimaryDisplay(): BroughtElectronDisplayLike;
   getAllDisplays(): readonly BroughtElectronDisplayLike[];
 }
-
-const HIDE_CURSOR_CSS = 'html, body, * { cursor: none !important; }';
 
 const POWER_EVENTS: readonly BroughtPowerEvent[] = [
   'suspend',
@@ -830,8 +837,9 @@ export function createBroughtDesktopApp(
   let tuioReceiver: TuioUdpReceiver | null = null;
   let tuioWsRelay: TuioWebSocketRelay | null = null;
   let currentMode: BroughtWindowMode = desktop.windowMode;
-  let cursorVisible = !desktop.hideCursor;
-  let cursorCssKey: string | null = null;
+  const cursorController = createCursorVisibilityController({
+    initialVisible: !desktop.hideCursor,
+  });
   let crashLogger: CrashLogger | null = null;
   let logManager: ElectronLogManager | null = null;
   let storageManager: UserDataStorageManager | null = null;
@@ -996,7 +1004,7 @@ export function createBroughtDesktopApp(
         getWindowMode: () => currentMode,
         setWindowMode: () => currentMode,
         toggleWindowMode: () => currentMode,
-        setCursorVisible: async () => cursorVisible,
+        setCursorVisible: async () => cursorController.getDesiredVisible(),
         getDisplays: () => [],
         moveToDisplay: async () => null,
         getTuioReceiver: () => null,
@@ -1050,30 +1058,10 @@ export function createBroughtDesktopApp(
     }
   };
 
-  const applyCursorVisibility = async (
+  const applyCursorVisibility = (
     win: BrowserWindow | null,
     visible: boolean,
-  ): Promise<boolean> => {
-    cursorVisible = Boolean(visible);
-    if (!win || win.isDestroyed()) {
-      return cursorVisible;
-    }
-
-    if (!cursorVisible) {
-      if (cursorCssKey === null) {
-        cursorCssKey = await win.webContents.insertCSS(HIDE_CURSOR_CSS);
-      }
-    } else if (cursorCssKey !== null) {
-      const key = cursorCssKey;
-      cursorCssKey = null;
-      try {
-        await win.webContents.removeInsertedCSS(key);
-      } catch {
-        // Ignore if page navigated away and invalidated the CSS key.
-      }
-    }
-    return cursorVisible;
-  };
+  ): Promise<boolean> => cursorController.setVisible(visible, win);
 
   const applyWindowMode = (win: BrowserWindow, mode: BroughtWindowMode): BroughtWindowMode => {
     if (win.isDestroyed()) {
@@ -1751,7 +1739,7 @@ export function createBroughtDesktopApp(
     });
 
     mainWindow = win;
-    cursorCssKey = null;
+    cursorController.attachWindow(win);
     if (platform !== 'darwin') {
       win.setMenu(null);
       win.setMenuBarVisibility(false);
@@ -1797,6 +1785,7 @@ export function createBroughtDesktopApp(
 
     // Always-on production crash & load-failure handlers on the renderer process.
     win.webContents.on('render-process-gone', (_event, details) => {
+      cursorController.handleMainFrameNavigation(win);
       const msg = `render-process-gone: ${details.reason} (exitCode=${details.exitCode})`;
       recordCrash(
         {
@@ -1851,15 +1840,11 @@ export function createBroughtDesktopApp(
       }
     });
 
-    win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
-      if (isMainFrame) {
-        cursorCssKey = null;
-      }
+    win.webContents.on('did-navigate', () => {
+      cursorController.handleMainFrameNavigation(win);
     });
     win.webContents.on('did-finish-load', () => {
-      if (!cursorVisible) {
-        void applyCursorVisibility(win, false);
-      }
+      void cursorController.reapply(win);
     });
 
     win.webContents.on('before-input-event', (event, input) => {
@@ -1893,9 +1878,9 @@ export function createBroughtDesktopApp(
     });
 
     win.on('closed', () => {
+      cursorController.detachWindow(win);
       if (mainWindow === win) {
         mainWindow = null;
-        cursorCssKey = null;
       }
     });
 
