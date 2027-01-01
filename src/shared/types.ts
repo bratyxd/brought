@@ -611,7 +611,7 @@ export interface BroughtDesktopBridge {
   onFocusChange?(listener: (focused: boolean) => void): () => void;
   /** Subscribe to OS power/lock lifecycle events (`'suspend'`, `'resume'`, `'lock-screen'`, `'unlock-screen'`). Returns an unsubscribe callback. */
   onPowerEvent?(listener: (event: BroughtPowerEvent) => void): () => void;
-  /** Open an allowlisted external `http:` / `https:` URL in the user's default browser. Returns `true` if opened. */
+  /** Open an allowlisted external `https:` or `mailto:` URL in the user's default browser/client. Returns `true` if opened. */
   openExternal?(url: string): Promise<boolean>;
   /** Toggle OS cursor visibility inside the window (`false` hides the cursor for wall/kiosk play). */
   setCursorVisible?(visible: boolean): Promise<boolean>;
@@ -1213,8 +1213,17 @@ export type TilemapLayer =
       readonly name: string;
       readonly width: number;
       readonly height: number;
-      /** Row-major flat array of global tile IDs (`width * height`; `0` = empty). */
+      /** Row-major flat array of masked global tile IDs (`width * height`; `0` = empty). */
       readonly data: readonly number[];
+      /** Optional per-layer tile width override in pixels (e.g. LDtk layers with mixed `__gridSize`). */
+      readonly tileWidth?: number;
+      /** Optional per-layer tile height override in pixels (e.g. LDtk layers with mixed `__gridSize`). */
+      readonly tileHeight?: number;
+      /**
+       * Optional row-major array of raw Tiled flip bitflags (`0xe0000000`: horizontal `0x80000000`,
+       * vertical `0x40000000`, diagonal `0x20000000`) aligned with `data` while keeping `data` masked (`0x0fffffff`).
+       */
+      readonly flips?: readonly number[];
       readonly visible: boolean;
       readonly opacity: number;
       readonly offsetX?: number;
@@ -1240,6 +1249,10 @@ export type TilemapLayer =
       readonly height: number;
       /** Row-major flat grid (`width * height`; `0` = passable, non-zero = solid/material). */
       readonly data: readonly number[];
+      /** Optional per-layer cell width override in pixels (e.g. LDtk layers with mixed `__gridSize`). */
+      readonly tileWidth?: number;
+      /** Optional per-layer cell height override in pixels (e.g. LDtk layers with mixed `__gridSize`). */
+      readonly tileHeight?: number;
       readonly visible: boolean;
       readonly opacity: number;
       readonly offsetX?: number;
