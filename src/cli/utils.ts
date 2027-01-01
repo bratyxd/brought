@@ -351,7 +351,7 @@ export function getBroughtPinnedVersions(): {
   const ritmo = deps['@typeonce/ritmo'] ?? '0.30.0';
 
   return {
-    brought: pkg?.version ?? '0.1.0',
+    brought: pkg?.version ?? '0.2.0',
     ritmo,
     ritmoTools: devDeps['@typeonce/ritmo-tools'] ?? ritmo,
     typescript: devDeps.typescript ?? '7.1.2',

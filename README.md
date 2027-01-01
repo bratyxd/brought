@@ -186,7 +186,7 @@ Because Brought is structured as a single publishable ESM package (zero internal
    nodeLinker: hoisted
    ```
 4. **Use `broughtViteConfig()` in `vite.config.ts`**: automatically configures `resolve.dedupe`, COOP/COEP headers, `ReplayVitePlugin`, Draco verification, and `server.fs.allow` for local `file:` linking.
-5. **Switch to portable builds anytime** by changing `"brought"` to `"github:bratyxd/brought#v0.1.0"` (or an npm semver once published).
+5. **Switch to portable builds anytime** by changing `"brought"` to `"github:bratyxd/brought#v0.2.0"` (or an npm semver once published).
 
 ---
 

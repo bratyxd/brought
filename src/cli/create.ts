@@ -10,7 +10,7 @@ export interface CreateGameOptions {
   readonly dir: string;
   /** Project template: `'mixed'` (2D + 3D), `'2d'`, or `'3d'`. Defaults to `'mixed'`. */
   readonly template?: BroughtTemplate;
-  /** Dependency specifier for `brought` (e.g. `file:../../../engines/brought` or `^0.1.0`). */
+  /** Dependency specifier for `brought` (e.g. `file:../../../engines/brought` or `^0.2.0`). */
   readonly engine?: string;
   /** Human-readable game title. Defaults to title-cased directory name. */
   readonly name?: string;
