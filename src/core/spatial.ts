@@ -3,7 +3,12 @@ import * as Result from '@typeonce/ritmo/Result';
 import * as Box2 from '@typeonce/ritmo-math/Box2';
 
 import type { Vec2Like, Vec3Like } from '../shared/types';
-import { box3ContainsPoint, box3Intersects, type Box3 } from './math3d';
+import {
+  box3ContainsPoint,
+  box3Intersects,
+  box3OverlapsSphere,
+  type Box3,
+} from './math3d';
 
 function assertValidCellSize(cellSize: number, name: string): void {
   if (!Number.isFinite(cellSize) || !(cellSize > 0)) {
@@ -33,23 +38,6 @@ function box2ContainsPoint(box: Box2.Box2, point: Vec2Like): boolean {
     point.y >= box.minY &&
     point.y <= box.maxY
   );
-}
-
-function box3OverlapsSphere(
-  box: Box3,
-  center: Vec3Like,
-  radius: number,
-): boolean {
-  if (radius < 0 || !Number.isFinite(radius)) {
-    return false;
-  }
-  const cx = Math.max(box.min.x, Math.min(center.x, box.max.x));
-  const cy = Math.max(box.min.y, Math.min(center.y, box.max.y));
-  const cz = Math.max(box.min.z, Math.min(center.z, box.max.z));
-  const dx = center.x - cx;
-  const dy = center.y - cy;
-  const dz = center.z - cz;
-  return dx * dx + dy * dy + dz * dz <= radius * radius;
 }
 
 /** Serializable snapshot of a {@link SpatialHash2D} for rollback or inspection. */
@@ -494,7 +482,10 @@ export class SpatialHash3D<TId extends number = number> {
     for (let i = 0; i < candidates.length; i++) {
       const id = candidates[i]!;
       const stored = this.boundsById.get(id);
-      if (stored !== undefined && box3OverlapsSphere(stored, center, radius)) {
+      if (
+        stored !== undefined &&
+        box3OverlapsSphere(stored, { center, radius })
+      ) {
         results.push(id);
       }
     }

@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  Box3,
+  Plane,
   QUAT_IDENTITY,
   Quat,
+  Ray3,
+  Sphere,
   TRANSFORM_2D_IDENTITY,
   TRANSFORM_3D_IDENTITY,
   VEC3_FORWARD,
@@ -53,10 +57,7 @@ import {
   vec3Scale,
   vec3Spring,
   vec3Sub,
-  type Box3,
   type EulerOrder,
-  type Plane,
-  type Sphere,
 } from '../../src/core/index';
 
 describe('brought deterministic 3D & quaternion math helpers', () => {
@@ -378,6 +379,42 @@ describe('brought deterministic 3D & quaternion math helpers', () => {
         floor,
       ),
     ).toBeNull();
+
+    // Unified Ritmo-style namespace objects (Vec3, Quat, Box3, Sphere, Ray3, Plane)
+    expect(Vec3.make(1, 2, 3)).toEqual({ x: 1, y: 2, z: 3 });
+    expect(Quat.make(0, 0, 0, 1)).toEqual(QUAT_IDENTITY);
+
+    const nsBox = Box3.around(Vec3.zero, Vec3.one);
+    expect(nsBox).toEqual(boxA);
+    expect(Box3.center(nsBox)).toEqual(VEC3_ZERO);
+    expect(Box3.size(nsBox)).toEqual({ x: 2, y: 2, z: 2 });
+    expect(Box3.closestPoint(nsBox, { x: 5, y: 0, z: -3 })).toEqual({
+      x: 1,
+      y: 0,
+      z: -1,
+    });
+    expect(Box3.overlapsSphere(nsBox, Sphere.make({ x: 2, y: 0, z: 0 }, 1))).toBe(
+      true,
+    );
+    expect(Sphere.containsPoint(sphereA, { x: 0, y: 2, z: 0 })).toBe(true);
+    expect(
+      Sphere.overlapsBox(Sphere.make({ x: 5, y: 0, z: 0 }, 1), nsBox),
+    ).toBe(false);
+
+    const nsRay = Ray3.make({ x: -5, y: 0, z: 0 }, { x: 1, y: 0, z: 0 });
+    expect(Ray3.at(nsRay, 4)).toEqual({ x: -1, y: 0, z: 0 });
+    expect(Ray3.intersectBox(nsRay, nsBox)?.t).toBeCloseTo(4, 12);
+
+    const nsPlane = Plane.fromNormalAndPoint(VEC3_UP, { x: 0, y: 2, z: 0 });
+    expect(Plane.distanceToPoint(nsPlane, { x: 3, y: 5, z: -1 })).toBeCloseTo(
+      3,
+      12,
+    );
+    expect(Plane.projectPoint(nsPlane, { x: 3, y: 5, z: -1 })).toEqual({
+      x: 3,
+      y: 2,
+      z: -1,
+    });
   });
 
   it('interpolates 3D vectors and 2D/3D transforms cleanly', () => {

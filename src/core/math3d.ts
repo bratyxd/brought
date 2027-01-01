@@ -958,6 +958,24 @@ export function box3ContainsPoint(box: Box3, point: Vec3Like): boolean {
   );
 }
 
+/** Returns the point on or inside `box` closest to `point` (mirrors `Box2.closestPoint`). */
+export function box3ClosestPoint(box: Box3, point: Vec3Like): Vec3Like {
+  return {
+    x: Math.max(box.min.x, Math.min(point.x, box.max.x)),
+    y: Math.max(box.min.y, Math.min(point.y, box.max.y)),
+    z: Math.max(box.min.z, Math.min(point.z, box.max.z)),
+  };
+}
+
+/** Returns `true` when `box` overlaps or touches `sphere` (mirrors `Box2.overlapsCircle`). */
+export function box3OverlapsSphere(box: Box3, sphere: Sphere): boolean {
+  if (sphere.radius < 0 || !Number.isFinite(sphere.radius)) {
+    return false;
+  }
+  const nearest = box3ClosestPoint(box, sphere.center);
+  return vec3DistanceSq(nearest, sphere.center) <= sphere.radius * sphere.radius;
+}
+
 /** Returns `true` when spheres `a` and `b` overlap or touch. */
 export function sphereIntersects(a: Sphere, b: Sphere): boolean {
   if (a.radius < 0 || b.radius < 0) {
@@ -965,6 +983,14 @@ export function sphereIntersects(a: Sphere, b: Sphere): boolean {
   }
   const sum = a.radius + b.radius;
   return vec3DistanceSq(a.center, b.center) <= sum * sum;
+}
+
+/** Returns `true` when `point` lies inside or on the boundary of `sphere`. */
+export function sphereContainsPoint(sphere: Sphere, point: Vec3Like): boolean {
+  if (sphere.radius < 0 || !Number.isFinite(sphere.radius)) {
+    return false;
+  }
+  return vec3DistanceSq(sphere.center, point) <= sphere.radius * sphere.radius;
 }
 
 /**
@@ -1161,15 +1187,16 @@ export function transform3DLerp(
   };
 }
 
-// ── Ergonomic Namespaces ────────────────────────────────────────────────
+// ── Ergonomic Namespaces (mirroring `@typeonce/ritmo-math` conventions) ─
 
-/** Deterministic 3D vector math namespace (`Ops`-safe, immutable). */
+/** Deterministic 3D vector math namespace mirroring `@typeonce/ritmo-math/Vec2` (`Ops`-safe, immutable). */
 export const Vec3 = Object.freeze({
   zero: VEC3_ZERO,
   one: VEC3_ONE,
   up: VEC3_UP,
   right: VEC3_RIGHT,
   forward: VEC3_FORWARD,
+  make: (x: number, y: number, z: number): Vec3Like => ({ x, y, z }),
   add: vec3Add,
   sub: vec3Sub,
   subtract: vec3Sub,
@@ -1193,9 +1220,15 @@ export const Vec3 = Object.freeze({
   spring: vec3Spring,
 });
 
-/** Deterministic unit-quaternion math namespace (`Ops`-safe, immutable). */
+/** Deterministic unit-quaternion math namespace mirroring `@typeonce/ritmo-math` (`Ops`-safe, immutable). */
 export const Quat = Object.freeze({
   identity: QUAT_IDENTITY,
+  make: (x: number, y: number, z: number, w: number): QuatLike => ({
+    x,
+    y,
+    z,
+    w,
+  }),
   normalize: quatNormalize,
   multiply: quatMultiply,
   conjugate: quatConjugate,
@@ -1213,4 +1246,98 @@ export const Quat = Object.freeze({
   right: quatRight,
   up: quatUp,
   spring: quatSpring,
+});
+
+/** Deterministic 3D axis-aligned box namespace mirroring `@typeonce/ritmo-math/Box2`. */
+export const Box3 = Object.freeze({
+  make: (min: Vec3Like, max: Vec3Like): Box3 => ({
+    min: {
+      x: Math.min(min.x, max.x),
+      y: Math.min(min.y, max.y),
+      z: Math.min(min.z, max.z),
+    },
+    max: {
+      x: Math.max(min.x, max.x),
+      y: Math.max(min.y, max.y),
+      z: Math.max(min.z, max.z),
+    },
+  }),
+  around: (center: Vec3Like, halfExtents: Vec3Like): Box3 => {
+    const hx = Math.abs(halfExtents.x);
+    const hy = Math.abs(halfExtents.y);
+    const hz = Math.abs(halfExtents.z);
+    return {
+      min: { x: center.x - hx, y: center.y - hy, z: center.z - hz },
+      max: { x: center.x + hx, y: center.y + hy, z: center.z + hz },
+    };
+  },
+  fromCenterSize: (center: Vec3Like, size: Vec3Like): Box3 => {
+    const hx = Math.abs(size.x) * 0.5;
+    const hy = Math.abs(size.y) * 0.5;
+    const hz = Math.abs(size.z) * 0.5;
+    return {
+      min: { x: center.x - hx, y: center.y - hy, z: center.z - hz },
+      max: { x: center.x + hx, y: center.y + hy, z: center.z + hz },
+    };
+  },
+  center: (box: Box3): Vec3Like => ({
+    x: (box.min.x + box.max.x) * 0.5,
+    y: (box.min.y + box.max.y) * 0.5,
+    z: (box.min.z + box.max.z) * 0.5,
+  }),
+  size: (box: Box3): Vec3Like => ({
+    x: box.max.x - box.min.x,
+    y: box.max.y - box.min.y,
+    z: box.max.z - box.min.z,
+  }),
+  containsPoint: box3ContainsPoint,
+  intersects: box3Intersects,
+  closestPoint: box3ClosestPoint,
+  overlapsSphere: box3OverlapsSphere,
+});
+
+/** Deterministic 3D bounding sphere namespace mirroring `@typeonce/ritmo-math`. */
+export const Sphere = Object.freeze({
+  make: (center: Vec3Like, radius: number): Sphere => ({
+    center: { x: center.x, y: center.y, z: center.z },
+    radius,
+  }),
+  containsPoint: sphereContainsPoint,
+  intersects: sphereIntersects,
+  overlapsBox: (sphere: Sphere, box: Box3): boolean =>
+    box3OverlapsSphere(box, sphere),
+});
+
+/** Deterministic 3D ray namespace mirroring `@typeonce/ritmo-math`. */
+export const Ray3 = Object.freeze({
+  make: (origin: Vec3Like, direction: Vec3Like): Ray3 => ({
+    origin: { x: origin.x, y: origin.y, z: origin.z },
+    direction: { x: direction.x, y: direction.y, z: direction.z },
+  }),
+  at: (ray: Ray3, t: number): Vec3Like =>
+    vec3Add(ray.origin, vec3Scale(ray.direction, t)),
+  intersectBox: rayBox3,
+  intersectSphere: raySphere,
+  intersectPlane: rayPlane,
+});
+
+/** Deterministic 3D plane namespace (`dot(normal, p) + constant = 0`) mirroring `@typeonce/ritmo-math`. */
+export const Plane = Object.freeze({
+  make: (normal: Vec3Like, constant: number): Plane => ({
+    normal: vec3NormalizeOr(normal, VEC3_UP),
+    constant,
+  }),
+  fromNormalAndPoint: (normal: Vec3Like, point: Vec3Like): Plane => {
+    const unit = vec3NormalizeOr(normal, VEC3_UP);
+    return {
+      normal: unit,
+      constant: cleanZero(-vec3Dot(unit, point)),
+    };
+  },
+  distanceToPoint: (plane: Plane, point: Vec3Like): number =>
+    vec3Dot(plane.normal, point) + plane.constant,
+  projectPoint: (plane: Plane, point: Vec3Like): Vec3Like => {
+    const dist = vec3Dot(plane.normal, point) + plane.constant;
+    return vec3Sub(point, vec3Scale(plane.normal, dist));
+  },
 });
