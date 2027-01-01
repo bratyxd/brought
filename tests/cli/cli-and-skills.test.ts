@@ -64,7 +64,7 @@ describe('syncSkills', () => {
     const fixtureEngine = makeTempDir('brought-engine-fixture-');
     writeFileSync(
       path.join(fixtureEngine, 'package.json'),
-      JSON.stringify({ name: 'brought', version: '0.2.0' }),
+      JSON.stringify({ name: 'brought', version: '0.2.1' }),
       'utf8',
     );
     mkdirSync(path.join(fixtureEngine, 'skills', 'brought'), { recursive: true });
