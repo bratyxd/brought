@@ -10,6 +10,11 @@
  *   and automatic sequence reset when a sender restarts after silence.
  * - Per-profile `source` tagging and stale-cursor expiry (`pruneStale`) so dropped
  *   UDP connections never leave ghost contacts stuck on the wall.
+ * - Injectable `now?: () => number` clock (defaults to `Date.now` only at runtime
+ *   when no explicit timestamp or clock is provided).
+ *
+ * Intended for host/view code (`brought/wall`). Simulation code (`src/sim/`)
+ * should import pure snapshot types and helpers from `brought/wall/sim`.
  */
 import type {
   TuioBlob,

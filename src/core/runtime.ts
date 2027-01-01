@@ -14,7 +14,9 @@ import {
   type AudioService,
   type BroughtDesktopBridge,
   type BroughtGameConfig,
+  type BroughtHubConfig,
   type BroughtRendererBackend,
+  type BroughtTuioConfig,
   type ProceduralNoiseOptions,
   type ProceduralPresetName,
   type ProceduralPresetOptions,
@@ -93,23 +95,63 @@ export function createBroughtClock(
 }
 
 function normalizeDesktopScheme(rawScheme: string | undefined): string {
-  const cleaned = (rawScheme ?? DEFAULT_BROUGHT_DESKTOP_CONFIG.scheme)
-    .trim()
-    .replace(/:+$/, '')
-    .toLowerCase();
-  if (!/^[a-z][a-z0-9+.-]*$/.test(cleaned)) {
+  if (rawScheme === undefined) {
     return DEFAULT_BROUGHT_DESKTOP_CONFIG.scheme;
+  }
+  const cleaned = rawScheme
+    .trim()
+    .toLowerCase()
+    .replace(/:(?:\/\/)?$/, '')
+    .replace(/:+$/, '');
+  if (!/^[a-z][a-z0-9+.-]*$/.test(cleaned)) {
+    throw new Error(`Invalid desktop protocol scheme "${rawScheme}".`);
   }
   return cleaned;
 }
 
+function normalizeTuioConfig(
+  tuio: BroughtTuioConfig | undefined,
+): BroughtTuioConfig | undefined {
+  if (tuio === undefined) {
+    return undefined;
+  }
+  return {
+    enabled: tuio.enabled ?? false,
+    udpPort: tuio.udpPort ?? 3333,
+    udpHost: tuio.udpHost ?? '0.0.0.0',
+    ...(tuio.wsPort !== undefined ? { wsPort: tuio.wsPort } : {}),
+    ...(tuio.wsHost !== undefined ? { wsHost: tuio.wsHost } : {}),
+  };
+}
+
+function normalizeHubConfig(
+  hub: BroughtHubConfig | undefined,
+): BroughtHubConfig | undefined {
+  if (hub === undefined) {
+    return undefined;
+  }
+  return {
+    enabled: hub.enabled ?? false,
+    ...(hub.allowedChannels !== undefined
+      ? { allowedChannels: [...hub.allowedChannels] }
+      : {}),
+  };
+}
+
 /**
- * Validates and normalizes a `BroughtGameConfig` with Brought's canonical defaults:
- * - Fixed 60 Hz simulation step (`targetFps: 60`)
- * - WebGPU-first renderer preference (`['webgpu', 'webgl']`, or `['webgpu']` when `requireWebGpu: true`; never `'canvas'`)
- * - Borderless fullscreen desktop default (`windowMode: 'borderless'`, `F11` toggle to 1280×720 windowed)
+ * Canonical Brought game configuration resolver shared across runtime, CLI,
+ * Vite, and Electron desktop entrypoints.
+ *
+ * Normalizes and validates:
+ * - Non-empty `id` and `name`, plus derived `title`, `appId`, and `version`
+ * - Fixed-step `targetFps` (defaults to `60` Hz, must be a positive safe integer)
+ * - WebGPU-first renderer `preference` (`['webgpu', 'webgl']`, or `['webgpu']` when
+ *   `requireWebGpu: true`; `'canvas'` is strictly filtered out)
+ * - Cross-synced `webgpuRequiredOnDesktop` between `renderer` and `desktop`
+ * - Normalized `desktop` defaults (`scheme`, `distWebDir`, `tuio`, `hub`, switches, permissions)
+ * - Normalized `web` bundle defaults (`base: './'`, `outDir: 'dist-web'`)
  */
-export function defineGameConfig(
+export function resolveBroughtGameConfig(
   config: BroughtGameConfig,
 ): ResolvedBroughtGameConfig {
   const id = config.id.trim();
@@ -177,6 +219,8 @@ export function defineGameConfig(
   const appId =
     config.desktop?.appId ??
     `com.brought.${id.replace(/[^a-zA-Z0-9.-]/g, '-')}`;
+  const tuio = normalizeTuioConfig(config.desktop?.tuio);
+  const hub = normalizeHubConfig(config.desktop?.hub);
 
   const desktop: ResolvedBroughtGameConfig['desktop'] = {
     ...DEFAULT_BROUGHT_DESKTOP_CONFIG,
@@ -193,6 +237,8 @@ export function defineGameConfig(
       ...(config.desktop?.allowedPermissions ??
         DEFAULT_BROUGHT_DESKTOP_CONFIG.allowedPermissions),
     ],
+    ...(tuio !== undefined ? { tuio } : {}),
+    ...(hub !== undefined ? { hub } : {}),
   };
 
   return {
@@ -209,6 +255,15 @@ export function defineGameConfig(
       outDir: config.web?.outDir ?? 'dist-web',
     },
   };
+}
+
+/**
+ * Validates and normalizes a `BroughtGameConfig` via {@link resolveBroughtGameConfig}.
+ */
+export function defineGameConfig(
+  config: BroughtGameConfig,
+): ResolvedBroughtGameConfig {
+  return resolveBroughtGameConfig(config);
 }
 
 const ALL_AUDIO_CHANNELS: readonly AudioChannel[] = [
@@ -390,6 +445,524 @@ export function createNoopAudioService(): AudioService {
       }
       for (const channel of ALL_AUDIO_BUS_CHANNELS) {
         paused[channel] = false;
+      }
+    },
+  };
+}
+
+/**
+ * Recorded call entry captured by {@link createRecordingAudioService}.
+ */
+export type RecordedAudioCall =
+  | {
+      readonly type: 'load';
+      readonly alias: string;
+      readonly src: string | readonly string[];
+    }
+  | { readonly type: 'unload'; readonly alias: string }
+  | {
+      readonly type: 'play';
+      readonly alias: string;
+      readonly channel: AudioBusChannel;
+      readonly options?: AudioPlayOptions;
+    }
+  | {
+      readonly type: 'playSprite';
+      readonly alias: string;
+      readonly sprite: string;
+      readonly channel: AudioBusChannel;
+      readonly options?: AudioPlayOptions;
+    }
+  | { readonly type: 'stop'; readonly alias?: string }
+  | { readonly type: 'stopChannel'; readonly channel: AudioBusChannel }
+  | { readonly type: 'pauseChannel'; readonly channel: AudioBusChannel }
+  | { readonly type: 'resumeChannel'; readonly channel: AudioBusChannel }
+  | {
+      readonly type: 'setVolume';
+      readonly channel: AudioChannel;
+      readonly volume: number;
+    }
+  | {
+      readonly type: 'setMuted';
+      readonly channel: AudioChannel;
+      readonly muted: boolean;
+    }
+  | { readonly type: 'applyMixState'; readonly state: AudioMixStatePatch }
+  | {
+      readonly type: 'setChannelFilters';
+      readonly channel: AudioBusChannel;
+      readonly filters: readonly AudioChannelFilterOptions[];
+    }
+  | { readonly type: 'clearChannelFilters'; readonly channel: AudioBusChannel }
+  | { readonly type: 'unlock' }
+  | { readonly type: 'pauseAll' }
+  | { readonly type: 'resumeAll' }
+  | { readonly type: 'dispose' };
+
+/**
+ * Controllable headless playback handle returned by {@link RecordingAudioService}.
+ */
+export interface RecordedAudioPlaybackHandle extends AudioPlaybackHandle {
+  readonly volume: number;
+  readonly speed: number;
+  readonly pan: number;
+  readonly isPaused: boolean;
+  readonly lastFadeTo?: { readonly volume: number; readonly durationSeconds: number };
+  /** Simulate natural playback completion (fires `onEnd` listeners and removes from active handles). */
+  finish(): void;
+}
+
+/**
+ * Headless test spy implementing {@link AudioService} while recording every
+ * audio call, mixer mutation, DSP filter update, and active playback handle
+ * for deterministic Vitest assertions.
+ */
+export interface RecordingAudioService extends AudioService {
+  /** Chronological log of all recorded audio calls. */
+  readonly calls: readonly RecordedAudioCall[];
+  /** Returns recorded calls, optionally narrowed to a single call type. */
+  getCalls<T extends RecordedAudioCall['type']>(
+    type: T,
+  ): readonly Extract<RecordedAudioCall, { readonly type: T }>[];
+  getCalls(): readonly RecordedAudioCall[];
+  /** Returns aliases passed to `play()` and `playSprite()` in chronological order. */
+  getPlayedAliases(): readonly string[];
+  /** Returns currently loaded sound aliases in deterministic sorted order. */
+  getLoadedAliases(): readonly string[];
+  /** Returns currently active (not yet stopped/finished) playback handles. */
+  getActiveHandles(): readonly RecordedAudioPlaybackHandle[];
+  /** Returns the active DSP filters currently bound to `channel`. */
+  getChannelFilters(channel: AudioBusChannel): readonly AudioChannelFilterOptions[];
+  /** Clears the recorded call log without modifying mixer or playback state. */
+  clearCalls(): void;
+  /** Manually toggles unlock state and notifies `onUnlockChange` subscribers. */
+  setUnlocked(unlocked: boolean): void;
+  /** Completes all currently active playback handles (firing `onEnd` callbacks). */
+  completeAll(): void;
+}
+
+/** Options for {@link createRecordingAudioService}. */
+export interface RecordingAudioServiceOptions {
+  /** Initial unlock state (defaults to `true`). */
+  readonly initialUnlocked?: boolean;
+}
+
+/**
+ * Creates a zero-DOM headless {@link RecordingAudioService} spy for Vitest
+ * suites and deterministic simulation/view integration tests.
+ */
+export function createRecordingAudioService(
+  options: RecordingAudioServiceOptions = {},
+): RecordingAudioService {
+  const calls: RecordedAudioCall[] = [];
+  const loadedAliases = new Set<string>();
+  const activeHandles = new Set<RecordedAudioPlaybackHandle>();
+  const volumes: Record<AudioChannel, number> = {
+    master: 1,
+    music: 1,
+    sfx: 1,
+    ui: 1,
+    ambient: 1,
+    voice: 1,
+  };
+  const muted: Record<AudioChannel, boolean> = {
+    master: false,
+    music: false,
+    sfx: false,
+    ui: false,
+    ambient: false,
+    voice: false,
+  };
+  const paused: Record<AudioBusChannel, boolean> = {
+    music: false,
+    sfx: false,
+    ui: false,
+    ambient: false,
+    voice: false,
+  };
+  const channelFilters: Record<AudioBusChannel, readonly AudioChannelFilterOptions[]> = {
+    music: [],
+    sfx: [],
+    ui: [],
+    ambient: [],
+    voice: [],
+  };
+  const unlockListeners = new Set<(unlocked: boolean) => void>();
+  let unlocked = options.initialUnlocked ?? true;
+
+  const createHandle = (
+    alias: string,
+    channel: AudioBusChannel,
+    playOptions?: AudioPlayOptions,
+  ): RecordedAudioPlaybackHandle => {
+    let playing = !paused[channel];
+    let isPausedState = paused[channel];
+    let progress = 0;
+    let ended = false;
+    let volume = clampUnit(playOptions?.volume ?? 1);
+    let speed =
+      playOptions?.speed !== undefined &&
+      Number.isFinite(playOptions.speed) &&
+      playOptions.speed > 0
+        ? playOptions.speed
+        : 1;
+    let pan =
+      playOptions?.pan !== undefined && Number.isFinite(playOptions.pan)
+        ? Math.max(-1, Math.min(1, playOptions.pan))
+        : 0;
+    let lastFadeTo:
+      | { readonly volume: number; readonly durationSeconds: number }
+      | undefined;
+    const endListeners = new Set<() => void>();
+    if (playOptions?.onEnd) {
+      endListeners.add(playOptions.onEnd);
+    }
+
+    const terminate = (finalProgress: number): void => {
+      if (ended) {
+        return;
+      }
+      ended = true;
+      playing = false;
+      isPausedState = false;
+      progress = finalProgress;
+      activeHandles.delete(handle);
+      for (const listener of Array.from(endListeners)) {
+        listener();
+      }
+      endListeners.clear();
+    };
+
+    const handle: RecordedAudioPlaybackHandle = {
+      alias,
+      channel,
+      get isPlaying(): boolean {
+        return playing;
+      },
+      get progress(): number {
+        return progress;
+      },
+      get volume(): number {
+        return volume;
+      },
+      get speed(): number {
+        return speed;
+      },
+      get pan(): number {
+        return pan;
+      },
+      get isPaused(): boolean {
+        return isPausedState;
+      },
+      get lastFadeTo() {
+        return lastFadeTo;
+      },
+      stop(): void {
+        terminate(progress);
+      },
+      pause(): void {
+        if (!ended) {
+          playing = false;
+          isPausedState = true;
+        }
+      },
+      resume(): void {
+        if (!ended) {
+          playing = true;
+          isPausedState = false;
+        }
+      },
+      setVolume(nextVolume: number): void {
+        if (Number.isFinite(nextVolume)) {
+          volume = clampUnit(nextVolume);
+        }
+      },
+      setSpeed(nextSpeed: number): void {
+        if (Number.isFinite(nextSpeed) && nextSpeed > 0) {
+          speed = nextSpeed;
+        }
+      },
+      setPan(nextPan: number): void {
+        if (Number.isFinite(nextPan)) {
+          pan = Math.max(-1, Math.min(1, nextPan));
+        }
+      },
+      fadeTo(targetVolume: number, durationSeconds: number): void {
+        if (Number.isFinite(targetVolume) && Number.isFinite(durationSeconds)) {
+          const clamped = clampUnit(targetVolume);
+          volume = clamped;
+          lastFadeTo = {
+            volume: clamped,
+            durationSeconds: Math.max(0, durationSeconds),
+          };
+        }
+      },
+      onEnd(listener: () => void): () => void {
+        if (ended) {
+          return () => {};
+        }
+        endListeners.add(listener);
+        return () => {
+          endListeners.delete(listener);
+        };
+      },
+      finish(): void {
+        terminate(1);
+      },
+    };
+
+    if (playOptions?.singleInstance) {
+      for (const existing of Array.from(activeHandles)) {
+        if (existing.alias === alias) {
+          existing.stop();
+        }
+      }
+    }
+
+    activeHandles.add(handle);
+    return handle;
+  };
+
+  function getCalls<T extends RecordedAudioCall['type']>(
+    type: T,
+  ): readonly Extract<RecordedAudioCall, { readonly type: T }>[];
+  function getCalls(): readonly RecordedAudioCall[];
+  function getCalls(
+    type?: RecordedAudioCall['type'],
+  ): readonly RecordedAudioCall[] {
+    if (type === undefined) {
+      return [...calls];
+    }
+    return calls.filter((call) => call.type === type);
+  }
+
+  return {
+    isHeadless: true,
+    calls,
+    getCalls,
+    getPlayedAliases(): readonly string[] {
+      const aliases: string[] = [];
+      for (const call of calls) {
+        if (call.type === 'play' || call.type === 'playSprite') {
+          aliases.push(call.alias);
+        }
+      }
+      return aliases;
+    },
+    getLoadedAliases(): readonly string[] {
+      return Array.from(loadedAliases).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    },
+    getActiveHandles(): readonly RecordedAudioPlaybackHandle[] {
+      return Array.from(activeHandles);
+    },
+    getChannelFilters(channel: AudioBusChannel): readonly AudioChannelFilterOptions[] {
+      return [...channelFilters[channel]];
+    },
+    clearCalls(): void {
+      calls.length = 0;
+    },
+    setUnlocked(nextUnlocked: boolean): void {
+      const flag = Boolean(nextUnlocked);
+      if (unlocked === flag) {
+        return;
+      }
+      unlocked = flag;
+      for (const listener of Array.from(unlockListeners)) {
+        listener(unlocked);
+      }
+    },
+    completeAll(): void {
+      for (const handle of Array.from(activeHandles)) {
+        handle.finish();
+      }
+    },
+    load(alias: string, src: string | readonly string[]): Promise<void> {
+      loadedAliases.add(alias);
+      calls.push({ type: 'load', alias, src });
+      return Promise.resolve();
+    },
+    unload(alias: string): void {
+      loadedAliases.delete(alias);
+      for (const handle of Array.from(activeHandles)) {
+        if (handle.alias === alias) {
+          handle.stop();
+        }
+      }
+      calls.push({ type: 'unload', alias });
+    },
+    play(alias: string, playOptions?: AudioPlayOptions): AudioPlaybackHandle | null {
+      const channel: AudioBusChannel = playOptions?.channel ?? 'sfx';
+      calls.push({
+        type: 'play',
+        alias,
+        channel,
+        ...(playOptions !== undefined ? { options: playOptions } : {}),
+      });
+      if (!unlocked && !playOptions?.allowWhileLocked) {
+        return null;
+      }
+      return createHandle(alias, channel, playOptions);
+    },
+    playSprite(
+      alias: string,
+      sprite: string,
+      playOptions?: AudioPlayOptions,
+    ): AudioPlaybackHandle | null {
+      const channel: AudioBusChannel = playOptions?.channel ?? 'sfx';
+      calls.push({
+        type: 'playSprite',
+        alias,
+        sprite,
+        channel,
+        ...(playOptions !== undefined ? { options: playOptions } : {}),
+      });
+      if (!unlocked && !playOptions?.allowWhileLocked) {
+        return null;
+      }
+      return createHandle(alias, channel, playOptions);
+    },
+    stop(alias?: string): void {
+      calls.push(alias !== undefined ? { type: 'stop', alias } : { type: 'stop' });
+      for (const handle of Array.from(activeHandles)) {
+        if (alias === undefined || handle.alias === alias) {
+          handle.stop();
+        }
+      }
+    },
+    stopChannel(channel: AudioBusChannel): void {
+      calls.push({ type: 'stopChannel', channel });
+      for (const handle of Array.from(activeHandles)) {
+        if (handle.channel === channel) {
+          handle.stop();
+        }
+      }
+    },
+    pauseChannel(channel: AudioBusChannel): void {
+      paused[channel] = true;
+      for (const handle of activeHandles) {
+        if (handle.channel === channel) {
+          handle.pause();
+        }
+      }
+      calls.push({ type: 'pauseChannel', channel });
+    },
+    resumeChannel(channel: AudioBusChannel): void {
+      paused[channel] = false;
+      for (const handle of activeHandles) {
+        if (handle.channel === channel) {
+          handle.resume();
+        }
+      }
+      calls.push({ type: 'resumeChannel', channel });
+    },
+    isChannelPaused(channel: AudioBusChannel): boolean {
+      return paused[channel];
+    },
+    setVolume(channel: AudioChannel, volume: number): void {
+      const clamped = Number.isFinite(volume) ? clampUnit(volume) : volumes[channel];
+      volumes[channel] = clamped;
+      calls.push({ type: 'setVolume', channel, volume: clamped });
+    },
+    getVolume(channel: AudioChannel): number {
+      return volumes[channel];
+    },
+    setMuted(channel: AudioChannel, isChannelMuted: boolean): void {
+      const flag = Boolean(isChannelMuted);
+      muted[channel] = flag;
+      calls.push({ type: 'setMuted', channel, muted: flag });
+    },
+    isMuted(channel: AudioChannel): boolean {
+      return muted[channel];
+    },
+    getMixState(): AudioMixState {
+      return {
+        volumes: { ...volumes },
+        muted: { ...muted },
+      };
+    },
+    applyMixState(state: AudioMixStatePatch): void {
+      calls.push({ type: 'applyMixState', state });
+      if (state.volumes !== undefined) {
+        for (const channel of ALL_AUDIO_CHANNELS) {
+          const vol = state.volumes[channel];
+          if (vol !== undefined && Number.isFinite(vol)) {
+            volumes[channel] = clampUnit(vol);
+          }
+        }
+      }
+      if (state.muted !== undefined) {
+        for (const channel of ALL_AUDIO_CHANNELS) {
+          const isChannelMuted = state.muted[channel];
+          if (isChannelMuted !== undefined) {
+            muted[channel] = Boolean(isChannelMuted);
+          }
+        }
+      }
+    },
+    setChannelFilters(
+      channel: AudioBusChannel,
+      filters: readonly AudioChannelFilterOptions[],
+    ): void {
+      const copy = [...filters];
+      channelFilters[channel] = copy;
+      calls.push({ type: 'setChannelFilters', channel, filters: copy });
+    },
+    clearChannelFilters(channel: AudioBusChannel): void {
+      channelFilters[channel] = [];
+      calls.push({ type: 'clearChannelFilters', channel });
+    },
+    isUnlocked(): boolean {
+      return unlocked;
+    },
+    unlock(): Promise<boolean> {
+      calls.push({ type: 'unlock' });
+      if (!unlocked) {
+        unlocked = true;
+        for (const listener of Array.from(unlockListeners)) {
+          listener(true);
+        }
+      }
+      return Promise.resolve(true);
+    },
+    onUnlockChange(listener: (isAudioUnlocked: boolean) => void): () => void {
+      unlockListeners.add(listener);
+      return () => {
+        unlockListeners.delete(listener);
+      };
+    },
+    pauseAll(): void {
+      calls.push({ type: 'pauseAll' });
+      for (const channel of ALL_AUDIO_BUS_CHANNELS) {
+        paused[channel] = true;
+      }
+      for (const handle of activeHandles) {
+        handle.pause();
+      }
+    },
+    resumeAll(): void {
+      calls.push({ type: 'resumeAll' });
+      for (const channel of ALL_AUDIO_BUS_CHANNELS) {
+        paused[channel] = false;
+      }
+      for (const handle of activeHandles) {
+        handle.resume();
+      }
+    },
+    dispose(): void {
+      calls.push({ type: 'dispose' });
+      for (const handle of Array.from(activeHandles)) {
+        handle.stop();
+      }
+      activeHandles.clear();
+      loadedAliases.clear();
+      unlockListeners.clear();
+      for (const channel of ALL_AUDIO_CHANNELS) {
+        volumes[channel] = 1;
+        muted[channel] = false;
+      }
+      for (const channel of ALL_AUDIO_BUS_CHANNELS) {
+        paused[channel] = false;
+        channelFilters[channel] = [];
       }
     },
   };

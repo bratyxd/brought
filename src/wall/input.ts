@@ -11,72 +11,36 @@
  */
 import type * as InputCapture from '@typeonce/ritmo-browser/InputCapture';
 import type { BroughtDesktopTuioBridge, TuioFrame } from '../shared/types.js';
+import {
+  createIdleWallSnapshot,
+  createScriptedWallInput,
+  wallToStage,
+  type ScriptedWallInput,
+  type WallInputOptions,
+  type WallPoint,
+  type WallPointInput,
+  type WallPointPhase,
+  type WallPointSource,
+  type WallSnapshot,
+  type WallTimeline,
+  type WallTimelineEntry,
+} from './sim.js';
 import { TuioParser } from './tuio.js';
 
-/** Contact lifecycle phase within a tick window. */
-export type WallPointPhase = 'down' | 'move' | 'up';
-
-/** Provenance of a wall contact point. */
-export type WallPointSource = 'tuio' | 'lidar' | 'pointer' | 'touch' | 'sim';
-
-/**
- * Plain, JSON-serializable normalized wall contact point (`x, y` in `[0, 1] x [0, 1]`).
- */
-export interface WallPoint {
-  readonly id: number;
-  readonly x: number;
-  readonly y: number;
-  readonly vx: number;
-  readonly vy: number;
-  readonly accel: number;
-  readonly phase: WallPointPhase;
-  readonly source: WallPointSource;
-}
-
-/**
- * Flexible input shape accepted by {@link WallInputDevice.pushPoints} and {@link WallTimelineEntry}.
- */
-export interface WallPointInput {
-  readonly id: number;
-  readonly x: number;
-  readonly y: number;
-  readonly vx?: number;
-  readonly vy?: number;
-  readonly accel?: number;
-  readonly phase: WallPointPhase;
-  readonly source?: WallPointSource;
-}
-
-/**
- * Per-tick immutable wall input snapshot captured by `InputCapture.system(...)`.
- *
- * - `points`: Contacts currently active on the wall at the end of the tick window (`points.length === activeCount`).
- * - `pressed`: Every contact that transitioned `down` since the previous snapshot — including fast sub-frame `down`+`up` hits!
- * - `moved`: Every contact that moved since the previous snapshot.
- * - `released`: Every contact that transitioned `up` since the previous snapshot — including fast sub-frame `down`+`up` hits!
- * - `activeCount`: Number of currently active contacts on the wall.
- * - `fseq`: Latest TUIO / wall frame sequence number observed.
- * - `used`: `true` if any contact is active or any edge occurred during this tick window.
- */
-export interface WallSnapshot {
-  readonly points: readonly WallPoint[];
-  readonly pressed: readonly WallPoint[];
-  readonly moved: readonly WallPoint[];
-  readonly released: readonly WallPoint[];
-  readonly activeCount: number;
-  readonly fseq: number;
-  readonly used: boolean;
-}
-
-/** Options for {@link WallInput.create}. */
-export interface WallInputOptions {
-  /** Clamp incoming `x`/`y` coordinates to `[0, 1]`. Defaults to `true`. */
-  readonly clampCoords?: boolean;
-  /** Default source tag when `pushPoints` omits `source`. Defaults to `'lidar'`. */
-  readonly defaultSource?: WallPointSource;
-  /** Minimum coordinate delta required to emit a `'move'` event from TUIO frames. Defaults to `1e-5`. */
-  readonly moveEpsilon?: number;
-}
+export {
+  createIdleWallSnapshot,
+  createScriptedWallInput,
+  wallToStage,
+  type ScriptedWallInput,
+  type WallInputOptions,
+  type WallPoint,
+  type WallPointInput,
+  type WallPointPhase,
+  type WallPointSource,
+  type WallSnapshot,
+  type WallTimeline,
+  type WallTimelineEntry,
+};
 
 /** Structural subset of `WebSocket` needed by {@link WallInputDevice.attachTuioWebSocket}. */
 export interface WallWebSocketLike {
@@ -226,48 +190,7 @@ export interface WallInputDevice extends InputCapture.Source<WallSnapshot> {
   dispose(): void;
 }
 
-/** One frame entry in a deterministic {@link WallTimeline} for headless replay & tests. */
-export interface WallTimelineEntry {
-  /** 0-based fixed-tick snapshot index. */
-  readonly frame: number;
-  /** Optional explicit frame sequence number. */
-  readonly fseq?: number;
-  /** Instant sub-frame `down` + `up` hits applied before this tick's snapshot. */
-  readonly hits?: readonly {
-    readonly x: number;
-    readonly y: number;
-    readonly id?: number;
-    readonly source?: WallPointSource;
-  }[];
-  /** Explicit point transitions (`down` / `move` / `up`) applied in order. */
-  readonly points?: readonly WallPointInput[];
-  /** Raw TUIO 1.1 frames applied in order before this tick's snapshot. */
-  readonly tuioFrames?: readonly TuioFrame[];
-}
-
-/** Deterministic scripted timeline for {@link WallInput.scripted}. */
-export type WallTimeline = readonly WallTimelineEntry[];
-
-/** Scripted headless wall input source implementing `InputCapture.Source<WallSnapshot>`. */
-export interface ScriptedWallInput extends InputCapture.Source<WallSnapshot> {
-  readonly snapshot: () => WallSnapshot;
-  /** Number of snapshots taken so far (the next frame index). */
-  readonly frames: () => number;
-  /** No-op disposal matching live devices. */
-  readonly dispose: () => void;
-}
-
 const EMPTY_POINTS: readonly WallPoint[] = Object.freeze([]);
-
-const IDLE_WALL_SNAPSHOT: WallSnapshot = Object.freeze({
-  points: EMPTY_POINTS,
-  pressed: EMPTY_POINTS,
-  moved: EMPTY_POINTS,
-  released: EMPTY_POINTS,
-  activeCount: 0,
-  fseq: 0,
-  used: false,
-});
 
 function sanitizeCoord(value: number, clamp: boolean): number {
   if (!Number.isFinite(value)) {
@@ -327,26 +250,6 @@ function isWallPointInputLike(value: unknown): value is WallPointInput {
     typeof candidate.y === 'number' &&
     (candidate.phase === 'down' || candidate.phase === 'move' || candidate.phase === 'up')
   );
-}
-
-/**
- * Converts a normalized wall coordinate (`[0, 1] x [0, 1]`) into stage/world pixel coordinates.
- */
-export function wallToStage(
-  point: { readonly x: number; readonly y: number },
-  width: number,
-  height: number,
-): { readonly x: number; readonly y: number } {
-  const x = Number.isFinite(point.x) && Number.isFinite(width) ? point.x * width : 0;
-  const y = Number.isFinite(point.y) && Number.isFinite(height) ? point.y * height : 0;
-  return { x, y };
-}
-
-/**
- * Returns the canonical empty idle {@link WallSnapshot} for initializing an ECS resource.
- */
-export function createIdleWallSnapshot(): WallSnapshot {
-  return IDLE_WALL_SNAPSHOT;
 }
 
 interface InternalWallTracker {
@@ -563,7 +466,7 @@ function createWallTracker(options: WallInputOptions = {}): InternalWallTracker 
 
     if (activeCount === 0 && !hasEdges) {
       if (latestFseq === 0) {
-        return IDLE_WALL_SNAPSHOT;
+        return createIdleWallSnapshot();
       }
       return {
         points: EMPTY_POINTS,
@@ -1132,60 +1035,6 @@ export function createWallInput(options: WallInputOptions = {}): WallInputDevice
     isPointerFallbackEnabled,
     clear: tracker.clear,
     dispose,
-  };
-}
-
-/**
- * Plays a deterministic {@link WallTimeline} indexed by 0-based `snapshot()` frame count.
- * Zero DOM/Node dependencies — ideal for headless Vitest simulation tests and replays.
- */
-export function createScriptedWallInput(
-  timeline: WallTimeline,
-  options: WallInputOptions = {},
-): ScriptedWallInput {
-  const byFrame = new Map<number, WallTimelineEntry[]>();
-  for (const entry of timeline) {
-    const existing = byFrame.get(entry.frame);
-    if (existing) {
-      existing.push(entry);
-    } else {
-      byFrame.set(entry.frame, [entry]);
-    }
-  }
-
-  const tracker = createWallTracker({
-    ...options,
-    defaultSource: options.defaultSource ?? 'sim',
-  });
-  let frame = 0;
-
-  return {
-    snapshot(): WallSnapshot {
-      const entries = byFrame.get(frame);
-      if (entries) {
-        for (const entry of entries) {
-          if (entry.tuioFrames) {
-            for (const tuioFrame of entry.tuioFrames) {
-              tracker.pushTuioFrame(tuioFrame, 'sim');
-            }
-          }
-          if (entry.points) {
-            tracker.pushPoints(entry.points, entry.fseq);
-          } else if (entry.fseq !== undefined) {
-            tracker.pushPoints([], entry.fseq);
-          }
-          if (entry.hits) {
-            for (const hit of entry.hits) {
-              tracker.pushHit(hit.x, hit.y, hit.source ?? 'sim', hit.id);
-            }
-          }
-        }
-      }
-      frame += 1;
-      return tracker.snapshot();
-    },
-    frames: () => frame,
-    dispose: () => {},
   };
 }
 
