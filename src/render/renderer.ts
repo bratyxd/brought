@@ -28,10 +28,31 @@ import {
 /**
  * Draco decoder URL configuration for offline / self-hosted Electron & Web builds.
  *
- * Pass either a base directory URL (e.g. `'/draco'`, resolving `draco_wasm_wrapper.js`
- * and `draco_decoder.wasm`) or explicit `{ jsUrl, wasmUrl }` overrides.
+ * Pass either a base directory URL (e.g. `'./draco'` or `'/draco'`, resolving
+ * `draco_wasm_wrapper.js` and `draco_decoder.wasm`) or explicit `{ jsUrl, wasmUrl }`
+ * overrides.
  */
 export type DracoDecoderPathConfig = string | Partial<typeof dracoDecoderUrls>;
+
+/**
+ * Callback invoked whenever the renderer canvas resizes.
+ */
+export type RendererResizeListener = (width: number, height: number) => void;
+
+/**
+ * Diagnostic payload forwarded to {@link BroughtRendererHandle.onContextLost}
+ * and {@link BroughtRendererHandle.onContextRestored} listeners.
+ */
+export interface RendererContextEvent {
+  readonly backend: BroughtRendererBackend;
+  readonly reason?: string;
+  readonly nativeEvent?: unknown;
+}
+
+/**
+ * Listener invoked on GPU/WebGL context loss or restoration.
+ */
+export type RendererContextListener = (event: RendererContextEvent) => void;
 
 /**
  * Options for {@link createBroughtRenderer}.
@@ -105,8 +126,58 @@ export interface BroughtRendererHandle {
   readonly hudLayer: Container;
   readonly view3d: View3D | null;
   readonly world3d: Container3D | null;
+  /**
+   * Subscribe to PixiJS renderer resize notifications (`app.renderer.on('resize')`).
+   * Returns an unsubscribe callback. Automatically cleaned up on `dispose()`.
+   */
+  onResize(listener: RendererResizeListener): () => void;
+  /**
+   * Subscribe to WebGL context loss or WebGPU `GPUDevice.lost` events.
+   * Returns an unsubscribe callback. Automatically cleaned up on `dispose()`.
+   */
+  onContextLost(listener: RendererContextListener): () => void;
+  /**
+   * Subscribe to WebGL context restoration or PixiJS renderer `contextChange` recovery events.
+   * Returns an unsubscribe callback. Automatically cleaned up on `dispose()`.
+   */
+  onContextRestored(listener: RendererContextListener): () => void;
   renderFrame(): void;
   dispose(): void;
+}
+
+const ABSOLUTE_DRACO_URL_SCHEME = /^(?:https?:\/\/|blob:|data:|brought:\/\/)/i;
+
+/**
+ * Resolve a Draco decoder asset URL against `document.baseURI` when running in a
+ * browser/Electron page and the configured path is relative.
+ *
+ * `@pixi/3d`'s inline blob worker resolves relative URLs against `self.location.origin`
+ * rather than `document.baseURI`, which causes 404s on subpath static hosts such as
+ * itch.io or GitHub Pages (`web.base: './'`). Pre-resolving relative paths against
+ * `document.baseURI` fixes subpath hosting while leaving absolute URLs
+ * (`http(s)://`, `blob:`, `data:`, `brought://`) untouched.
+ */
+export function resolveDracoDecoderUrl(
+  rawPath: string,
+  baseURI?: string,
+): string {
+  if (rawPath.length === 0 || ABSOLUTE_DRACO_URL_SCHEME.test(rawPath)) {
+    return rawPath;
+  }
+
+  const effectiveBaseURI =
+    baseURI ??
+    (globalThis as { document?: { baseURI?: string } }).document?.baseURI;
+
+  if (typeof effectiveBaseURI !== 'string' || effectiveBaseURI.length === 0) {
+    return rawPath;
+  }
+
+  try {
+    return new URL(rawPath, effectiveBaseURI).href;
+  } catch {
+    return rawPath;
+  }
 }
 
 function applyDracoDecoderConfig(config: DracoDecoderPathConfig): void {
@@ -114,13 +185,20 @@ function applyDracoDecoderConfig(config: DracoDecoderPathConfig): void {
     const trimmed = config.replace(/\/+$/, '');
     const prefix = trimmed.length > 0 ? `${trimmed}/` : '';
     setDracoDecoderPath({
-      jsUrl: `${prefix}draco_wasm_wrapper.js`,
-      wasmUrl: `${prefix}draco_decoder.wasm`,
+      jsUrl: resolveDracoDecoderUrl(`${prefix}draco_wasm_wrapper.js`),
+      wasmUrl: resolveDracoDecoderUrl(`${prefix}draco_decoder.wasm`),
     });
     return;
   }
 
-  setDracoDecoderPath(config);
+  const resolved: Partial<typeof dracoDecoderUrls> = {};
+  if (config.jsUrl !== undefined) {
+    resolved.jsUrl = resolveDracoDecoderUrl(config.jsUrl);
+  }
+  if (config.wasmUrl !== undefined) {
+    resolved.wasmUrl = resolveDracoDecoderUrl(config.wasmUrl);
+  }
+  setDracoDecoderPath(resolved);
 }
 
 function resolveDefaultResolution(explicit?: number): number {
@@ -140,6 +218,50 @@ function resolveDefaultResolution(explicit?: number): number {
   return 1;
 }
 
+function isElementResizeTarget(target: unknown): target is Element {
+  if (typeof target !== 'object' || target === null || target === globalThis) {
+    return false;
+  }
+  if (typeof HTMLElement !== 'undefined' && target instanceof HTMLElement) {
+    return true;
+  }
+  // Support DOM-like element mocks in headless tests (nodeType === 1 === ELEMENT_NODE).
+  return (target as { nodeType?: unknown }).nodeType === 1;
+}
+
+interface RendererEventsLike {
+  on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  off?(event: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+interface WebGpuDeviceHolderLike {
+  device?: {
+    gpu?: {
+      device?: {
+        lost?: Promise<{ reason?: string; message?: string }>;
+      };
+    };
+  };
+  gpu?: {
+    device?: {
+      lost?: Promise<{ reason?: string; message?: string }>;
+    };
+  };
+}
+
+interface EventTargetCanvasLike {
+  addEventListener?(
+    type: string,
+    listener: (event: unknown) => void,
+    options?: boolean | AddEventListenerOptions,
+  ): void;
+  removeEventListener?(
+    type: string,
+    listener: (event: unknown) => void,
+    options?: boolean | EventListenerOptions,
+  ): void;
+}
+
 /**
  * Initialize a WebGPU-first PixiJS v8 + optional `@pixi/3d` renderer configured for Brought.
  *
@@ -151,6 +273,8 @@ function resolveDefaultResolution(explicit?: number): number {
  *   so 2D HUD always receives pointer events cleanly above 3D.
  * - Creates a dedicated `world3d` child container under `view3d.root` so game code never clears
  *   or hides `view3d.root` (which owns `view3d.camera`).
+ * - Attaches a `ResizeObserver(() => app.queueResize())` whenever `resizeTo` is an `HTMLElement`
+ *   so CSS/layout resizes update the canvas even when `window` does not resize.
  * - Disables `app.ticker` auto-start by default (`autoStart: false`) so Ritmo's fixed-step loop
  *   owns timing and drives `renderFrame()`.
  */
@@ -266,6 +390,164 @@ export async function createBroughtRenderer(
     options.releaseGlobalResourcesOnDispose ?? false;
   let disposed = false;
 
+  // PixiJS v8 ResizePlugin only listens to window 'resize'; observe HTMLElement targets
+  // via ResizeObserver so CSS/layout container resizes queue a Pixi resize automatically.
+  let resizeObserver: ResizeObserver | null = null;
+  if (
+    typeof ResizeObserver !== 'undefined' &&
+    isElementResizeTarget(options.resizeTo)
+  ) {
+    resizeObserver = new ResizeObserver(() => {
+      if (!disposed && typeof app.queueResize === 'function') {
+        app.queueResize();
+      }
+    });
+    resizeObserver.observe(options.resizeTo);
+  }
+
+  const resizeListeners = new Set<RendererResizeListener>();
+  const contextLostListeners = new Set<RendererContextListener>();
+  const contextRestoredListeners = new Set<RendererContextListener>();
+
+  const rendererEvents = app.renderer as unknown as RendererEventsLike;
+  const canvasTarget = app.canvas as unknown as EventTargetCanvasLike | undefined;
+
+  const emitResize = (width: unknown, height: unknown): void => {
+    if (disposed) {
+      return;
+    }
+    const w =
+      typeof width === 'number'
+        ? width
+        : (app.renderer?.screen?.width ?? 0);
+    const h =
+      typeof height === 'number'
+        ? height
+        : (app.renderer?.screen?.height ?? 0);
+    for (const listener of Array.from(resizeListeners)) {
+      listener(w, h);
+    }
+  };
+
+  const emitContextLost = (event: RendererContextEvent): void => {
+    if (disposed) {
+      return;
+    }
+    for (const listener of Array.from(contextLostListeners)) {
+      listener(event);
+    }
+  };
+
+  const emitContextRestored = (event: RendererContextEvent): void => {
+    if (disposed) {
+      return;
+    }
+    for (const listener of Array.from(contextRestoredListeners)) {
+      listener(event);
+    }
+  };
+
+  const handleRendererResize = (width?: unknown, height?: unknown): void => {
+    emitResize(width, height);
+  };
+
+  const handleContextChange = (context?: unknown): void => {
+    attachWebGpuDeviceLost();
+    emitContextRestored({
+      backend,
+      reason: 'contextChange',
+      nativeEvent: context,
+    });
+  };
+
+  const handleWebGlContextLost = (nativeEvent: unknown): void => {
+    emitContextLost({
+      backend,
+      reason: 'webglcontextlost',
+      nativeEvent,
+    });
+  };
+
+  const handleWebGlContextRestored = (nativeEvent: unknown): void => {
+    emitContextRestored({
+      backend,
+      reason: 'webglcontextrestored',
+      nativeEvent,
+    });
+  };
+
+  const observedLostPromises = new WeakSet<Promise<unknown>>();
+  const attachWebGpuDeviceLost = (): void => {
+    if (disposed || backend !== 'webgpu') {
+      return;
+    }
+    const holder = app.renderer as unknown as WebGpuDeviceHolderLike;
+    const lostPromise =
+      holder.device?.gpu?.device?.lost ?? holder.gpu?.device?.lost;
+    if (
+      lostPromise !== undefined &&
+      typeof lostPromise.then === 'function' &&
+      !observedLostPromises.has(lostPromise)
+    ) {
+      observedLostPromises.add(lostPromise);
+      void lostPromise.then((info) => {
+        if (disposed) {
+          return;
+        }
+        emitContextLost({
+          backend: 'webgpu',
+          reason: info?.reason ?? 'device-lost',
+          nativeEvent: info,
+        });
+      });
+    }
+  };
+
+  if (typeof rendererEvents?.on === 'function') {
+    rendererEvents.on('resize', handleRendererResize);
+    rendererEvents.on('contextChange', handleContextChange);
+  }
+  if (typeof canvasTarget?.addEventListener === 'function') {
+    canvasTarget.addEventListener('webglcontextlost', handleWebGlContextLost);
+    canvasTarget.addEventListener(
+      'webglcontextrestored',
+      handleWebGlContextRestored,
+    );
+  }
+  attachWebGpuDeviceLost();
+
+  const onResize = (listener: RendererResizeListener): (() => void) => {
+    if (disposed) {
+      return () => {};
+    }
+    resizeListeners.add(listener);
+    return () => {
+      resizeListeners.delete(listener);
+    };
+  };
+
+  const onContextLost = (listener: RendererContextListener): (() => void) => {
+    if (disposed) {
+      return () => {};
+    }
+    contextLostListeners.add(listener);
+    return () => {
+      contextLostListeners.delete(listener);
+    };
+  };
+
+  const onContextRestored = (
+    listener: RendererContextListener,
+  ): (() => void) => {
+    if (disposed) {
+      return () => {};
+    }
+    contextRestoredListeners.add(listener);
+    return () => {
+      contextRestoredListeners.delete(listener);
+    };
+  };
+
   const renderFrame = (): void => {
     if (disposed) {
       return;
@@ -278,6 +560,30 @@ export async function createBroughtRenderer(
       return;
     }
     disposed = true;
+
+    if (resizeObserver !== null) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+
+    if (typeof rendererEvents?.off === 'function') {
+      rendererEvents.off('resize', handleRendererResize);
+      rendererEvents.off('contextChange', handleContextChange);
+    }
+    if (typeof canvasTarget?.removeEventListener === 'function') {
+      canvasTarget.removeEventListener(
+        'webglcontextlost',
+        handleWebGlContextLost,
+      );
+      canvasTarget.removeEventListener(
+        'webglcontextrestored',
+        handleWebGlContextRestored,
+      );
+    }
+
+    resizeListeners.clear();
+    contextLostListeners.clear();
+    contextRestoredListeners.clear();
 
     if (app.ticker.started) {
       app.ticker.stop();
@@ -311,6 +617,9 @@ export async function createBroughtRenderer(
     hudLayer,
     view3d,
     world3d,
+    onResize,
+    onContextLost,
+    onContextRestored,
     renderFrame,
     dispose,
   };

@@ -1,8 +1,14 @@
 import { Container3D } from '@pixi/3d';
-import type { QuatLike, Transform3DData } from '../shared/types';
-
-const QUAT_EPSILON = 1e-12;
-const SLERP_LINEAR_THRESHOLD = 0.999995;
+import {
+  quatSlerp,
+  transform2DLerp,
+  transform3DLerp,
+} from '../core/math3d';
+import type {
+  QuatLike,
+  Transform2DData,
+  Transform3DData,
+} from '../shared/types';
 
 function clampUnit(value: number): number {
   if (value <= 0) {
@@ -18,81 +24,68 @@ function normalizeZero(value: number): number {
   return value === 0 ? 0 : value;
 }
 
-function normalizeQuat(q: QuatLike): QuatLike {
-  const lenSq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-  if (lenSq <= QUAT_EPSILON) {
-    return { x: 0, y: 0, z: 0, w: 1 };
-  }
-  if (Math.abs(lenSq - 1) <= QUAT_EPSILON) {
-    return {
-      x: normalizeZero(q.x),
-      y: normalizeZero(q.y),
-      z: normalizeZero(q.z),
-      w: normalizeZero(q.w),
-    };
-  }
-  const invLen = 1 / Math.sqrt(lenSq);
+function normalizeQuatZero(q: QuatLike): QuatLike {
   return {
-    x: normalizeZero(q.x * invLen),
-    y: normalizeZero(q.y * invLen),
-    z: normalizeZero(q.z * invLen),
-    w: normalizeZero(q.w * invLen),
+    x: normalizeZero(q.x),
+    y: normalizeZero(q.y),
+    z: normalizeZero(q.z),
+    w: normalizeZero(q.w),
   };
 }
 
-function slerpShortestPath(from: QuatLike, to: QuatLike, t: number): QuatLike {
-  const a = normalizeQuat(from);
-  const b = normalizeQuat(to);
+/**
+ * Interpolate two 2D transforms for smooth fixed-step rendering (`RenderSync.interpolate`).
+ *
+ * - Clamps `alpha` to `[0, 1]`.
+ * - Linearly interpolates `x`, `y`, `scaleX`, `scaleY`.
+ * - Interpolates `rotation` along the shortest angular arc via `transform2DLerp`.
+ */
+export function blendTransform2D(
+  from: Transform2DData,
+  to: Transform2DData,
+  alpha: number,
+): Transform2DData {
+  const t = clampUnit(alpha);
+  const blended = transform2DLerp(from, to, t);
+  return {
+    x: normalizeZero(blended.x),
+    y: normalizeZero(blended.y),
+    rotation: normalizeZero(blended.rotation),
+    scaleX: normalizeZero(blended.scaleX),
+    scaleY: normalizeZero(blended.scaleY),
+  };
+}
 
-  if (t <= 0) {
-    return a;
-  }
-  if (t >= 1) {
-    return b;
-  }
+/**
+ * Structural target accepted by {@link applyTransform2D}.
+ *
+ * Every PixiJS v8 `Container` (including `Sprite`, `Graphics`, `BitmapText`,
+ * `AnimatedSprite`, and `NineSliceSprite`) satisfies this interface.
+ */
+export interface Transform2DTarget {
+  readonly position: { set(x: number, y: number): unknown };
+  rotation: number;
+  readonly scale: { set(x: number, y: number): unknown };
+}
 
-  let bx = b.x;
-  let by = b.y;
-  let bz = b.z;
-  let bw = b.w;
-
-  let dot = a.x * bx + a.y * by + a.z * bz + a.w * bw;
-  if (dot < 0) {
-    dot = -dot;
-    bx = -bx;
-    by = -by;
-    bz = -bz;
-    bw = -bw;
-  }
-
-  if (dot > SLERP_LINEAR_THRESHOLD) {
-    return normalizeQuat({
-      x: a.x + (bx - a.x) * t,
-      y: a.y + (by - a.y) * t,
-      z: a.z + (bz - a.z) * t,
-      w: a.w + (bw - a.w) * t,
-    });
-  }
-
-  const clampedDot = dot > 1 ? 1 : dot;
-  const theta = Math.acos(clampedDot);
-  const sinTheta = Math.sin(theta);
-  const w0 = Math.sin((1 - t) * theta) / sinTheta;
-  const w1 = Math.sin(t * theta) / sinTheta;
-
-  return normalizeQuat({
-    x: a.x * w0 + bx * w1,
-    y: a.y * w0 + by * w1,
-    z: a.z * w0 + bz * w1,
-    w: a.w * w0 + bw * w1,
-  });
+/**
+ * Apply a {@link Transform2DData} snapshot to a PixiJS 2D display object.
+ */
+export function applyTransform2D(
+  node: Transform2DTarget,
+  transform: Transform2DData,
+): void {
+  node.position.set(transform.x, transform.y);
+  node.rotation = transform.rotation;
+  node.scale.set(transform.scaleX, transform.scaleY);
 }
 
 /**
  * Interpolate two 3D transforms for smooth fixed-step rendering (`RenderSync.interpolate`).
  *
- * - Linearly interpolates `position` and `scale`.
- * - Performs shortest-path unit-quaternion SLERP for `rotation`.
+ * - Clamps `alpha` to `[0, 1]`.
+ * - Delegates linearly interpolated `position` / `scale` and shortest-path unit-quaternion
+ *   SLERP to `brought/core`'s `transform3DLerp` / `quatSlerp`.
  */
 export function blendTransform3D(
   from: Transform3DData,
@@ -100,18 +93,26 @@ export function blendTransform3D(
   alpha: number,
 ): Transform3DData {
   const t = clampUnit(alpha);
+  const blended = transform3DLerp(from, to, t);
+  // Explicitly ensure endpoints use canonical unit-normalized quaternion slerp.
+  const rotation =
+    t <= 0
+      ? quatSlerp(from.rotation, from.rotation, 0)
+      : t >= 1
+        ? quatSlerp(to.rotation, to.rotation, 1)
+        : blended.rotation;
 
   return {
     position: {
-      x: normalizeZero(from.position.x + (to.position.x - from.position.x) * t),
-      y: normalizeZero(from.position.y + (to.position.y - from.position.y) * t),
-      z: normalizeZero(from.position.z + (to.position.z - from.position.z) * t),
+      x: normalizeZero(blended.position.x),
+      y: normalizeZero(blended.position.y),
+      z: normalizeZero(blended.position.z),
     },
-    rotation: slerpShortestPath(from.rotation, to.rotation, t),
+    rotation: normalizeQuatZero(rotation),
     scale: {
-      x: normalizeZero(from.scale.x + (to.scale.x - from.scale.x) * t),
-      y: normalizeZero(from.scale.y + (to.scale.y - from.scale.y) * t),
-      z: normalizeZero(from.scale.z + (to.scale.z - from.scale.z) * t),
+      x: normalizeZero(blended.scale.x),
+      y: normalizeZero(blended.scale.y),
+      z: normalizeZero(blended.scale.z),
     },
   };
 }
