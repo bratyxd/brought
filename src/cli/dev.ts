@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -14,8 +14,16 @@ export interface DevCommandOptions {
   readonly dir?: string;
   /** Launch Electron 45 desktop shell connected to the Vite 8 dev server. */
   readonly desktop?: boolean;
-  /** Dev server port. Defaults to `5173`. */
+  /** Explicit dev server port override (omitted by default so `broughtViteConfig({ port })` is honored). */
   readonly port?: number;
+  /** Explicit dev server host override (`--host <host>`). */
+  readonly host?: string;
+  /** Open Electron DevTools automatically in desktop dev mode (`BROUGHT_DEVTOOLS=1`). */
+  readonly devtools?: boolean;
+  /** Run Electron desktop smoke check for `<ms>` milliseconds (`BROUGHT_SMOKE_MS=<ms>`). */
+  readonly smoke?: number;
+  /** Enable `brought-dev` source exports (`BROUGHT_DEV_SOURCE=1`) for local engine HMR. */
+  readonly source?: boolean;
 }
 
 const ANSI_PATTERN = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g');
@@ -26,7 +34,7 @@ function stripAnsi(text: string): string {
 
 function extractViteUrl(chunk: string): string | null {
   const clean = stripAnsi(chunk);
-  const match = clean.match(/https?:\/\/(?:localhost|127\.0\.0\.1):\d+\/?/);
+  const match = clean.match(/https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|\d+\.\d+\.\d+\.\d+):\d+\/?/);
   return match ? match[0] : null;
 }
 
@@ -58,10 +66,91 @@ function resolveBroughtElectronMain(projectDir: string): string {
   return distMain;
 }
 
-function terminateChild(child: ChildProcess | null): void {
+/**
+ * Constructs the Vite CLI argument list for `brought dev`.
+ *
+ * Intentionally omits `--port` unless explicitly supplied on the CLI so
+ * `broughtViteConfig({ port })` in `vite.config.ts` is honored!
+ */
+export function buildDevViteArgs(
+  viteBin: string,
+  options: Pick<DevCommandOptions, 'desktop' | 'port' | 'host'>,
+): string[] {
+  const args = [viteBin];
+  if (options.host !== undefined && options.host.trim().length > 0) {
+    args.push('--host', options.host.trim());
+  } else if (options.desktop) {
+    args.push('--host', '127.0.0.1');
+  }
+  if (options.port !== undefined) {
+    args.push('--port', String(options.port));
+  }
+  return args;
+}
+
+/**
+ * Builds the Vite child environment variables for `brought dev`.
+ */
+export function buildDevViteEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options: Pick<DevCommandOptions, 'desktop' | 'source'>,
+): NodeJS.ProcessEnv {
+  return {
+    ...baseEnv,
+    BROUGHT_TARGET: options.desktop ? 'desktop' : 'web',
+    ...(options.source ? { BROUGHT_DEV_SOURCE: '1' } : {}),
+  };
+}
+
+/**
+ * Builds the Electron child environment variables for `brought dev --desktop`.
+ */
+export function buildDevElectronEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  params: {
+    readonly devUrl: string;
+    readonly projectDir: string;
+    readonly devtools?: boolean;
+    readonly smoke?: number;
+  },
+): NodeJS.ProcessEnv {
+  return cleanElectronEnv(baseEnv, {
+    BROUGHT_DEV_URL: params.devUrl,
+    BROUGHT_PROJECT_DIR: params.projectDir,
+    BROUGHT_TARGET: 'desktop',
+    ...(params.devtools ? { BROUGHT_DEVTOOLS: '1' } : {}),
+    ...(params.smoke !== undefined ? { BROUGHT_SMOKE_MS: String(params.smoke) } : {}),
+  });
+}
+
+/**
+ * Terminates a child process and its entire process tree cleanly.
+ *
+ * On Windows, invokes `taskkill /PID <pid> /T /F` first so spawning `electron/cli.js`
+ * never leaves an orphaned `electron.exe` process behind.
+ */
+export function terminateProcessTree(
+  child: ChildProcess | null,
+  platform: NodeJS.Platform = process.platform,
+): void {
   if (!child || child.killed || child.exitCode !== null) {
     return;
   }
+
+  if (platform === 'win32' && typeof child.pid === 'number' && child.pid > 0) {
+    try {
+      const result = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      if (result.status === 0) {
+        return;
+      }
+    } catch {
+      // Fall through to child.kill fallback.
+    }
+  }
+
   try {
     child.kill('SIGTERM');
   } catch {
@@ -76,7 +165,7 @@ function terminateChild(child: ChildProcess | null): void {
  */
 export async function runDevCommand(options: DevCommandOptions = {}): Promise<number> {
   const projectDir = path.resolve(options.dir ?? process.cwd());
-  const port = options.port ?? 5173;
+  const probePort = options.port ?? 5173;
   const ownRoot = resolveOwnBroughtRoot();
   const viteBin = resolvePackageBin(projectDir, 'vite', 'vite', [ownRoot]);
   if (!viteBin) {
@@ -84,19 +173,18 @@ export async function runDevCommand(options: DevCommandOptions = {}): Promise<nu
     return 1;
   }
 
+  const viteArgs = buildDevViteArgs(viteBin, options);
+  const viteEnv = buildDevViteEnv(process.env, options);
+
   if (!options.desktop) {
     return new Promise<number>((resolve) => {
-      const viteArgs = [viteBin, '--port', String(port)];
       const viteProc = spawn(process.execPath, viteArgs, {
         cwd: projectDir,
         stdio: 'inherit',
-        env: {
-          ...process.env,
-          BROUGHT_TARGET: 'web',
-        },
+        env: viteEnv,
       });
 
-      const onSignal = (): void => terminateChild(viteProc);
+      const onSignal = (): void => terminateProcessTree(viteProc);
       process.once('SIGINT', onSignal);
       process.once('SIGTERM', onSignal);
 
@@ -128,14 +216,10 @@ export async function runDevCommand(options: DevCommandOptions = {}): Promise<nu
     return 1;
   }
 
-  const viteArgs = [viteBin, '--host', '127.0.0.1', '--port', String(port)];
   const viteProc = spawn(process.execPath, viteArgs, {
     cwd: projectDir,
     stdio: ['inherit', 'pipe', 'pipe'],
-    env: {
-      ...process.env,
-      BROUGHT_TARGET: 'desktop',
-    },
+    env: viteEnv,
   });
 
   let detectedUrl: string | null = null;
@@ -164,12 +248,16 @@ export async function runDevCommand(options: DevCommandOptions = {}): Promise<nu
       }
     });
 
-    // Fallback HTTP probe on default requested port in case Vite banner output is quiet/custom.
+    // Fallback HTTP probe in case Vite banner output is quiet/custom.
     setTimeout(async () => {
       if (detectedUrl || viteExitedEarly) {
         return;
       }
-      const fallbackUrl = `http://127.0.0.1:${port}/`;
+      const probeHost =
+        options.host && options.host !== '0.0.0.0' && options.host !== '::'
+          ? options.host
+          : '127.0.0.1';
+      const fallbackUrl = `http://${probeHost}:${probePort}/`;
       const ready = await waitForHttpReady(fallbackUrl, 25000);
       if (ready && !detectedUrl) {
         detectedUrl = fallbackUrl;
@@ -182,8 +270,8 @@ export async function runDevCommand(options: DevCommandOptions = {}): Promise<nu
 
   let electronProc: ChildProcess | null = null;
   const shutdownAll = (): void => {
-    terminateChild(electronProc);
-    terminateChild(viteProc);
+    terminateProcessTree(electronProc);
+    terminateProcessTree(viteProc);
   };
   process.once('SIGINT', shutdownAll);
   process.once('SIGTERM', shutdownAll);
@@ -197,10 +285,11 @@ export async function runDevCommand(options: DevCommandOptions = {}): Promise<nu
       electronProc = spawn(process.execPath, [electronStatus.cliScript!, electronMainPath], {
         cwd: projectDir,
         stdio: 'inherit',
-        env: cleanElectronEnv(process.env, {
-          BROUGHT_DEV_URL: devUrl,
-          BROUGHT_PROJECT_DIR: projectDir,
-          BROUGHT_TARGET: 'desktop',
+        env: buildDevElectronEnv(process.env, {
+          devUrl,
+          projectDir,
+          devtools: options.devtools,
+          smoke: options.smoke,
         }),
       });
 
@@ -218,7 +307,7 @@ export async function runDevCommand(options: DevCommandOptions = {}): Promise<nu
   } finally {
     process.off('SIGINT', shutdownAll);
     process.off('SIGTERM', shutdownAll);
-    terminateChild(electronProc);
-    terminateChild(viteProc);
+    terminateProcessTree(electronProc);
+    terminateProcessTree(viteProc);
   }
 }

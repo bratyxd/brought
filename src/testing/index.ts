@@ -1,12 +1,40 @@
 /**
- * `brought/testing` — Headless deterministic simulation test helpers and
- * Vitest + Playwright WebGPU/WebGL browser test configuration helpers.
+ * `brought/testing` — Headless deterministic simulation test helpers,
+ * `@typeonce/ritmo-devtools` re-exports, rollback & save-migration assertions,
+ * and Vitest + Playwright WebGPU/WebGL browser test configuration helpers.
  */
+import type * as Debug from '@typeonce/ritmo/Debug';
 import * as FixedLoop from '@typeonce/ritmo/FixedLoop';
+import * as HostClock from '@typeonce/ritmo/HostClock';
 import type * as Result from '@typeonce/ritmo/Result';
+import type { ExecutableScheduleDefinition } from '@typeonce/ritmo/Schedule';
 import * as Snapshot from '@typeonce/ritmo/Snapshot';
+import * as Desync from '@typeonce/ritmo-devtools/Desync';
+import * as Determinism from '@typeonce/ritmo-devtools/Determinism';
+import * as Format from '@typeonce/ritmo-devtools/Format';
+import * as Fuzz from '@typeonce/ritmo-devtools/Fuzz';
+import * as Invariant from '@typeonce/ritmo-devtools/Invariant';
+import * as Rendered from '@typeonce/ritmo-devtools/Rendered';
+import * as Replay from '@typeonce/ritmo-devtools/Replay';
+import * as Session from '@typeonce/ritmo-devtools/Session';
+import * as Verify from '@typeonce/ritmo-devtools/Verify';
+import * as Netcode from '@typeonce/ritmo-netcode/Netcode';
 
 import type { BroughtRendererBackend } from '../shared/types';
+
+// ── @typeonce/ritmo-devtools Re-exports ─────────────────────────────────
+
+export {
+  Desync,
+  Determinism,
+  Format,
+  Fuzz,
+  Invariant,
+  Rendered,
+  Replay,
+  Session,
+  Verify,
+};
 
 // ── Headless Deterministic Simulation Helpers ───────────────────────────
 
@@ -203,6 +231,22 @@ export interface VerifyDeterminismOptions<
    * snapshot round-trip on runtime A at the end of the run.
    */
   readonly verifySnapshotRoundTrip?: boolean;
+  /**
+   * Enable deep `Desync.compare` + `Determinism.check` / system-trace diagnostics
+   * on divergence (and transient-component inspection when `schedule` + debug
+   * runtimes are supplied). Defaults to `true`.
+   */
+  readonly deep?: boolean;
+  /**
+   * Optional single Ritmo schedule to inspect via `Determinism.check` (when runtimes
+   * are created with `Debug.enable(...)`), pinpointing exact diverging paths
+   * (including transient components) and culprit system names.
+   */
+  readonly schedule?: ExecutableScheduleDefinition<any, any, any, any, any>;
+  /** Optional `HostClock` used when running `Determinism.check`. Defaults to `HostClock.test()`. */
+  readonly hostClock?: HostClock.HostClock;
+  /** Optional entity labels map forwarded to `Desync.compare` for readable diffs. */
+  readonly labels?: Format.Labels;
 }
 
 /** Report returned by {@link verifyDeterminism}. */
@@ -214,11 +258,128 @@ export interface DeterminismReport {
   readonly checksumB: string;
   readonly snapshotA: Snapshot.WorldSnapshot;
   readonly snapshotB: Snapshot.WorldSnapshot;
+  /** Field-level differences reported by `Desync.compare` when runs diverge. */
+  readonly differences?: readonly Desync.Difference[];
+  /** Human-readable diff text reported by `Desync.compare` when runs diverge. */
+  readonly diffText?: string;
+  /** Deep `Determinism.check` result when debug runtimes and `schedule` are inspected. */
+  readonly deepCheck?: Determinism.CheckResult;
+  /** First diverging world/snapshot path identified by `Determinism.check` or `Desync.compare`. */
+  readonly divergingPath?: string;
+  /** Name of the first system or schedule marker after which the two worlds diverged. */
+  readonly divergingSystem?: string;
+}
+
+interface DebugCapableRuntime {
+  readonly debug?: {
+    readonly dump: () => unknown;
+    readonly observe: (listener: (event: Debug.TraceEvent) => void) => () => void;
+  };
+  readonly tryTick?: (schedule: ExecutableScheduleDefinition<any, any, any, any, any>) => Result.Result<void, unknown>;
+}
+
+function hasDebugHandle(runtime: unknown): runtime is DebugCapableRuntime & {
+  readonly debug: NonNullable<DebugCapableRuntime['debug']>;
+} {
+  if (typeof runtime !== 'object' || runtime === null) {
+    return false;
+  }
+  const candidate = (runtime as DebugCapableRuntime).debug;
+  return (
+    typeof candidate === 'object' &&
+    candidate !== null &&
+    typeof candidate.dump === 'function' &&
+    typeof candidate.observe === 'function'
+  );
+}
+
+function stableSerialize(value: unknown): string {
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function locateDivergingSystemWithStep<R extends Parameters<typeof Snapshot.save>[0]>(
+  options: VerifyDeterminismOptions<R>,
+  divergedAtTick: number,
+): string | undefined {
+  const stops: Array<() => void> = [];
+  try {
+    const a = options.createRuntime();
+    const b = options.createRuntime();
+    if (!hasDebugHandle(a) || !hasDebugHandle(b) || a === b) {
+      return undefined;
+    }
+
+    const traces: [
+      Array<{ readonly after: string; readonly dump: string }>,
+      Array<{ readonly after: string; readonly dump: string }>,
+    ] = [[], []];
+
+    for (let tick = 0; tick <= divergedAtTick; tick++) {
+      if (tick === divergedAtTick) {
+        for (const [idx, rt] of [a, b].entries()) {
+          stops.push(
+            rt.debug.observe((event: Debug.TraceEvent) => {
+              const after =
+                event.type === 'system'
+                  ? event.system
+                  : event.type === 'deferred'
+                    ? 'applyDeferred()'
+                    : event.type === 'transition'
+                      ? 'applyStateTransitions()'
+                      : undefined;
+              if (after !== undefined) {
+                traces[idx as 0 | 1].push({
+                  after,
+                  dump: stableSerialize(rt.debug.dump()),
+                });
+              }
+            }),
+          );
+        }
+      }
+
+      const rA = options.step(a, tick);
+      if (rA !== undefined && !rA.ok) {
+        return undefined;
+      }
+      const rB = options.step(b, tick);
+      if (rB !== undefined && !rB.ok) {
+        return undefined;
+      }
+    }
+
+    const maxLen = Math.max(traces[0].length, traces[1].length);
+    for (let i = 0; i < maxLen; i++) {
+      const left = traces[0][i];
+      const right = traces[1][i];
+      if (!left || !right || left.after !== right.after) {
+        return left?.after ?? right?.after;
+      }
+      if (left.dump !== right.dump) {
+        return left.after;
+      }
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    for (const stop of stops) {
+      stop();
+    }
+  }
 }
 
 /**
  * Runs two independently constructed Ritmo runtimes for `ticks` steps and
  * compares their canonical `Snapshot.checksum` values (and final snapshots).
+ *
+ * When runs diverge (or when `deep: true` with `schedule` + debug runtimes),
+ * enriches the report with `Desync.compare` diffs and `Determinism.check` /
+ * system-trace diagnostics naming the first diverging path and culprit system.
  */
 export function verifyDeterminism<
   R extends Parameters<typeof Snapshot.save>[0],
@@ -226,11 +387,14 @@ export function verifyDeterminism<
   assertValidTickCount(options.ticks);
   const checkEveryTick = options.checkEveryTick ?? true;
   const verifyRoundTrip = options.verifySnapshotRoundTrip ?? true;
+  const deep = options.deep ?? true;
 
   const runtimeA = options.createRuntime();
   const runtimeB = options.createRuntime();
 
   let divergedAtTick: number | null = null;
+  let firstDivergentSnapA: Snapshot.WorldSnapshot | null = null;
+  let firstDivergentSnapB: Snapshot.WorldSnapshot | null = null;
   let lastChecksumA = '';
   let lastChecksumB = '';
 
@@ -263,6 +427,14 @@ export function verifyDeterminism<
       lastChecksumB = readChecksum(runtimeB, 'B');
       if (lastChecksumA !== lastChecksumB) {
         divergedAtTick = i;
+        if (deep) {
+          const sA = Snapshot.save(runtimeA);
+          const sB = Snapshot.save(runtimeB);
+          if (sA.ok && sB.ok) {
+            firstDivergentSnapA = sA.value;
+            firstDivergentSnapB = sB.value;
+          }
+        }
       }
     }
   }
@@ -290,31 +462,363 @@ export function verifyDeterminism<
     assertSnapshotRoundTrip(runtimeA);
   }
 
+  let deterministic = divergedAtTick === null && checksumA === checksumB;
+  let differences: readonly Desync.Difference[] | undefined;
+  let diffText: string | undefined;
+  let deepCheck: Determinism.CheckResult | undefined;
+  let divergingPath: string | undefined;
+  let divergingSystem: string | undefined;
+
+  if (deep && options.schedule !== undefined && hasDebugHandle(runtimeA) && typeof runtimeA.tryTick === 'function') {
+    const schedule = options.schedule;
+    const hostClock = options.hostClock ?? HostClock.test();
+    deepCheck = Determinism.check(
+      () => ({
+        runtime: options.createRuntime() as unknown as Session.Target<any, any>,
+        schedules: { step: schedule },
+      }),
+      {
+        schedule: 'step',
+        frames: options.ticks,
+        hostClock,
+      },
+    );
+
+    if (!deepCheck.ok && deepCheck.reason === 'difference') {
+      deterministic = false;
+      if (divergedAtTick === null) {
+        divergedAtTick = Math.max(0, deepCheck.frame - 1);
+      }
+      divergingPath = deepCheck.difference;
+      divergingSystem = deepCheck.after;
+    }
+  }
+
+  if (!deterministic && deep) {
+    const compareA = firstDivergentSnapA ?? snapA.value;
+    const compareB = firstDivergentSnapB ?? snapB.value;
+    const compared = Desync.compare(compareA, compareB, { labels: options.labels });
+    if (compared.data.length > 0) {
+      differences = compared.data;
+      diffText = compared.text;
+      if (divergingPath === undefined) {
+        divergingPath = compared.data[0]?.path;
+      }
+    }
+
+    if (divergingSystem === undefined && divergedAtTick !== null && hasDebugHandle(runtimeA)) {
+      divergingSystem = locateDivergingSystemWithStep(options, divergedAtTick);
+    }
+  }
+
   return {
-    deterministic: divergedAtTick === null && checksumA === checksumB,
+    deterministic,
     ticksExecuted: options.ticks,
     divergedAtTick,
     checksumA,
     checksumB,
     snapshotA: snapA.value,
     snapshotB: snapB.value,
+    ...(differences !== undefined ? { differences } : {}),
+    ...(diffText !== undefined ? { diffText } : {}),
+    ...(deepCheck !== undefined ? { deepCheck } : {}),
+    ...(divergingPath !== undefined ? { divergingPath } : {}),
+    ...(divergingSystem !== undefined ? { divergingSystem } : {}),
   };
 }
 
 /**
  * Convenience assertion wrapper around {@link verifyDeterminism} that throws
- * an informative error if the two runs diverge.
+ * an informative error (including diverging path, culprit system, and `Desync.compare`
+ * diff text when available) if the two runs diverge.
  */
 export function assertDeterministicRun<
   R extends Parameters<typeof Snapshot.save>[0],
 >(options: VerifyDeterminismOptions<R>): DeterminismReport {
   const report = verifyDeterminism(options);
   if (!report.deterministic) {
-    throw new Error(
+    const details: string[] = [
       `Simulation determinism violation at tick ${String(report.divergedAtTick)}: checksumA=${report.checksumA}, checksumB=${report.checksumB}`,
-    );
+    ];
+    if (report.divergingSystem !== undefined) {
+      details.push(`culprit system: ${report.divergingSystem}`);
+    }
+    if (report.divergingPath !== undefined) {
+      details.push(`first diverging path: ${report.divergingPath}`);
+    }
+    if (report.diffText !== undefined) {
+      details.push(report.diffText);
+    }
+    throw new Error(details.join('\n'));
   }
   return report;
+}
+
+// ── Rollback Determinism Assertion (Netcode.syncTest) ───────────────────
+
+/**
+ * Options for {@link assertRollbackDeterminism}.
+ */
+export interface AssertRollbackDeterminismOptions<Input, R, Simulate, MakeError = never> {
+  /** Factory building the runtime with the supplied rollback input source. */
+  readonly makeRuntime: (source: Netcode.Source<Input>) => R | Result.Result<R, MakeError>;
+  /** Seat configuration declared via `Netcode.seats(...)`. */
+  readonly seats: Netcode.Seats<Input>;
+  /** Rewindable simulation schedule ticked by every rollback peer. */
+  readonly simulate: Simulate;
+  /** Number of ticks each forced rollback rewinds (`>= 1`). */
+  readonly rewind: number;
+  /** Explicit per-tick local input sequence (alternative to `ticks` + `inputForTick`). */
+  readonly inputs?: readonly Input[];
+  /** Number of ticks to advance when using `inputForTick`. */
+  readonly ticks?: number;
+  /** Per-tick local input generator (`tickIndex` is 0-based). */
+  readonly inputForTick?: (tickIndex: number) => Input;
+  /** Optional input predictor for remote seats (defaults to repeating previous input). */
+  readonly predict?: (previous: Input) => Input;
+  /** Keep snapshots per tick so `RewindDiffers` emits exact `Desync.compare` diffs. Defaults to `true`. */
+  readonly keepSnapshots?: boolean;
+  /** Optional entity labels forwarded to `Desync.compare` on mismatch. */
+  readonly labels?: Format.Labels;
+}
+
+/** Report returned by {@link assertRollbackDeterminism}. */
+export interface RollbackDeterminismReport {
+  readonly status: Netcode.SyncTestStatus;
+  readonly ticksExecuted: number;
+  readonly checksum: string;
+  readonly snapshot: Snapshot.WorldSnapshot;
+}
+
+/**
+ * Wraps `@typeonce/ritmo-netcode`'s `Netcode.syncTest` to force a rollback of
+ * `rewind` ticks after every frame and verify that re-simulation reproduces
+ * identical world checksums.
+ *
+ * On `RewindDiffers`, automatically runs `Desync.compare` on the expected vs.
+ * actual snapshots and includes the exact field-level diff in the thrown error.
+ */
+export function assertRollbackDeterminism<
+  Input,
+  R extends Parameters<typeof Netcode.syncTest>[0] extends (source: any) => infer Ret
+    ? Ret extends Result.Result<infer Inner, any>
+      ? Inner
+      : Ret
+    : any,
+  Simulate extends ExecutableScheduleDefinition<any, any, any, any, any>,
+  MakeError = never,
+>(
+  options: AssertRollbackDeterminismOptions<Input, R, Simulate, MakeError>,
+): RollbackDeterminismReport {
+  const inputList: readonly Input[] =
+    options.inputs !== undefined
+      ? options.inputs
+      : (() => {
+          if (options.ticks === undefined || options.inputForTick === undefined) {
+            throw new Error(
+              'assertRollbackDeterminism requires either `inputs` or both `ticks` and `inputForTick`.',
+            );
+          }
+          assertValidTickCount(options.ticks);
+          const generated: Input[] = [];
+          for (let i = 0; i < options.ticks; i++) {
+            generated.push(options.inputForTick(i));
+          }
+          return generated;
+        })();
+
+  const created = Netcode.syncTest(options.makeRuntime as never, {
+    seats: options.seats,
+    rewind: options.rewind,
+    predict: options.predict,
+    keepSnapshots: options.keepSnapshots ?? true,
+    simulate: options.simulate as never,
+  });
+
+  if (!created.ok) {
+    throw new Error(
+      `Netcode.syncTest setup failed: ${JSON.stringify(created.error)}`,
+    );
+  }
+
+  const test = created.value;
+  for (let i = 0; i < inputList.length; i++) {
+    const advanced = test.advance(inputList[i]!);
+    if (!advanced.ok) {
+      const error = advanced.error;
+      if (error._tag === 'RewindDiffers') {
+        const lines = [
+          `Rollback determinism violation at tick ${error.tick}: expected=${error.expected}, actual=${error.actual}`,
+        ];
+        if (error.snapshots !== undefined) {
+          const diff = Desync.compare(error.snapshots.expected, error.snapshots.actual, {
+            labels: options.labels,
+          });
+          lines.push(diff.text);
+        }
+        throw new Error(lines.join('\n'));
+      }
+      throw new Error(
+        `Netcode.syncTest failed at tick ${i}: ${JSON.stringify(error)}`,
+      );
+    }
+  }
+
+  const checksum = test.checksum();
+  if (!checksum.ok) {
+    throw new Error(
+      `Netcode.syncTest checksum failed: ${JSON.stringify(checksum.error)}`,
+    );
+  }
+  const snapshot = test.snapshot();
+  if (!snapshot.ok) {
+    throw new Error(
+      `Netcode.syncTest snapshot failed: ${JSON.stringify(snapshot.error)}`,
+    );
+  }
+
+  return {
+    status: test.status(),
+    ticksExecuted: inputList.length,
+    checksum: checksum.value,
+    snapshot: snapshot.value,
+  };
+}
+
+// ── Save-Schema Migration Assertion ─────────────────────────────────────
+
+/** Single historical save fixture verified by {@link assertSaveMigrations}. */
+export interface SaveMigrationFixture<
+  R extends Parameters<typeof Snapshot.save>[0],
+> {
+  /** Human-readable fixture label (e.g. `'v0-initial-save'`, `'v1-pre-inventory'`). */
+  readonly name: string;
+  /** Raw JSON string or plain parsed save object to restore and migrate. */
+  readonly json: unknown;
+  /** Optional expected `gameVersion` on the re-saved snapshot after migration. */
+  readonly expectGameVersion?: number;
+  /** Number of ticks to execute after restore (defaults to top-level `ticksAfterRestore` or `10` when `step` is provided). */
+  readonly ticksAfterRestore?: number;
+  /** Optional per-fixture tick step override. */
+  readonly step?: (runtime: R, tickIndex: number) => Result.Result<void, unknown> | void;
+  /** Optional post-migration assertions against the live runtime and migrated snapshot. */
+  readonly assert?: (runtime: R, migratedSnapshot: Snapshot.WorldSnapshot) => void;
+}
+
+/** Options for {@link assertSaveMigrations}. */
+export interface AssertSaveMigrationsOptions<
+  R extends Parameters<typeof Snapshot.save>[0],
+> {
+  /** Factory creating a fresh runtime configured with `saves: Snapshot.migrations(...)`. */
+  readonly createRuntime: () => R;
+  /** Historical save fixtures to restore, migrate, round-trip, and tick. */
+  readonly fixtures: readonly SaveMigrationFixture<R>[];
+  /** Default step callback run after restoring each fixture. */
+  readonly step?: (runtime: R, tickIndex: number) => Result.Result<void, unknown> | void;
+  /** Default number of ticks executed after restore when `step` is supplied. Defaults to `10`. */
+  readonly ticksAfterRestore?: number;
+}
+
+/** Per-fixture result returned by {@link assertSaveMigrations}. */
+export interface SaveMigrationFixtureResult {
+  readonly name: string;
+  readonly ticksExecuted: number;
+  readonly checksumAfterRestore: string;
+  readonly checksumAfterTicks: string;
+  readonly snapshot: Snapshot.WorldSnapshot;
+}
+
+/** Aggregate report returned by {@link assertSaveMigrations}. */
+export interface SaveMigrationReport {
+  readonly results: readonly SaveMigrationFixtureResult[];
+}
+
+/**
+ * Verifies that historical saved JSON fixtures cleanly migrate via `Snapshot.restore`,
+ * round-trip through JSON with stable checksums, execute post-restore deterministic
+ * ticks without error, and satisfy optional game-specific assertions.
+ */
+export function assertSaveMigrations<
+  R extends Parameters<typeof Snapshot.save>[0],
+>(options: AssertSaveMigrationsOptions<R>): SaveMigrationReport {
+  if (options.fixtures.length === 0) {
+    throw new Error('assertSaveMigrations requires at least one fixture.');
+  }
+
+  const results: SaveMigrationFixtureResult[] = [];
+
+  for (const fixture of options.fixtures) {
+    const runtime = options.createRuntime();
+    let parsed: unknown;
+    try {
+      parsed =
+        typeof fixture.json === 'string'
+          ? JSON.parse(fixture.json)
+          : JSON.parse(JSON.stringify(fixture.json));
+    } catch (err) {
+      throw new Error(
+        `Save migration fixture "${fixture.name}" is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const restored = Snapshot.restore(runtime, parsed);
+    if (!restored.ok) {
+      throw new Error(
+        `Save migration fixture "${fixture.name}" failed Snapshot.restore: ${JSON.stringify(restored.error)}`,
+      );
+    }
+
+    const afterRestore = assertSnapshotRoundTrip(runtime);
+    if (
+      fixture.expectGameVersion !== undefined &&
+      afterRestore.snapshot.gameVersion !== fixture.expectGameVersion
+    ) {
+      throw new Error(
+        `Save migration fixture "${fixture.name}" expected gameVersion=${fixture.expectGameVersion}, received ${String(afterRestore.snapshot.gameVersion)}`,
+      );
+    }
+
+    const stepFn = fixture.step ?? options.step;
+    const ticks =
+      fixture.ticksAfterRestore ??
+      options.ticksAfterRestore ??
+      (stepFn !== undefined ? 10 : 0);
+    assertValidTickCount(ticks);
+
+    let ticksExecuted = 0;
+    let checksumAfterTicks = afterRestore.checksumAfter;
+    let finalSnapshot = afterRestore.snapshot;
+
+    if (ticks > 0) {
+      if (stepFn === undefined) {
+        throw new Error(
+          `Save migration fixture "${fixture.name}" requested ${ticks} post-restore ticks but no \`step\` callback was provided.`,
+        );
+      }
+      const stepped = runFixedTicks(ticks, (tickIndex) => stepFn(runtime, tickIndex));
+      if (!stepped.ok) {
+        throw new Error(
+          `Save migration fixture "${fixture.name}" failed at post-restore tick ${stepped.failedAtTick}: ${JSON.stringify(stepped.error)}`,
+        );
+      }
+      ticksExecuted = stepped.ticksExecuted;
+      const afterTicks = assertSnapshotRoundTrip(runtime);
+      checksumAfterTicks = afterTicks.checksumAfter;
+      finalSnapshot = afterTicks.snapshot;
+    }
+
+    fixture.assert?.(runtime, finalSnapshot);
+
+    results.push({
+      name: fixture.name,
+      ticksExecuted,
+      checksumAfterRestore: afterRestore.checksumAfter,
+      checksumAfterTicks,
+      snapshot: finalSnapshot,
+    });
+  }
+
+  return { results };
 }
 
 /** Headless manual tick-source controller for deterministic `FixedLoop.start` tests. */

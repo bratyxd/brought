@@ -330,6 +330,7 @@ export function isVersionAtLeast(actual: string, minimum: string): boolean {
 export function getBroughtPinnedVersions(): {
   readonly brought: string;
   readonly ritmo: string;
+  readonly ritmoTools: string;
   readonly typescript: string;
   readonly typesWeb: string;
   readonly typesNode: string;
@@ -347,10 +348,12 @@ export function getBroughtPinnedVersions(): {
   const pkg = readJsonFile<PackageManifest>(path.join(ownRoot, 'package.json'));
   const deps = pkg?.dependencies ?? {};
   const devDeps = pkg?.devDependencies ?? {};
+  const ritmo = deps['@typeonce/ritmo'] ?? '0.30.0';
 
   return {
     brought: pkg?.version ?? '0.1.0',
-    ritmo: deps['@typeonce/ritmo'] ?? '0.30.0',
+    ritmo,
+    ritmoTools: devDeps['@typeonce/ritmo-tools'] ?? ritmo,
     typescript: devDeps.typescript ?? '7.1.2',
     typesWeb: devDeps['@types/web'] ?? '0.0.369',
     typesNode: devDeps['@types/node'] ?? '24.19.5',

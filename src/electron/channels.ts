@@ -1,4 +1,8 @@
-import type { BroughtDisplaySelector, BroughtWindowMode } from '../shared/types.js';
+import type {
+  BroughtDisplaySelector,
+  BroughtPowerEvent,
+  BroughtWindowMode,
+} from '../shared/types.js';
 
 /**
  * IPC channel constants shared between the Electron main process and the
@@ -14,9 +18,17 @@ export const BROUGHT_IPC_CHANNELS = {
   isFocused: 'brought:window:is-focused',
   quit: 'brought:app:quit',
   windowModeChanged: 'brought:window:mode-changed',
+  focusChanged: 'brought:window:focus-changed',
+  powerEvent: 'brought:power:event',
+  openExternal: 'brought:shell:open-external',
   setCursorVisible: 'brought:window:set-cursor-visible',
   getDisplays: 'brought:display:get-all',
   moveToDisplay: 'brought:display:move',
+  storageRead: 'brought:storage:read',
+  storageWrite: 'brought:storage:write',
+  storageRemove: 'brought:storage:remove',
+  storageList: 'brought:storage:list',
+  storageRevealDir: 'brought:storage:reveal-dir',
   tuioFrame: 'brought:tuio:frame',
   tuioGetStatus: 'brought:tuio:get-status',
   hubInvoke: 'brought:hub:invoke',
@@ -39,4 +51,68 @@ export function isBroughtDisplaySelector(value: unknown): value is BroughtDispla
     return true;
   }
   return typeof value === 'number' && Number.isSafeInteger(value);
+}
+
+/**
+ * Runtime type guard for {@link BroughtPowerEvent}.
+ */
+export function isBroughtPowerEvent(value: unknown): value is BroughtPowerEvent {
+  return (
+    value === 'suspend' ||
+    value === 'resume' ||
+    value === 'lock-screen' ||
+    value === 'unlock-screen'
+  );
+}
+
+/**
+ * Validates whether a URL is permitted for `openExternal(url)`.
+ *
+ * Strictly allowlists ONLY `https:` (with a valid host and no embedded credentials)
+ * and `mailto:` (with a non-empty recipient address). Rejects `http:`, `file:`,
+ * `javascript:`, `data:`, custom schemes, control characters, and malformed URLs.
+ */
+export function isAllowedExternalUrl(url: unknown): url is string {
+  if (typeof url !== 'string') {
+    return false;
+  }
+  const trimmed = url.trim();
+  if (trimmed.length === 0 || trimmed.length > 2048) {
+    return false;
+  }
+  // Reject ASCII control chars (including NUL, CR, LF, TAB).
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return false;
+    }
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+
+  if (parsed.protocol === 'https:') {
+    if (!parsed.hostname || parsed.username !== '' || parsed.password !== '') {
+      return false;
+    }
+    return true;
+  }
+
+  if (parsed.protocol === 'mailto:') {
+    const recipient = parsed.pathname.trim();
+    if (recipient.length < 3 || !recipient.includes('@')) {
+      return false;
+    }
+    const [local, domain] = recipient.split('@');
+    if (!local || !domain || !domain.includes('.')) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
 }

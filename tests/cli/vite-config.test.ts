@@ -1,8 +1,14 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { Plugin } from 'vite';
 import { afterEach, describe, expect, it } from 'vitest';
-import { BROUGHT_DEDUPE_PACKAGES, broughtViteConfig } from '../../src/vite/index.js';
+import {
+  BROUGHT_COOP_COEP_HEADERS,
+  BROUGHT_DEDUPE_PACKAGES,
+  broughtViteConfig,
+  checkDracoSelfHosting,
+} from '../../src/vite/index.js';
 
 const tempDirs: string[] = [];
 
@@ -97,5 +103,88 @@ describe('broughtViteConfig', () => {
     });
     expect(overridden.base).toBe('./');
     expect(overridden.build?.outDir).toBe('custom-out');
+  });
+
+  it('emits COOP/COEP headers in server.headers and preview.headers when crossOriginIsolated is true', () => {
+    const projectDir = makeTempDir('brought-vite-coop-');
+    writeFileSync(
+      path.join(projectDir, 'brought.config.json'),
+      JSON.stringify({
+        id: 'coop-game',
+        name: 'COOP Game',
+        desktop: { crossOriginIsolated: true },
+      }),
+      'utf8',
+    );
+
+    const fromConfig = broughtViteConfig({ root: projectDir });
+    expect(fromConfig.server?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+    expect(fromConfig.preview?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+
+    // Explicit false overrides brought.config.json.
+    const disabled = broughtViteConfig({ root: projectDir, crossOriginIsolated: false });
+    expect(disabled.server?.headers).toBeUndefined();
+    expect(disabled.preview?.headers).toBeUndefined();
+
+    // Explicit true works even without brought.config.json.
+    const emptyDir = makeTempDir('brought-vite-coop-opt-');
+    const enabledViaOpt = broughtViteConfig({ root: emptyDir, crossOriginIsolated: true });
+    expect(enabledViaOpt.server?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+    expect(enabledViaOpt.preview?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+  });
+
+  it('auto-wires @typeonce/ritmo-devtools ReplayVitePlugin in dev unless replayPlugin: false', () => {
+    const projectDir = makeTempDir('brought-vite-replay-');
+
+    const defaultCfg = broughtViteConfig({ root: projectDir });
+    const pluginNames = (defaultCfg.plugins ?? [])
+      .filter((p): p is Plugin => Boolean(p && typeof p === 'object' && 'name' in p))
+      .map((p) => p.name);
+    expect(pluginNames).toContain('ritmo-replays');
+    expect(pluginNames).toContain('brought-draco');
+
+    const replayPlugin = (defaultCfg.plugins ?? []).find(
+      (p): p is Plugin => Boolean(p && typeof p === 'object' && 'name' in p && p.name === 'ritmo-replays'),
+    );
+    expect(replayPlugin?.apply).toBe('serve');
+
+    const withoutReplay = broughtViteConfig({
+      root: projectDir,
+      replayPlugin: false,
+      dracoPublicDir: false,
+    });
+    const strippedNames = (withoutReplay.plugins ?? [])
+      .filter((p): p is Plugin => Boolean(p && typeof p === 'object' && 'name' in p))
+      .map((p) => p.name);
+    expect(strippedNames).not.toContain('ritmo-replays');
+    expect(strippedNames).not.toContain('brought-draco');
+  });
+
+  it('detects Draco usage without self-hosted decoders and copies from dracoSourceDir when provided', () => {
+    const projectDir = makeTempDir('brought-vite-draco-');
+    mkdirSync(path.join(projectDir, 'public', 'models'), { recursive: true });
+    writeFileSync(
+      path.join(projectDir, 'public', 'models', 'hero.glb'),
+      Buffer.from('glTF{"extensionsUsed":["KHR_draco_mesh_compression"]}'),
+    );
+
+    const missingCheck = checkDracoSelfHosting(projectDir);
+    expect(missingCheck.usesDraco).toBe(true);
+    expect(missingCheck.missingFiles).toEqual(['draco_wasm_wrapper.js', 'draco_decoder.wasm']);
+    expect(missingCheck.warning).toContain('brought draco');
+
+    // Provide a local dracoSourceDir to test automatic copy.
+    const sourceDir = makeTempDir('brought-draco-src-');
+    writeFileSync(path.join(sourceDir, 'draco_wasm_wrapper.js'), '// wrapper', 'utf8');
+    writeFileSync(
+      path.join(sourceDir, 'draco_decoder.wasm'),
+      new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+    );
+
+    const copiedCheck = checkDracoSelfHosting(projectDir, { dracoSourceDir: sourceDir });
+    expect(copiedCheck.copiedFiles).toEqual(['draco_wasm_wrapper.js', 'draco_decoder.wasm']);
+    expect(copiedCheck.missingFiles).toEqual([]);
+    expect(copiedCheck.warning).toBeNull();
+    expect(existsSync(path.join(projectDir, 'public', 'draco', 'draco_decoder.wasm'))).toBe(true);
   });
 });

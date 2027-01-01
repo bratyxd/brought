@@ -148,10 +148,11 @@ export function resolveSchemeFilePath(rootDir: string, requestUrl: string): stri
     return null;
   }
 
-  // Check raw segments (pre-URL-collapse) for `.` or `..` or Windows drive letters.
+  // Check raw segments (pre-URL-collapse) for `..` traversal or Windows drive letters.
+  // Single-dot `.` segments (e.g. `/./assets/hero.png`) are cleanly normalized below.
   const rawSegments = decodedRaw.split('/');
   for (const segment of rawSegments) {
-    if (segment === '..' || segment === '.') {
+    if (segment === '..') {
       return null;
     }
     if (/^[a-zA-Z]:/.test(segment)) {
@@ -184,13 +185,15 @@ export function resolveSchemeFilePath(rootDir: string, requestUrl: string): stri
         ? `${decodedPathname}index.html`
         : decodedPathname;
 
-  const segments = normalizedPathname.split('/').filter((segment) => segment.length > 0);
+  const segments = normalizedPathname
+    .split('/')
+    .filter((segment) => segment.length > 0 && segment !== '.');
   if (segments.length === 0) {
     segments.push('index.html');
   }
 
   for (const segment of segments) {
-    if (segment === '..' || segment === '.' || /^[a-zA-Z]:/.test(segment)) {
+    if (segment === '..' || /^[a-zA-Z]:/.test(segment)) {
       return null;
     }
   }

@@ -2,18 +2,32 @@ import { describe, expect, it } from 'vitest';
 
 import {
   Clock,
+  Debug,
   Descriptor,
   FixedLoop,
+  HostClock,
+  InputCapture,
   Inspector,
+  Netcode,
   Random,
   Result,
   Schema,
+  Snapshot,
   createBroughtClock,
   z,
 } from '../../src/core/index';
 import {
   BROUGHT_WEBGPU_CHROMIUM_ARGS,
+  Desync,
+  Determinism,
+  Fuzz,
+  Invariant,
+  Replay,
+  Session,
+  Verify,
   assertDeterministicRun,
+  assertRollbackDeterminism,
+  assertSaveMigrations,
   assertSnapshotRoundTrip,
   createBroughtBrowserTestOptions,
   createDeterministicTickSource,
@@ -73,7 +87,7 @@ describe('brought/testing helpers', () => {
     AddPoints,
   );
 
-  const makeRuntime = (seed: number) => {
+  const makeRuntime = (seed: number, withDebug: boolean = false) => {
     const made = Game.Runtime.make({
       services: Game.Runtime.services(),
       resources: {
@@ -81,12 +95,25 @@ describe('brought/testing helpers', () => {
         Score: 0,
         Rng: Random.seed(seed),
       },
+      debug: withDebug
+        ? Debug.enable({ hostClock: HostClock.test() })
+        : undefined,
     });
     if (!made.ok) {
       throw new Error('Failed to create test runtime');
     }
     return made.value;
   };
+
+  it('re-exports @typeonce/ritmo-devtools primitives', () => {
+    expect(Session.make).toBeTypeOf('function');
+    expect(Invariant.fromInspector).toBeTypeOf('function');
+    expect(Fuzz.run).toBeTypeOf('function');
+    expect(Replay.parse).toBeTypeOf('function');
+    expect(Desync.compare).toBeTypeOf('function');
+    expect(Determinism.check).toBeTypeOf('function');
+    expect(Verify.acrossEngines).toBeTypeOf('function');
+  });
 
   it('steps fixed ticks and verifies snapshot round-trip', () => {
     const runtime = makeRuntime(1337);
@@ -141,18 +168,20 @@ describe('brought/testing helpers', () => {
     expect(failures).toHaveLength(1);
   });
 
-  it('verifies identical seeded runs are deterministic and catches divergence', () => {
+  it('verifies identical seeded runs and emits deep Desync.compare + culprit system diagnostics on divergence', () => {
     const identical = assertDeterministicRun({
-      createRuntime: () => makeRuntime(2026),
+      createRuntime: () => makeRuntime(2026, true),
       ticks: 40,
       step: (runtime) => runtime.tick(update),
+      schedule: update,
     });
     expect(identical.deterministic).toBe(true);
     expect(identical.ticksExecuted).toBe(40);
     expect(identical.divergedAtTick).toBeNull();
     expect(identical.checksumA).toBe(identical.checksumB);
+    expect(identical.deepCheck?.ok).toBe(true);
 
-    // Divergent seeds fail at tick 0
+    // Divergent seeds fail at tick 0 with Desync.compare diffs.
     let count = 0;
     const divergent = verifyDeterminism({
       createRuntime: () => makeRuntime(++count === 1 ? 100 : 200),
@@ -163,6 +192,272 @@ describe('brought/testing helpers', () => {
     expect(divergent.deterministic).toBe(false);
     expect(divergent.divergedAtTick).toBe(0);
     expect(divergent.checksumA).not.toBe(divergent.checksumB);
+    expect(divergent.differences && divergent.differences.length).toBeGreaterThan(0);
+    expect(divergent.diffText).toContain('TestingWorld/Rng');
+    expect(divergent.divergingPath).toContain('TestingWorld/');
+
+    // Non-deterministic system inside a debug runtime reports the exact culprit system name.
+    let nondetCounter = 0;
+    const CulpritSystem = Game.System(
+      'TestingWorld/CulpritDrift',
+      {
+        resources: {
+          score: Game.System.writeResource(Score),
+          time: Game.System.readResource(clock.Time),
+        },
+      },
+      ({ resources }) => {
+        if (resources.time.get().step === 3) {
+          resources.score.set(resources.score.get() + (++nondetCounter));
+        }
+      },
+    );
+    const driftSchedule = Game.Schedule(
+      Clock.system(Game, {
+        name: 'TestingWorld/AdvanceDrift',
+        resource: clock.Time,
+      }),
+      CulpritSystem,
+    );
+
+    const deepDivergent = verifyDeterminism({
+      createRuntime: () => makeRuntime(42, true),
+      ticks: 6,
+      step: (runtime) => runtime.tick(driftSchedule),
+      schedule: driftSchedule,
+      verifySnapshotRoundTrip: false,
+    });
+    expect(deepDivergent.deterministic).toBe(false);
+    expect(deepDivergent.divergingSystem).toBe('TestingWorld/CulpritDrift');
+    expect(deepDivergent.divergingPath).toBeDefined();
+    expect(deepDivergent.diffText).toContain('TestingWorld/Score');
+
+    expect(() =>
+      assertDeterministicRun({
+        createRuntime: () => makeRuntime(42, true),
+        ticks: 6,
+        step: (runtime) => runtime.tick(driftSchedule),
+        schedule: driftSchedule,
+        verifySnapshotRoundTrip: false,
+      }),
+    ).toThrow(/TestingWorld\/CulpritDrift/);
+  });
+
+  it('verifies rollback determinism via assertRollbackDeterminism and catches RewindDiffers', () => {
+    const NetInputSchema = z.object({ dx: z.number() });
+    type NetInput = z.infer<typeof NetInputSchema>;
+
+    const seatsResult = Netcode.seats(NetInputSchema, {
+      count: 2,
+      idle: { dx: 0 },
+    });
+    expect(seatsResult.ok).toBe(true);
+    if (!seatsResult.ok) return;
+
+    const NetRoot = Schema.defineRoot('RollbackTest');
+    const NetInputSvc = Descriptor.Service<Netcode.Source<NetInput>>()('RollbackTest/InputSvc');
+    const NetInputsRes = Descriptor.TransientResource<
+      InputCapture.SnapshotOf<typeof NetInputSvc>
+    >()('RollbackTest/Inputs');
+    const NetPos = Descriptor.ConstructedResource(z.int())('RollbackTest/Pos');
+    const NetClock = createBroughtClock(60, 'RollbackTest/Time');
+
+    const NetGame = Schema.bind(
+      Schema.fragment({
+        resources: { Time: NetClock.Time, Inputs: NetInputsRes, Pos: NetPos },
+      }),
+      NetRoot,
+    );
+
+    const Capture = InputCapture.system(NetGame, {
+      name: 'RollbackTest/Capture',
+      source: NetInputSvc,
+      resource: NetInputsRes,
+    });
+    const Advance = Clock.system(NetGame, {
+      name: 'RollbackTest/Advance',
+      resource: NetClock.Time,
+    });
+    const MoveClean = NetGame.System(
+      'RollbackTest/MoveClean',
+      {
+        resources: {
+          inputs: NetGame.System.readResource(NetInputsRes),
+          pos: NetGame.System.writeResource(NetPos),
+        },
+      },
+      ({ resources }) => {
+        const p0 = resources.inputs.get()[0]?.dx ?? 0;
+        resources.pos.set(resources.pos.get() + Math.trunc(p0));
+      },
+    );
+    const cleanSchedule = NetGame.Schedule(Capture, Advance, MoveClean);
+
+    const report = assertRollbackDeterminism({
+      makeRuntime: (source) =>
+        NetGame.Runtime.make({
+          services: NetGame.Runtime.services(NetGame.Runtime.service(NetInputSvc, source)),
+          resources: { Time: NetClock.start(), Inputs: [], Pos: 0 },
+        }),
+      seats: seatsResult.value,
+      simulate: cleanSchedule,
+      rewind: 4,
+      ticks: 24,
+      inputForTick: (tick) => ({ dx: tick % 3 === 0 ? 1 : 0 }),
+    });
+    expect(report.ticksExecuted).toBe(24);
+    expect(report.status.rollbacks).toBeGreaterThan(0);
+    expect(report.checksum.length).toBeGreaterThan(0);
+
+    // Leaked external counter breaks rollback re-simulation and surfaces a RewindDiffers diff.
+    let leakedExternalCounter = 0;
+    const MoveLeaky = NetGame.System(
+      'RollbackTest/MoveLeaky',
+      {
+        resources: { pos: NetGame.System.writeResource(NetPos) },
+      },
+      ({ resources }) => {
+        leakedExternalCounter += 1;
+        resources.pos.set(resources.pos.get() + leakedExternalCounter);
+      },
+    );
+    const leakySchedule = NetGame.Schedule(Capture, Advance, MoveLeaky);
+
+    expect(() =>
+      assertRollbackDeterminism({
+        makeRuntime: (source) =>
+          NetGame.Runtime.make({
+            services: NetGame.Runtime.services(NetGame.Runtime.service(NetInputSvc, source)),
+            resources: { Time: NetClock.start(), Inputs: [], Pos: 0 },
+          }),
+        seats: seatsResult.value,
+        simulate: leakySchedule,
+        rewind: 2,
+        ticks: 10,
+        inputForTick: () => ({ dx: 1 }),
+      }),
+    ).toThrow(/Rollback determinism violation[\s\S]*RollbackTest\/Pos/);
+  });
+
+  it('migrates historical saved JSON fixtures and steps post-restore ticks via assertSaveMigrations', () => {
+    const MigRoot = Schema.defineRoot('MigWorld');
+    const migClock = createBroughtClock(60, 'MigWorld/Time');
+    const Gold = Descriptor.ConstructedResource(z.int().min(0))('MigWorld/Gold');
+    const Level = Descriptor.ConstructedResource(z.int().min(1))('MigWorld/Level');
+
+    // v0 runtime (only Time + Gold).
+    const GameV0 = Schema.bind(
+      Schema.fragment({
+        resources: { Time: migClock.Time, Gold },
+      }),
+      MigRoot,
+    );
+    const rtV0 = GameV0.Runtime.make({
+      services: GameV0.Runtime.services(),
+      resources: { Time: migClock.start(), Gold: 250 },
+    });
+    expect(rtV0.ok).toBe(true);
+    if (!rtV0.ok) return;
+    const savedV0 = Snapshot.save(rtV0.value);
+    expect(savedV0.ok).toBe(true);
+    if (!savedV0.ok) return;
+    const fixtureV0Json = JSON.stringify(savedV0.value);
+
+    // v1 runtime adds Level resource with a migration from v0 -> v1.
+    const GameV1 = Schema.bind(
+      Schema.fragment({
+        resources: { Time: migClock.Time, Gold, Level },
+      }),
+      MigRoot,
+    );
+    const EarnGold = GameV1.System(
+      'MigWorld/EarnGold',
+      {
+        resources: {
+          gold: GameV1.System.writeResource(Gold),
+          level: GameV1.System.readResource(Level),
+        },
+      },
+      ({ resources }) => {
+        resources.gold.set(resources.gold.get() + resources.level.get() * 10);
+      },
+    );
+    const migUpdate = GameV1.Schedule(
+      Clock.system(GameV1, {
+        name: 'MigWorld/AdvanceTime',
+        resource: migClock.Time,
+      }),
+      EarnGold,
+    );
+    const ReadMigState = GameV1.Inspector(
+      'MigWorld/ReadState',
+      {
+        resources: {
+          gold: GameV1.System.readResource(Gold),
+          level: GameV1.System.readResource(Level),
+        },
+      },
+      ({ resources }) => ({
+        gold: resources.gold.get(),
+        level: resources.level.get(),
+      }),
+    );
+
+    const migrations = Snapshot.migrations(
+      '0000000000000001',
+      Snapshot.migration(1, (save) => ({
+        ...save,
+        resources: {
+          ...save.resources,
+          'MigWorld/Level': 2,
+        },
+      })),
+    );
+
+    const makeV1Runtime = () => {
+      const made = GameV1.Runtime.make({
+        services: GameV1.Runtime.services(),
+        resources: { Time: migClock.start(), Gold: 0, Level: 1 },
+        saves: migrations,
+      });
+      if (!made.ok) {
+        throw new Error('Failed to build v1 runtime');
+      }
+      return made.value;
+    };
+
+    const report = assertSaveMigrations({
+      createRuntime: makeV1Runtime,
+      step: (runtime) => runtime.tick(migUpdate),
+      ticksAfterRestore: 5,
+      fixtures: [
+        {
+          name: 'v0-legacy-save',
+          json: fixtureV0Json,
+          expectGameVersion: 1,
+          assert: (runtime) => {
+            const state = Inspector.run(runtime, ReadMigState);
+            expect(state.level).toBe(2);
+            // 250 initial gold + 5 ticks * (level 2 * 10) = 350
+            expect(state.gold).toBe(350);
+          },
+        },
+      ],
+    });
+
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]!.ticksExecuted).toBe(5);
+    expect(report.results[0]!.checksumAfterTicks).not.toBe(
+      report.results[0]!.checksumAfterRestore,
+    );
+
+    // Invalid fixture fails cleanly naming the fixture.
+    expect(() =>
+      assertSaveMigrations({
+        createRuntime: makeV1Runtime,
+        fixtures: [{ name: 'corrupt-save', json: '{"broken":true}' }],
+      }),
+    ).toThrow(/corrupt-save/);
   });
 
   it('drives FixedLoop headlessly with createDeterministicTickSource', () => {

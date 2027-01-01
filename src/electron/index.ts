@@ -10,6 +10,7 @@ import {
   type BroughtDisplayInfo,
   type BroughtDisplaySelector,
   type BroughtGameConfig,
+  type BroughtPowerEvent,
   type BroughtRendererBackend,
   type BroughtWindowMode,
   type ResolvedBroughtGameConfig,
@@ -23,23 +24,53 @@ import {
   isBroughtWindowMode,
 } from './channels.js';
 import {
+  createCrashLogger,
+  formatCrashError,
+  type CrashLogEntry,
+  type CrashLogger,
+} from './crash.js';
+import {
   mountBroughtProtocol,
   normalizeScheme,
   registerBroughtScheme,
   type BroughtProtocolRootResolver,
 } from './protocol.js';
 import {
+  createUserDataStorageManager,
+  type UserDataStorageManager,
+} from './storage.js';
+import {
   createTuioUdpReceiver,
   createTuioWebSocketRelay,
   type TuioUdpReceiver,
   type TuioWebSocketRelay,
 } from './tuio.js';
+import {
+  buildMacOsProductionMenuTemplate,
+  clampWindowBoundsToDisplays,
+  evaluateBroughtSmokeReport,
+  loadPersistedWindowState,
+  openExternalIfAllowed,
+  savePersistedWindowState,
+  type BroughtSmokeProbe,
+  type BroughtSmokeReport,
+  type BroughtWindowBounds,
+} from './window-state.js';
 
 export {
   BROUGHT_IPC_CHANNELS,
+  isAllowedExternalUrl,
   isBroughtDisplaySelector,
+  isBroughtPowerEvent,
   isBroughtWindowMode,
 } from './channels.js';
+export {
+  createCrashLogger,
+  formatCrashError,
+  type CrashLogEntry,
+  type CrashLogger,
+  type CrashLoggerOptions,
+} from './crash.js';
 export {
   extractSchemeHostname,
   getMimeTypeForPath,
@@ -50,6 +81,12 @@ export {
   type BroughtProtocolRootResolver,
   type MountBroughtProtocolOptions,
 } from './protocol.js';
+export {
+  createUserDataStorageManager,
+  validateStorageKey,
+  type UserDataStorageManager,
+  type UserDataStorageManagerOptions,
+} from './storage.js';
 export {
   createTuioUdpReceiver,
   createTuioUdpSender,
@@ -64,6 +101,20 @@ export {
   type TuioWebSocketRelayInfo,
   type TuioWebSocketRelayOptions,
 } from './tuio.js';
+export {
+  buildMacOsProductionMenuTemplate,
+  clampWindowBoundsToDisplays,
+  evaluateBroughtSmokeReport,
+  loadPersistedWindowState,
+  openExternalIfAllowed,
+  savePersistedWindowState,
+  type BroughtSmokeProbe,
+  type BroughtSmokeReport,
+  type BroughtWindowBounds,
+  type ClampWindowBoundsOptions,
+  type DisplayBoundsLike,
+  type PersistedWindowState,
+} from './window-state.js';
 
 /**
  * Diagnostics returned by {@link configureWebGpuForElectron}.
@@ -75,6 +126,17 @@ export interface WebGpuElectronConfigResult {
   readonly swiftShader: boolean;
   readonly autoplayNoUserGesture: boolean;
   readonly appliedSwitches: readonly string[];
+}
+
+/**
+ * Optional Electron `crashReporter.start(...)` configuration.
+ */
+export interface BroughtCrashReporterOptions {
+  readonly submitURL?: string;
+  readonly uploadToServer?: boolean;
+  readonly productName?: string;
+  readonly companyName?: string;
+  readonly extra?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -112,6 +174,14 @@ export interface CreateBroughtDesktopAppOptions {
    * (overrides single-directory `distWebDir` hosting with per-host path jailing).
    */
   readonly protocolResolver?: BroughtProtocolRootResolver;
+  /** Optional Electron `crashReporter.start(...)` configuration. */
+  readonly crashReporter?: BroughtCrashReporterOptions;
+  /** Optional callback invoked whenever a structured crash/GPU-loss event is recorded. */
+  readonly onCrash?: (entry: CrashLogEntry) => void;
+  /** Maximum crash log file size in bytes before rotation. Defaults to 512 KiB. */
+  readonly maxCrashLogBytes?: number;
+  /** Maximum rotated crash log files retained under `userData/logs/`. Defaults to 5. */
+  readonly maxCrashLogFiles?: number;
   /**
    * Synchronous hook invoked BEFORE `app.whenReady()` (right after WebGPU switches
    * and privileged scheme registration). Ideal for extra Chromium switches or custom schemes.
@@ -182,26 +252,14 @@ export interface BroughtElectronScreenLike {
   getAllDisplays(): readonly BroughtElectronDisplayLike[];
 }
 
-interface SmokeReport {
-  readonly ok: boolean;
-  readonly url: string;
-  readonly isSecureContext: boolean;
-  readonly hasNavigatorGpu: boolean;
-  readonly hasWebGpuAdapter: boolean;
-  readonly adapterInfo: string | null;
-  readonly hasBroughtDesktop: boolean;
-  readonly desktopPlatform: string | null;
-  readonly windowMode: string | null;
-  readonly canvasCount: number;
-  readonly versions: {
-    readonly electron: string;
-    readonly chrome: string;
-    readonly node: string;
-  };
-  readonly errors: readonly string[];
-}
-
 const HIDE_CURSOR_CSS = 'html, body, * { cursor: none !important; }';
+
+const POWER_EVENTS: readonly BroughtPowerEvent[] = [
+  'suspend',
+  'resume',
+  'lock-screen',
+  'unlock-screen',
+];
 
 function loadElectronModule(): typeof import('electron') {
   const require = createRequire(import.meta.url);
@@ -318,14 +376,8 @@ export function listBroughtDisplays(
  * Always enables WebGPU (and configured autoplay/kiosk Chromium switches) on Electron
  * before `app.whenReady()`.
  *
- * - Always calls `app.disableDomainBlockingFor3DAPIs()`.
- * - On Linux, enables Vulkan (`enable-features=Vulkan`) and Wayland/X11 auto detection (`ozone-platform-hint=auto`).
- * - When `desktopConfig.webgpuUnsafe` or `BROUGHT_UNSAFE_WEBGPU=1` is set, appends
- *   `enable-unsafe-webgpu` and `ignore-gpu-blocklist`.
- * - When `BROUGHT_SWIFTSHADER=1` is set (headless CI), appends `enable-unsafe-swiftshader`.
- * - When `desktopConfig.autoplayPolicy === 'no-user-gesture-required'`, appends
- *   `autoplay-policy=no-user-gesture-required`.
- * - Appends any custom `desktopConfig.chromiumSwitches` (`--flag` or `--key=value`).
+ * VSync stays enabled by default (never appends `--disable-gpu-vsync` or
+ * `--disable-frame-rate-limit`).
  */
 export function configureWebGpuForElectron(
   app: Pick<App, 'disableDomainBlockingFor3DAPIs' | 'commandLine'>,
@@ -381,14 +433,22 @@ export function configureWebGpuForElectron(
 /**
  * Normalizes a partial {@link BroughtGameConfig} by merging Brought's canonical
  * WebGPU-first renderer and borderless-fullscreen desktop defaults.
+ *
+ * Produces the exact same {@link ResolvedBroughtGameConfig} shape and normalized
+ * semantics as `defineGameConfig` in `brought/core` (filtering `'canvas'`,
+ * deduplicating `preference`, normalizing `scheme`, syncing `webgpuRequiredOnDesktop`,
+ * and populating `web`).
  */
 export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): ResolvedBroughtGameConfig {
   const id = gameConfig.id?.trim() || 'brought-game';
   const name = gameConfig.name?.trim() || id;
-  const webgpuRequiredOnDesktop =
-    gameConfig.renderer?.webgpuRequiredOnDesktop ??
-    gameConfig.desktop?.webgpuRequiredOnDesktop ??
-    DEFAULT_BROUGHT_RENDERER_CONFIG.webgpuRequiredOnDesktop;
+  const targetFps = gameConfig.targetFps ?? 60;
+  if (!Number.isSafeInteger(targetFps) || targetFps <= 0) {
+    throw new RangeError(
+      `BroughtGameConfig.targetFps must be a positive whole number, received ${String(targetFps)}.`,
+    );
+  }
+
   const requireWebGpu =
     gameConfig.renderer?.requireWebGpu ?? DEFAULT_BROUGHT_RENDERER_CONFIG.requireWebGpu;
   const filteredPreference: readonly BroughtRendererBackend[] = requireWebGpu
@@ -403,23 +463,38 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
     filteredPreference.length > 0
       ? filteredPreference
       : [...DEFAULT_BROUGHT_RENDERER_CONFIG.preference];
+
+  const webgpuRequiredOnDesktop =
+    gameConfig.renderer?.webgpuRequiredOnDesktop ??
+    gameConfig.desktop?.webgpuRequiredOnDesktop ??
+    DEFAULT_BROUGHT_RENDERER_CONFIG.webgpuRequiredOnDesktop;
+
   const renderer: ResolvedBroughtGameConfig['renderer'] = {
-    ...DEFAULT_BROUGHT_RENDERER_CONFIG,
-    ...gameConfig.renderer,
-    requireWebGpu,
-    webgpuRequiredOnDesktop,
     preference,
+    webgpuRequiredOnDesktop,
+    requireWebGpu,
+    antialias: gameConfig.renderer?.antialias ?? DEFAULT_BROUGHT_RENDERER_CONFIG.antialias,
+    autoDensity: gameConfig.renderer?.autoDensity ?? DEFAULT_BROUGHT_RENDERER_CONFIG.autoDensity,
+    backgroundColor:
+      gameConfig.renderer?.backgroundColor ?? DEFAULT_BROUGHT_RENDERER_CONFIG.backgroundColor,
+    powerPreference:
+      gameConfig.renderer?.powerPreference ?? DEFAULT_BROUGHT_RENDERER_CONFIG.powerPreference,
+    ...(gameConfig.renderer?.resolution !== undefined
+      ? { resolution: gameConfig.renderer.resolution }
+      : {}),
   };
+
   const title = gameConfig.desktop?.title ?? name;
   const appId =
     gameConfig.desktop?.appId ?? `com.brought.${id.replace(/[^a-zA-Z0-9.-]/g, '-')}`;
+
   const desktop: ResolvedBroughtGameConfig['desktop'] = {
     ...DEFAULT_BROUGHT_DESKTOP_CONFIG,
     ...gameConfig.desktop,
-    webgpuRequiredOnDesktop,
     title,
     appId,
     scheme: normalizeScheme(gameConfig.desktop?.scheme ?? DEFAULT_BROUGHT_DESKTOP_CONFIG.scheme),
+    webgpuRequiredOnDesktop,
     chromiumSwitches: [
       ...(gameConfig.desktop?.chromiumSwitches ??
         DEFAULT_BROUGHT_DESKTOP_CONFIG.chromiumSwitches),
@@ -431,13 +506,12 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
   };
 
   return {
-    ...gameConfig,
     id,
     name,
     title,
     appId,
     version: gameConfig.version ?? '0.1.0',
-    targetFps: gameConfig.targetFps ?? 60,
+    targetFps,
     renderer,
     desktop,
     web: {
@@ -583,22 +657,35 @@ function createDisabledTuioStatus(): TuioBridgeStatus {
  *
  * Defaults & capabilities:
  * - WebGPU & configured Chromium/autoplay switches always enabled before `app.whenReady()`
- *   via {@link configureWebGpuForElectron}.
+ *   via {@link configureWebGpuForElectron} (VSync stays on by default).
  * - Privileged secure `${scheme}://` protocol registered via {@link registerBroughtScheme}
  *   (supports single-game `distWebDir` OR multi-game `protocolResolver`).
- * - Borderless fullscreen by default (`windowMode: 'borderless'`) with reliable `F11`
- *   toggle to/from a centered resizable `1280x720` framed window, plus optional kiosk mode,
- *   multi-display targeting (`resolveTargetDisplay`), cursor hiding, and built-in TUIO 1.1 UDP/WS bridge.
- * - Strict Electron 45 security (`contextIsolation: true`, `nodeIntegration: false`,
- *   `sandbox: true`, `webSecurity: true`, restricted navigation & denied popups).
- * - Lifecycle hooks (`onBeforeReady`, `onReady`, `onWillQuit`) for custom host shells like SensorHub.
+ * - Production crash & GPU-loss handling (`uncaughtException`, `unhandledRejection`,
+ *   `render-process-gone`, `child-process-gone`, `did-fail-load`, optional `crashReporter`)
+ *   with rotating NDJSON logs under `userData/logs/crash.log`.
+ * - Sandboxed atomic `userData` storage IPC (`window.broughtDesktop.storage`),
+ *   persisted window state with multi-monitor clamping, single-instance lock,
+ *   Windows AppUserModelId, minimal production macOS menu, focus/powerMonitor push
+ *   events, allowlisted `openExternal`, configurable `backgroundThrottling` &
+ *   `allowedPermissions`, dev-only `F12` DevTools toggle, multi-display targeting,
+ *   cursor visibility, TUIO 1.1 UDP/WS bridge, and generic hub IPC.
  */
 export function createBroughtDesktopApp(
   gameConfig: BroughtGameConfig,
   opts: CreateBroughtDesktopAppOptions = {},
 ): BroughtDesktopAppHandle {
   const electron = loadElectronModule();
-  const { app, BrowserWindow: ElectronBrowserWindow, ipcMain, screen, session } = electron;
+  const {
+    app,
+    BrowserWindow: ElectronBrowserWindow,
+    crashReporter,
+    ipcMain,
+    Menu,
+    powerMonitor,
+    screen,
+    session,
+    shell,
+  } = electron;
 
   const config = resolveBroughtGameConfig(gameConfig);
   const { desktop } = config;
@@ -606,8 +693,25 @@ export function createBroughtDesktopApp(
   const platform = opts.platform ?? process.platform;
   const devUrl = opts.devUrl ?? process.env.BROUGHT_DEV_URL;
   const smokeMs = parseSmokeDelayMs();
+  const envDevTools = process.env.BROUGHT_DEVTOOLS === '1';
+  const isDevMode = Boolean(devUrl) || desktop.devTools || envDevTools;
 
-  // 1. Always enable WebGPU, autoplay/custom switches & register secure scheme BEFORE app.whenReady().
+  // 1. Optional crash reporter & Windows taskbar AppUserModelId before ready.
+  if (opts.crashReporter && crashReporter && typeof crashReporter.start === 'function') {
+    crashReporter.start({
+      productName: opts.crashReporter.productName ?? desktop.title,
+      companyName: opts.crashReporter.companyName ?? desktop.appId,
+      submitURL: opts.crashReporter.submitURL ?? '',
+      uploadToServer: opts.crashReporter.uploadToServer ?? Boolean(opts.crashReporter.submitURL),
+      ...(opts.crashReporter.extra ? { extra: { ...opts.crashReporter.extra } } : {}),
+    });
+  }
+
+  if (platform === 'win32' && typeof app.setAppUserModelId === 'function') {
+    app.setAppUserModelId(desktop.appId);
+  }
+
+  // 2. Always enable WebGPU, autoplay/custom switches & register secure scheme BEFORE app.whenReady().
   const webgpu = configureWebGpuForElectron(app, desktop, platform);
   registerBroughtScheme(scheme, electron.protocol);
 
@@ -617,6 +721,10 @@ export function createBroughtDesktopApp(
   let currentMode: BroughtWindowMode = desktop.windowMode;
   let cursorVisible = !desktop.hideCursor;
   let cursorCssKey: string | null = null;
+  let crashLogger: CrashLogger | null = null;
+  let storageManager: UserDataStorageManager | null = null;
+  let activeSmokeErrors: string[] | null = null;
+  let windowStateSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   const preferredFullscreenMode: BroughtWindowMode =
     desktop.windowMode === 'fullscreen' ? 'fullscreen' : 'borderless';
@@ -624,6 +732,155 @@ export function createBroughtDesktopApp(
     width: desktop.width,
     height: desktop.height,
   };
+
+  const getUserDataDir = (): string => {
+    try {
+      return app.getPath('userData');
+    } catch {
+      return path.resolve(opts.projectDir ?? process.cwd(), '.brought-userdata');
+    }
+  };
+
+  const getCrashLogger = (): CrashLogger => {
+    if (crashLogger === null) {
+      crashLogger = createCrashLogger(path.join(getUserDataDir(), 'logs'), {
+        maxBytes: opts.maxCrashLogBytes,
+        maxFiles: opts.maxCrashLogFiles,
+      });
+    }
+    return crashLogger;
+  };
+
+  const getStorageManager = (): UserDataStorageManager => {
+    if (storageManager === null) {
+      storageManager = createUserDataStorageManager(path.join(getUserDataDir(), 'storage'), {
+        openDir: async (dirPath) => {
+          const result = await shell.openPath(dirPath);
+          return result === '';
+        },
+      });
+    }
+    return storageManager;
+  };
+
+  const getWindowStatePath = (): string => path.join(getUserDataDir(), 'window-state.json');
+
+  const persistWindowStateNow = (): void => {
+    if (!desktop.persistWindowState || smokeMs !== null || desktop.kiosk) {
+      return;
+    }
+    if (windowStateSaveTimer !== null) {
+      clearTimeout(windowStateSaveTimer);
+      windowStateSaveTimer = null;
+    }
+    const bounds: BroughtWindowBounds = {
+      x: windowedBounds.x ?? 0,
+      y: windowedBounds.y ?? 0,
+      width: windowedBounds.width,
+      height: windowedBounds.height,
+    };
+    savePersistedWindowState(getWindowStatePath(), {
+      mode: currentMode,
+      bounds,
+    });
+  };
+
+  const schedulePersistWindowState = (): void => {
+    if (!desktop.persistWindowState || smokeMs !== null || desktop.kiosk) {
+      return;
+    }
+    if (windowStateSaveTimer !== null) {
+      clearTimeout(windowStateSaveTimer);
+    }
+    windowStateSaveTimer = setTimeout(() => {
+      windowStateSaveTimer = null;
+      persistWindowStateNow();
+    }, 250);
+  };
+
+  const recordCrash = (entry: CrashLogEntry, smokeLabel?: string): void => {
+    getCrashLogger().log(entry);
+    try {
+      opts.onCrash?.(entry);
+    } catch {
+      // Never let user crash hook throw recursively.
+    }
+    if (activeSmokeErrors !== null && smokeLabel !== undefined) {
+      activeSmokeErrors.push(smokeLabel);
+    }
+  };
+
+  // 3. Wire production process-level crash & GPU-loss handlers ALWAYS (not only in smoke mode).
+  const onUncaughtException = (err: Error): void => {
+    const formatted = formatCrashError(err);
+    recordCrash(
+      { kind: 'uncaughtException', ...formatted },
+      `uncaughtException: ${formatted.message}`,
+    );
+  };
+  const onUnhandledRejection = (reason: unknown): void => {
+    const formatted = formatCrashError(reason);
+    recordCrash(
+      { kind: 'unhandledRejection', ...formatted },
+      `unhandledRejection: ${formatted.message}`,
+    );
+  };
+  process.on('uncaughtException', onUncaughtException);
+  process.on('unhandledRejection', onUnhandledRejection);
+
+  app.on('child-process-gone', (_event, details) => {
+    const message = `${details.type} process gone: ${details.reason} (exitCode=${details.exitCode})`;
+    recordCrash(
+      {
+        kind: 'child-process-gone',
+        message,
+        details: {
+          type: details.type,
+          reason: details.reason,
+          exitCode: details.exitCode,
+          serviceName: details.serviceName ?? null,
+          name: details.name ?? null,
+        },
+      },
+      details.reason !== 'clean-exit' ? `child-process-gone: ${message}` : undefined,
+    );
+  });
+
+  // 4. Single-instance lock (guarded by desktop.singleInstance; skipped in smoke mode).
+  if (desktop.singleInstance && smokeMs === null && typeof app.requestSingleInstanceLock === 'function') {
+    const hasLock = app.requestSingleInstanceLock();
+    if (!hasLock) {
+      app.quit();
+      return {
+        config,
+        scheme,
+        webgpu,
+        ready: new Promise<BrowserWindow>(() => {
+          // Secondary instance exits immediately.
+        }),
+        getWindow: () => null,
+        getWindowMode: () => currentMode,
+        setWindowMode: () => currentMode,
+        toggleWindowMode: () => currentMode,
+        setCursorVisible: async () => cursorVisible,
+        getDisplays: () => [],
+        moveToDisplay: async () => null,
+        getTuioReceiver: () => null,
+        getTuioWebSocketRelay: () => null,
+        sendHubMessage: () => {},
+      };
+    }
+
+    app.on('second-instance', () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) {
+          mainWindow.restore();
+        }
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+  }
 
   const sendHubMessage = (channel: string, payload?: unknown): void => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -650,6 +907,12 @@ export function createBroughtDesktopApp(
   const notifyWindowMode = (win: BrowserWindow, mode: BroughtWindowMode): void => {
     if (!win.isDestroyed()) {
       win.webContents.send(BROUGHT_IPC_CHANNELS.windowModeChanged, mode);
+    }
+  };
+
+  const notifyFocusChange = (win: BrowserWindow, focused: boolean): void => {
+    if (!win.isDestroyed()) {
+      win.webContents.send(BROUGHT_IPC_CHANNELS.focusChanged, focused);
     }
   };
 
@@ -715,12 +978,22 @@ export function createBroughtDesktopApp(
       }
       win.setResizable(desktop.resizable);
       if (windowedBounds.x !== undefined && windowedBounds.y !== undefined) {
-        win.setBounds({
-          x: windowedBounds.x,
-          y: windowedBounds.y,
-          width: windowedBounds.width,
-          height: windowedBounds.height,
-        });
+        const clamped = clampWindowBoundsToDisplays(
+          {
+            x: windowedBounds.x,
+            y: windowedBounds.y,
+            width: windowedBounds.width,
+            height: windowedBounds.height,
+          },
+          listBroughtDisplays(screen),
+          {
+            minWidth: desktop.minWidth,
+            minHeight: desktop.minHeight,
+            fallbackDisplay: resolveTargetDisplay(screen, desktop.display),
+          },
+        );
+        windowedBounds = clamped;
+        win.setBounds(clamped);
       } else {
         win.setSize(windowedBounds.width, windowedBounds.height);
         win.center();
@@ -729,6 +1002,7 @@ export function createBroughtDesktopApp(
     }
 
     notifyWindowMode(win, currentMode);
+    schedulePersistWindowState();
     return currentMode;
   };
 
@@ -809,6 +1083,7 @@ export function createBroughtDesktopApp(
       win.setFullScreen(true);
     }
 
+    schedulePersistWindowState();
     return info;
   };
 
@@ -825,6 +1100,14 @@ export function createBroughtDesktopApp(
     };
   };
 
+  const isHubChannelAllowed = (channel: string): boolean => {
+    const allowed = desktop.hub?.allowedChannels;
+    if (!allowed || allowed.length === 0) {
+      return true;
+    }
+    return allowed.includes(channel);
+  };
+
   const registerIpcHandlers = (): void => {
     const ensureSender = (sender: Electron.WebContents): BrowserWindow => {
       if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents !== sender) {
@@ -838,9 +1121,15 @@ export function createBroughtDesktopApp(
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.toggleWindowMode);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.isFocused);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.quit);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.openExternal);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.setCursorVisible);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.getDisplays);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.moveToDisplay);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageRead);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageWrite);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageRemove);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageList);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageRevealDir);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.tuioGetStatus);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.hubInvoke);
     ipcMain.removeAllListeners(BROUGHT_IPC_CHANNELS.hubSend);
@@ -873,6 +1162,13 @@ export function createBroughtDesktopApp(
       app.quit();
     });
 
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.openExternal, async (event, url: unknown) => {
+      ensureSender(event.sender);
+      return openExternalIfAllowed(url, async (validatedUrl) => {
+        await shell.openExternal(validatedUrl);
+      });
+    });
+
     ipcMain.handle(BROUGHT_IPC_CHANNELS.setCursorVisible, (event, visible: unknown) => {
       const win = ensureSender(event.sender);
       return applyCursorVisibility(win, Boolean(visible));
@@ -891,6 +1187,46 @@ export function createBroughtDesktopApp(
       return moveWindowToDisplay(win, selector);
     });
 
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.storageRead, async (event, key: unknown) => {
+      ensureSender(event.sender);
+      if (typeof key !== 'string') {
+        throw new Error('Storage key must be a string.');
+      }
+      return getStorageManager().read(key);
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.storageWrite, async (event, key: unknown, data: unknown) => {
+      ensureSender(event.sender);
+      if (typeof key !== 'string') {
+        throw new Error('Storage key must be a string.');
+      }
+      if (typeof data !== 'string') {
+        throw new Error('Storage write payload must be a string.');
+      }
+      await getStorageManager().write(key, data);
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.storageRemove, async (event, key: unknown) => {
+      ensureSender(event.sender);
+      if (typeof key !== 'string') {
+        throw new Error('Storage key must be a string.');
+      }
+      await getStorageManager().remove(key);
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.storageList, async (event, prefix: unknown) => {
+      ensureSender(event.sender);
+      if (prefix !== undefined && typeof prefix !== 'string') {
+        throw new Error('Storage list prefix must be a string.');
+      }
+      return getStorageManager().list(prefix);
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.storageRevealDir, async (event) => {
+      ensureSender(event.sender);
+      return getStorageManager().revealDir();
+    });
+
     ipcMain.handle(BROUGHT_IPC_CHANNELS.tuioGetStatus, (event) => {
       ensureSender(event.sender);
       return getTuioStatus();
@@ -902,6 +1238,9 @@ export function createBroughtDesktopApp(
         ensureSender(event.sender);
         if (typeof channel !== 'string' || channel.length === 0) {
           throw new Error('Invalid hub channel.');
+        }
+        if (!isHubChannelAllowed(channel)) {
+          throw new Error(`Hub channel "${channel}" is not allowlisted.`);
         }
         if (!opts.onHubInvoke) {
           throw new Error(`No hub handler registered for channel "${channel}".`);
@@ -915,6 +1254,9 @@ export function createBroughtDesktopApp(
         return;
       }
       if (typeof channel !== 'string' || channel.length === 0) {
+        return;
+      }
+      if (!isHubChannelAllowed(channel)) {
         return;
       }
       opts.onHubMessage?.(channel, payload, lifecycleContext);
@@ -956,11 +1298,31 @@ export function createBroughtDesktopApp(
     await Promise.all([receiver?.stop(), relay?.stop()]);
   };
 
+  const powerMonitorCleanup: Array<() => void> = [];
+
+  const attachPowerMonitorListeners = (): void => {
+    if (!powerMonitor || powerMonitorCleanup.length > 0) {
+      return;
+    }
+    for (const eventName of POWER_EVENTS) {
+      const handler = (): void => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send(BROUGHT_IPC_CHANNELS.powerEvent, eventName);
+        }
+      };
+      powerMonitor.on(eventName as 'suspend', handler);
+      powerMonitorCleanup.push(() => {
+        powerMonitor.removeListener(eventName as 'suspend', handler);
+      });
+    }
+  };
+
   const attachSmokeHarness = (win: BrowserWindow, delayMs: number): void => {
     const errors: string[] = [];
+    activeSmokeErrors = errors;
     let finished = false;
 
-    const finishSmoke = (report: SmokeReport): void => {
+    const finishSmoke = (report: BroughtSmokeReport): void => {
       if (finished) {
         return;
       }
@@ -969,26 +1331,10 @@ export function createBroughtDesktopApp(
       app.exit(report.ok ? 0 : 1);
     };
 
-    const failOnUncaught = (label: string, err: unknown): void => {
-      const message = err instanceof Error ? err.message : String(err);
-      errors.push(`${label}: ${message}`);
-    };
-
-    process.on('uncaughtException', (err) => failOnUncaught('uncaughtException', err));
-    process.on('unhandledRejection', (reason) => failOnUncaught('unhandledRejection', reason));
-
     win.webContents.on('console-message', (details) => {
       if (details.level === 'error') {
         errors.push(`console.error (${details.sourceId}:${details.lineNumber}): ${details.message}`);
       }
-    });
-
-    win.webContents.on('render-process-gone', (_event, details) => {
-      errors.push(`render-process-gone: ${details.reason} (exitCode=${details.exitCode})`);
-    });
-
-    win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
-      errors.push(`did-fail-load (${errorCode}): ${errorDescription} [${validatedURL}]`);
     });
 
     const safetyTimeout = setTimeout(() => {
@@ -1054,9 +1400,11 @@ export function createBroughtDesktopApp(
               };
             })()`,
             true,
-          )) as Omit<SmokeReport, 'ok' | 'versions' | 'errors'>;
+          )) as BroughtSmokeProbe;
 
-          const ok = errors.length === 0 && probe.hasBroughtDesktop && probe.hasNavigatorGpu;
+          const ok = evaluateBroughtSmokeReport(probe, errors, {
+            webgpuRequiredOnDesktop: desktop.webgpuRequiredOnDesktop,
+          });
           finishSmoke({
             ok,
             ...probe,
@@ -1068,7 +1416,9 @@ export function createBroughtDesktopApp(
             errors,
           });
         } catch (err) {
-          errors.push(`smoke evaluation failed: ${err instanceof Error ? err.message : String(err)}`);
+          errors.push(
+            `smoke evaluation failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
           finishSmoke({
             ok: false,
             url: win.isDestroyed() ? '' : win.webContents.getURL(),
@@ -1093,6 +1443,8 @@ export function createBroughtDesktopApp(
   };
 
   let protocolMounted = false;
+  let macMenuConfigured = false;
+  let restoredPersistedState = false;
 
   const createMainWindow = async (): Promise<BrowserWindow> => {
     const projectDir = path.resolve(
@@ -1110,7 +1462,14 @@ export function createBroughtDesktopApp(
       protocolMounted = true;
     }
 
-    const allowedPermissions = new Set(['fullscreen', 'pointerLock']);
+    if (platform === 'darwin' && !macMenuConfigured && Menu) {
+      Menu.setApplicationMenu(
+        Menu.buildFromTemplate(buildMacOsProductionMenuTemplate(desktop.title)),
+      );
+      macMenuConfigured = true;
+    }
+
+    const allowedPermissions = new Set(desktop.allowedPermissions);
     session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
       callback(allowedPermissions.has(permission));
     });
@@ -1118,29 +1477,49 @@ export function createBroughtDesktopApp(
       return allowedPermissions.has(permission);
     });
 
+    const displays = listBroughtDisplays(screen);
     const targetDisplay = resolveTargetDisplay(screen, desktop.display);
+
+    if (!restoredPersistedState && desktop.persistWindowState && smokeMs === null && !desktop.kiosk) {
+      restoredPersistedState = true;
+      const saved = loadPersistedWindowState(getWindowStatePath());
+      if (saved !== null) {
+        const clamped = clampWindowBoundsToDisplays(saved.bounds, displays, {
+          minWidth: desktop.minWidth,
+          minHeight: desktop.minHeight,
+          fallbackDisplay: targetDisplay,
+        });
+        windowedBounds = clamped;
+        currentMode = saved.mode;
+      }
+    }
+
     const startKiosk = desktop.kiosk === true;
-    const startBorderless = !startKiosk && desktop.windowMode === 'borderless';
-    const startFullscreen = !startKiosk && desktop.windowMode === 'fullscreen';
+    const startBorderless = !startKiosk && currentMode === 'borderless';
+    const startFullscreen = !startKiosk && currentMode === 'fullscreen';
     const iconPath = desktop.icon ? path.resolve(projectDir, desktop.icon) : undefined;
 
+    const initialWidth = windowedBounds.width;
+    const initialHeight = windowedBounds.height;
     const initialX =
       startKiosk || startBorderless || startFullscreen
         ? targetDisplay.bounds.x
-        : targetDisplay.workArea.x +
-          Math.max(0, Math.floor((targetDisplay.workArea.width - desktop.width) / 2));
+        : windowedBounds.x ??
+          targetDisplay.workArea.x +
+            Math.max(0, Math.floor((targetDisplay.workArea.width - initialWidth) / 2));
     const initialY =
       startKiosk || startBorderless || startFullscreen
         ? targetDisplay.bounds.y
-        : targetDisplay.workArea.y +
-          Math.max(0, Math.floor((targetDisplay.workArea.height - desktop.height) / 2));
+        : windowedBounds.y ??
+          targetDisplay.workArea.y +
+            Math.max(0, Math.floor((targetDisplay.workArea.height - initialHeight) / 2));
 
     const win = new ElectronBrowserWindow({
       title: desktop.title,
       x: initialX,
       y: initialY,
-      width: desktop.width,
-      height: desktop.height,
+      width: initialWidth,
+      height: initialHeight,
       minWidth: desktop.minWidth,
       minHeight: desktop.minHeight,
       resizable: desktop.resizable,
@@ -1166,6 +1545,7 @@ export function createBroughtDesktopApp(
         webSecurity: true,
         allowRunningInsecureContent: false,
         spellcheck: false,
+        backgroundThrottling: desktop.backgroundThrottling,
       },
     });
 
@@ -1187,23 +1567,81 @@ export function createBroughtDesktopApp(
           width: bounds.width,
           height: bounds.height,
         };
+        schedulePersistWindowState();
       }
     };
     win.on('resize', captureWindowedBounds);
     win.on('move', captureWindowedBounds);
+    win.on('close', () => {
+      persistWindowStateNow();
+    });
+
+    win.on('focus', () => notifyFocusChange(win, true));
+    win.on('blur', () => notifyFocusChange(win, false));
 
     win.on('enter-full-screen', () => {
       if (currentMode === 'windowed') {
         currentMode = preferredFullscreenMode;
         notifyWindowMode(win, currentMode);
+        schedulePersistWindowState();
       }
     });
     win.on('leave-full-screen', () => {
       if (currentMode !== 'windowed' && !(platform === 'darwin' && win.isSimpleFullScreen())) {
         currentMode = 'windowed';
         notifyWindowMode(win, currentMode);
+        schedulePersistWindowState();
       }
     });
+
+    // Always-on production crash & load-failure handlers on the renderer process.
+    win.webContents.on('render-process-gone', (_event, details) => {
+      const msg = `render-process-gone: ${details.reason} (exitCode=${details.exitCode})`;
+      recordCrash(
+        {
+          kind: 'render-process-gone',
+          message: msg,
+          details: {
+            reason: details.reason,
+            exitCode: details.exitCode,
+          },
+        },
+        msg,
+      );
+      if (smokeMs === null && details.reason !== 'clean-exit' && !win.isDestroyed()) {
+        // Release exclusive/kiosk lock so players are never stranded on a frozen fullscreen shell.
+        if (win.isKiosk()) {
+          win.setKiosk(false);
+        }
+        if (platform === 'darwin' && win.isSimpleFullScreen()) {
+          win.setSimpleFullScreen(false);
+        }
+        if (win.isFullScreen()) {
+          win.setFullScreen(false);
+        }
+      }
+    });
+
+    win.webContents.on(
+      'did-fail-load',
+      (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+        const msg = `did-fail-load (${errorCode}): ${errorDescription} [${validatedURL}]`;
+        // Ignore Chromium ERR_ABORTED (-3) in production crash logs (normal interrupted navigation),
+        // but always report load failures to the smoke harness if active.
+        if (errorCode !== -3) {
+          recordCrash(
+            {
+              kind: 'did-fail-load',
+              message: msg,
+              details: { errorCode, errorDescription, validatedURL, isMainFrame },
+            },
+            msg,
+          );
+        } else if (activeSmokeErrors !== null) {
+          activeSmokeErrors.push(msg);
+        }
+      },
+    );
 
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('will-navigate', (event, targetUrl) => {
@@ -1227,13 +1665,27 @@ export function createBroughtDesktopApp(
       if (matchesToggleShortcut(input, desktop.toggleFullscreenKey)) {
         event.preventDefault();
         toggleWindowMode();
+        return;
+      }
+      if (
+        isDevMode &&
+        input.type === 'keyDown' &&
+        !input.isAutoRepeat &&
+        input.key.toLowerCase() === 'f12'
+      ) {
+        event.preventDefault();
+        if (win.webContents.isDevToolsOpened()) {
+          win.webContents.closeDevTools();
+        } else {
+          win.webContents.openDevTools({ mode: 'detach' });
+        }
       }
     });
 
     win.once('ready-to-show', () => {
       if (!win.isDestroyed()) {
         win.show();
-        if (desktop.devTools && smokeMs === null) {
+        if ((desktop.devTools || envDevTools) && smokeMs === null) {
           win.webContents.openDevTools({ mode: 'detach' });
         }
       }
@@ -1263,11 +1715,18 @@ export function createBroughtDesktopApp(
   });
 
   app.on('will-quit', () => {
+    persistWindowStateNow();
+    for (const cleanup of powerMonitorCleanup.splice(0)) {
+      cleanup();
+    }
+    process.off('uncaughtException', onUncaughtException);
+    process.off('unhandledRejection', onUnhandledRejection);
     void stopTuioServices();
     void opts.onWillQuit?.(lifecycleContext);
   });
 
   const ready = app.whenReady().then(async () => {
+    attachPowerMonitorListeners();
     await startTuioServices();
     app.on('activate', () => {
       if (ElectronBrowserWindow.getAllWindows().length === 0) {

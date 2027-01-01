@@ -56,6 +56,21 @@ describe('resolveSchemeFilePath', () => {
     );
   });
 
+  it('normalizes /./ segments cleanly while still blocking traversal', () => {
+    const rootDir = makeTempDir('brought-proto-');
+
+    expect(resolveSchemeFilePath(rootDir, 'brought://app/./assets/hero.png')).toBe(
+      path.resolve(rootDir, 'assets', 'hero.png'),
+    );
+    expect(resolveSchemeFilePath(rootDir, 'brought://app/sub/./nested/./file.js')).toBe(
+      path.resolve(rootDir, 'sub', 'nested', 'file.js'),
+    );
+    expect(resolveSchemeFilePath(rootDir, 'brought://app/./')).toBe(
+      path.resolve(rootDir, 'index.html'),
+    );
+    expect(resolveSchemeFilePath(rootDir, 'brought://app/./../secret.txt')).toBeNull();
+  });
+
   it('blocks path traversal, encoded traversal, null bytes, backslashes, and drive escapes', () => {
     const rootDir = makeTempDir('brought-proto-');
 
@@ -69,7 +84,7 @@ describe('resolveSchemeFilePath', () => {
       'brought://app/..\\..\\Windows\\win.ini',
       'brought://app/%5c..%5csecret.txt',
       'brought://app/C:/Windows/win.ini',
-      'brought://app/./secret.txt',
+      'brought://app/./../secret.txt',
       'not-a-valid-url',
       '',
     ];
