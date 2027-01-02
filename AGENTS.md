@@ -47,8 +47,9 @@ Every game built on Brought follows a strict **2-layer deterministic core**:
 
 Rules inside `src/sim/`:
 - **100% Headless `src/sim/`**:
-  - NEVER import `brought/render`, `brought/render3d`, `brought/audio`, `brought/steam`, `brought/electron`, `brought/logging`, `brought/save`, `pixi.js`, `@pixi/3d`, `@pixi/sound`, `@typeonce/ritmo-render`, `@typeonce/ritmo-pixi`, DOM globals (`window`, `document`, `navigator`), `AudioContext`, `fetch`, `localStorage`, or `indexedDB` inside `src/sim/`.
-  - `brought`, `brought/core`, `brought/physics2d`, and `brought/physics3d` are guaranteed 100% headless-safe and deterministic.
+  - NEVER import `brought/render`, `brought/render3d`, `brought/audio`, `brought/steam`, `brought/electron`, `brought/electron/tuio`, `brought/wall`, `brought/logging`, `brought/save`, `pixi.js`, `@pixi/3d`, `@pixi/sound`, `@typeonce/ritmo-render`, `@typeonce/ritmo-pixi`, DOM globals (`window`, `document`, `navigator`), `AudioContext`, `fetch`, `localStorage`, or `indexedDB` inside `src/sim/`.
+  - `brought`, `brought/core`, `brought/physics2d`, `brought/physics3d`, and opt-in `brought/wall/sim` are guaranteed 100% headless-safe and deterministic.
+  - **Isolated Opt-In Interactive-Wall / TUIO Subpaths**: `brought/wall/sim` (headless-safe), `brought/wall` (host/view-only OSC 1.0 / TUIO 1.1 / `WallInput`), and `brought/electron/tuio` (Node/Electron-only UDP receiver/sender & WS relay) are completely isolated with **0 B** shipped in Steam/Web games and zero coupling into `src/shared/types.ts`, `brought/electron`, or `preload.cjs`. Keep `brought/wall` out of `src/sim/` (verified via `brought scan` / `ritmo-devtools scan`; do NOT add `"brought/wall"` to `ritmo/keep-simulation-headless` `packages` because prefix matching would also block sim-safe `brought/wall/sim`).
 - **Deterministic Primitives Only**:
   - **Time**: fixed-step `Clock` (`createBroughtClock(hz)` / `createBroughtMultiClock` / `Clock.deadline` / `Clock.reached` / `Clock.elapsed`, plus `ActionBuffer` / `CoyoteWindow` / `TickTween`). NEVER use `Date.now()`, `performance.now()`, `setTimeout`, or float countdown timers (`timer -= dt`).
   - **Unified Math**: `@typeonce/ritmo-math` (`Vec2`, `Angle`, `Scalar`, `Box2`, `Segment2`, `Collide2`, `FlowField`) + Brought's `Ops`-safe 3D namespaces (`Vec3`, `Quat`, `Box3`, `Sphere`, `Ray3`, `Plane`) and `Ops.*`. NEVER call `Math.sin`/`cos`/`atan2`/`pow`/`hypot` or `a ** b`.
@@ -184,7 +185,7 @@ When editing Brought itself:
 - **Subpath Purity**:
   - `src/shared/types.ts`, `src/index.ts`, and `src/core/**` MUST have ZERO DOM, PixiJS, `@pixi/3d`, `@typeonce/ritmo-render`, `@pixi/sound`, `Date.now()`, or Electron runtime imports.
   - `src/render/**` MUST have **ZERO `@pixi/3d` or `@pixi/3d/extras` imports** (all 3D code belongs exclusively in `src/render3d/**`).
-  - `src/audio/procedural.ts`, `src/steam/**`, `src/logging/**`, and `src/save/**` MUST remain zero-`node:*` neutral ESM that imports cleanly in Node without DOM globals.
+  - `src/audio/procedural.ts`, `src/steam/**`, `src/logging/**`, `src/save/**`, and `src/wall/**` MUST remain zero-`node:*` neutral ESM that imports cleanly in Node without DOM globals. `src/wall/sim.ts`, `src/wall/types.ts`, and `src/electron/tuio.ts` MUST stay cleanly isolated (zero imports into `src/shared/types.ts`, `src/core/**`, `src/render/**`, `src/electron/{index,main,preload,channels}.ts`).
 - **`package.json` `exports`, Optional Peers & `sideEffects`**:
   - `sideEffects`: `["./dist/render3d/**", "./dist/audio/index.js", "./dist/electron/main.js", "./dist/electron/preload.cjs"]`. Keep `./render`, `./steam`, `./logging`, `./save`, `./audio/procedural`, and `./config.schema.json` side-effect-free.
   - Keep `@pixi/3d`, `@dimforge/rapier2d-compat`, `@dimforge/rapier3d-compat`, and `steamworks.js` as optional `peerDependencies`; keep `brought-electron-main` `deps.neverBundle: ['electron', 'steamworks.js']` in `tsdown.config.ts`.

@@ -93,6 +93,7 @@ describe('headless simulation purity scan & brought/core vs brought/save separat
         'src/core/index.ts',
         'src/physics2d/index.ts',
         'src/physics3d/index.ts',
+        'src/wall/sim.ts',
       ] as const;
 
       for (const entry of sourceEntries) {
@@ -115,6 +116,7 @@ describe('headless simulation purity scan & brought/core vs brought/save separat
         'dist/core/index.js',
         'dist/physics2d/index.js',
         'dist/physics3d/index.js',
+        'dist/wall/sim.js',
       ] as const;
 
       for (const entry of distEntries) {

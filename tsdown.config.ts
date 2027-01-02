@@ -16,6 +16,8 @@ export default defineConfig([
       'logging/index': 'src/logging/index.ts',
       'save/index': 'src/save/index.ts',
       'steam/index': 'src/steam/index.ts',
+      'wall/index': 'src/wall/index.ts',
+      'wall/sim': 'src/wall/sim.ts',
     },
     format: 'esm',
     platform: 'neutral',
@@ -32,6 +34,7 @@ export default defineConfig([
     name: 'brought-node',
     entry: {
       'electron/index': 'src/electron/index.ts',
+      'electron/tuio': 'src/electron/tuio.ts',
       'vite/index': 'src/vite/index.ts',
       'testing/index': 'src/testing/index.ts',
     },

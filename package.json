@@ -87,10 +87,25 @@
       "brought-dev": "./src/steam/index.ts",
       "import": "./dist/steam/index.js"
     },
+    "./wall": {
+      "types": "./dist/wall/index.d.ts",
+      "brought-dev": "./src/wall/index.ts",
+      "import": "./dist/wall/index.js"
+    },
+    "./wall/sim": {
+      "types": "./dist/wall/sim.d.ts",
+      "brought-dev": "./src/wall/sim.ts",
+      "import": "./dist/wall/sim.js"
+    },
     "./electron": {
       "types": "./dist/electron/index.d.ts",
       "brought-dev": "./src/electron/index.ts",
       "import": "./dist/electron/index.js"
+    },
+    "./electron/tuio": {
+      "types": "./dist/electron/tuio.d.ts",
+      "brought-dev": "./src/electron/tuio.ts",
+      "import": "./dist/electron/tuio.js"
     },
     "./electron/main": {
       "types": "./dist/electron/main.d.ts",
