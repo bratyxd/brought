@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import { FakeLiveOpsClock, createLiveOpsHub } from '../../src/liveops/index';
 import {
   BroughtDiagnosticBundleSchema,
   createBroughtLogger,
@@ -154,11 +153,12 @@ describe('brought/logging privacy redaction & Diagnostic Feedback Bundles', () =
         worldChecksum: 'deadbeef01234567',
         entityCount: 128,
       },
-      liveops: {
-        playerIdHash: 'fnv1a:9f86d081',
-        activeEvents: ['lunar-festival'],
-        configVersion: 'cfg-2027-03',
-        flags: { doubleXp: true },
+      steam: {
+        available: true,
+        appId: 480,
+        isSteamDeck: true,
+        cloudEnabled: true,
+        extra: { authToken: 'never-leak-steam-ticket' },
       },
       saves: {
         backend: 'desktop',
@@ -200,6 +200,7 @@ describe('brought/logging privacy redaction & Diagnostic Feedback Bundles', () =
     expect(serialized).not.toContain('user@example.org');
     expect(serialized).not.toContain('tester@mail.com');
     expect(serialized).not.toContain('do-not-leak');
+    expect(serialized).not.toContain('never-leak-steam-ticket');
     expect(serialized).toContain('<USER_HOME>/');
     expect(serialized).toContain('[REDACTED]');
 
@@ -209,7 +210,7 @@ describe('brought/logging privacy redaction & Diagnostic Feedback Bundles', () =
     expect(summary).toContain('Star Drifter (star-drifter) v1.2.3 @ 60Hz');
     expect(summary).toContain('backend=webgpu');
     expect(summary).toContain('checksum=deadbeef01234567');
-    expect(summary).toContain('events=[lunar-festival]');
+    expect(summary).toContain('Steam: available=true, appId=480, steamDeck=true, cloud=true');
     expect(summary).toContain('backupRecoveries=1');
     expect(summary).toContain('--- Player Note ---');
     expect(summary).toContain('--- Recent Logs (3) ---');
@@ -353,7 +354,7 @@ describe('brought/logging privacy redaction & Diagnostic Feedback Bundles', () =
     expect(rejectedScheme.ok).toBe(false);
   });
 
-  it('handles maxLogEntries > 500, camelCase secret redaction on unredacted loggers, space-containing Windows home paths, and LiveOpsHub summary fidelity', async () => {
+  it('handles maxLogEntries > 500, camelCase secret redaction on unredacted loggers, space-containing Windows home paths, and Steam diagnostics fidelity', async () => {
     const fixedNow = Date.UTC(2027, 3, 15, 12, 0, 0, 0);
 
     // 1. Windows & POSIX usernames containing spaces are fully masked without leaking surnames.
@@ -387,36 +388,6 @@ describe('brought/logging privacy redaction & Diagnostic Feedback Bundles', () =
       logger.info(`Tick checkpoint #${i}`, { step: i });
     }
 
-    // 3. Live LiveOpsHub.getDiagnosticSummary() plugs directly into exportDiagnosticBundle with zero lost metrics.
-    const clock = new FakeLiveOpsClock('2027-04-15T12:00:00.000Z');
-    const hub = createLiveOpsHub({
-      clock,
-      profile: { playerId: 'alice.private@studio.dev', displayName: 'Alice Private' },
-      economy: { currencies: [{ id: 'gold', name: 'Gold', initialBalance: 100 }] },
-      inventory: {
-        catalog: [{ id: 'potion', name: 'Potion', stackable: true, maxStack: 10 }],
-      },
-      events: {
-        events: [
-          {
-            id: 'spring-clash',
-            name: 'Spring Clash',
-            schedule: {
-              kind: 'fixed',
-              startAtMs: Date.parse('2027-04-01T00:00:00.000Z'),
-              endAtMs: Date.parse('2027-04-30T00:00:00.000Z'),
-            },
-          },
-        ],
-      },
-    });
-    hub.profile.addXp(250);
-    hub.economy.credit('gold', 50, { txId: 'tx-diag-1', reason: 'quest' });
-    hub.inventory.grant('potion', 2);
-
-    const liveSummary = hub.getDiagnosticSummary();
-    expect(liveSummary.redactedLedger).toHaveLength(1);
-
     const manySlots = Array.from({ length: 520 }, (_, idx) => ({
       slotId: `slot-${idx + 1}`,
       savedAt: '2027-04-15T12:00:00.000Z',
@@ -426,9 +397,13 @@ describe('brought/logging privacy redaction & Diagnostic Feedback Bundles', () =
       game: { id: 'big-log-game', name: 'Big Log Game', version: '1.0.0' },
       logger,
       maxLogEntries: 600,
-      liveops: liveSummary,
+      steam: {
+        available: false,
+        isSteamDeck: false,
+        cloudEnabled: false,
+      },
       saves: {
-        backend: 'memory',
+        backend: 'steam-cloud',
         slots: manySlots,
       },
       now: () => fixedNow,
@@ -438,6 +413,12 @@ describe('brought/logging privacy redaction & Diagnostic Feedback Bundles', () =
     expect(parsed.logs.entries).toHaveLength(600);
     expect(parsed.logs.formattedTail).toHaveLength(600);
     expect(parsed.saves?.slots).toHaveLength(520);
+    expect(parsed.saves?.backend).toBe('steam-cloud');
+    expect(parsed.steam).toEqual({
+      available: false,
+      isSteamDeck: false,
+      cloudEnabled: false,
+    });
 
     // Zero camelCase secret leaks in entries[0].data, entries[0].formatted, or formattedTail[0]!
     const serialized = JSON.stringify(parsed);
@@ -446,26 +427,8 @@ describe('brought/logging privacy redaction & Diagnostic Feedback Bundles', () =
     expect(serialized).not.toContain('sid_super_secret_003');
     expect(serialized).not.toContain('pw_super_secret_004');
     expect(serialized).not.toContain('ak_super_secret_005');
-    expect(serialized).not.toContain('alice.private@studio.dev');
-    expect(serialized).not.toContain('Alice Private');
     expect(parsed.logs.entries[0]!.formatted).toContain('[REDACTED]');
     expect(parsed.logs.formattedTail[0]!).toContain('[REDACTED]');
     expect(parsed.logs.entries[0]!.data?.safeMode).toBe('coop');
-
-    // LiveOps recentLedger and extra summary metrics are preserved verbatim!
-    expect(parsed.liveops?.activeEvents).toEqual(['spring-clash']);
-    expect(parsed.liveops?.recentLedger).toHaveLength(1);
-    expect(parsed.liveops?.recentLedger?.[0]).toMatchObject({
-      txId: 'tx-diag-1',
-      currencyId: 'gold',
-      amount: 50,
-    });
-    expect(parsed.liveops?.extra?.level).toBe(liveSummary.level);
-    expect(parsed.liveops?.extra?.currencyBalances).toEqual({ gold: 150 });
-    expect(parsed.liveops?.extra?.committedRunCount).toBe(0);
-    expect(parsed.liveops?.extra?.inventorySlotCount).toBe(1);
-    expect(parsed.liveops?.extra?.activeEventDetails).toHaveLength(1);
-
-    hub.dispose();
   });
 });

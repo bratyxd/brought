@@ -217,8 +217,40 @@ async function writeAndSyncFile(filePath: string, payload: string): Promise<void
 }
 
 /**
+ * Options for {@link resolveUserDataStorageRoot}.
+ */
+export interface ResolveUserDataStorageRootOptions {
+  /** Active Steam user ID (sanitized strictly to alphanumeric chars before scoping). */
+  readonly steamId?: string | null;
+  /** When `true` (default) and `steamId` is valid, scope saves under `userData/storage/<steamId>/`. */
+  readonly steamIdScopedStorage?: boolean;
+}
+
+/**
+ * Resolves the sandboxed `userData` storage directory, optionally scoped to
+ * `userData/storage/<steamId>/` on Steam multi-account PCs when `steamIdScopedStorage`
+ * is enabled and an active Steam ID is available.
+ */
+export function resolveUserDataStorageRoot(
+  userDataDir: string,
+  options: ResolveUserDataStorageRootOptions = {},
+): string {
+  const baseRoot = path.resolve(userDataDir, 'storage');
+  if (options.steamIdScopedStorage === false || typeof options.steamId !== 'string') {
+    return baseRoot;
+  }
+  const safeSteamId = options.steamId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 64);
+  if (safeSteamId.length === 0) {
+    return baseRoot;
+  }
+  const scopedRoot = path.resolve(baseRoot, safeSteamId);
+  return isWithinDir(baseRoot, scopedRoot) ? scopedRoot : baseRoot;
+}
+
+/**
  * Creates a sandboxed, atomic file storage manager rooted inside `rootDir`
- * (typically `path.join(app.getPath('userData'), 'storage')`).
+ * (typically `path.join(app.getPath('userData'), 'storage')`, or
+ * `userData/storage/<steamId>/` when Steam-ID scoping is active).
  *
  * Durability & safety guarantees:
  * - Strict key validation preventing path traversal, backslash/drive escapes, and symlink escapes.

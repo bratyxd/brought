@@ -5,8 +5,8 @@ import { createBroughtDesktopApp, loadBroughtGameConfig } from './index.js';
  * Standalone executable Electron main entry (`brought/electron/main`).
  *
  * Resolves the game's project directory from `BROUGHT_PROJECT_DIR` (dev mode)
- * or `app.getAppPath()` (packaged desktop app), loads `brought.config.json`,
- * and launches the WebGPU-first, borderless-fullscreen Brought desktop shell.
+ * or `app.getAppPath()` (packaged desktop/Steam app), loads `brought.config.json`,
+ * and launches the WebGPU-first, Steam-ready borderless-fullscreen Brought desktop shell.
  */
 const projectDir = process.env.BROUGHT_PROJECT_DIR || app.getAppPath();
 const gameConfig = loadBroughtGameConfig(projectDir);

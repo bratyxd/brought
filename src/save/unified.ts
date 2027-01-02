@@ -59,6 +59,8 @@ export type SaveWriteResult =
       readonly lane: SaveLane;
       readonly bytesWritten: number;
       readonly crc32?: string;
+      readonly compression?: SaveCompression;
+      readonly compressionFallback?: boolean;
       readonly savedAt: string;
     }
   | {
@@ -729,15 +731,29 @@ export function createUnifiedSaveSystem(
         };
       }
 
+      const requestedCompression = opts.compression ?? defaultCompression;
       try {
         const encoded = await encodeBsavContainer({
           payload: payloadBytes,
           payloadKind: 'json',
-          compression: opts.compression ?? defaultCompression,
+          compression: requestedCompression,
+          fallbackToNoneOnUnsupported: true,
           schemaVersion,
           savedAtMs,
           maxSaveBytes,
         });
+
+        if (encoded.compressionFallback) {
+          logger?.warn(
+            `SaveSystem falling back to uncompressed BSAV for '${safeKey}' because CompressionStream is unavailable for '${requestedCompression}'`,
+            {
+              key: safeKey,
+              lane: 'envelope',
+              requestedCompression,
+              effectiveCompression: encoded.compression,
+            },
+          );
+        }
 
         await store.writeBytesWithBackup(
           safeKey,
@@ -753,6 +769,8 @@ export function createUnifiedSaveSystem(
           lane: 'envelope',
           bytesWritten: encoded.bytes.byteLength,
           crc32: encoded.crc32Hex,
+          compression: encoded.compression,
+          ...(encoded.compressionFallback ? { compressionFallback: true } : {}),
           savedAt,
         };
       } catch (err) {
@@ -950,15 +968,29 @@ export function createUnifiedSaveSystem(
       const savedAt = new Date(savedAtMs).toISOString();
       const schemaVersion = opts.schemaVersion ?? 1;
 
+      const requestedCompression = opts.compression ?? defaultCompression;
       try {
         const encoded = await encodeBsavContainer({
           payload: chunkBytes,
           payloadKind: 'chunked',
-          compression: opts.compression ?? defaultCompression,
+          compression: requestedCompression,
+          fallbackToNoneOnUnsupported: true,
           schemaVersion,
           savedAtMs,
           maxSaveBytes,
         });
+
+        if (encoded.compressionFallback) {
+          logger?.warn(
+            `SaveSystem falling back to uncompressed BSAV for '${safeKey}' because CompressionStream is unavailable for '${requestedCompression}'`,
+            {
+              key: safeKey,
+              lane: 'chunked',
+              requestedCompression,
+              effectiveCompression: encoded.compression,
+            },
+          );
+        }
 
         await store.writeBytesWithBackup(
           safeKey,
@@ -974,6 +1006,8 @@ export function createUnifiedSaveSystem(
           lane: 'chunked',
           bytesWritten: encoded.bytes.byteLength,
           crc32: encoded.crc32Hex,
+          compression: encoded.compression,
+          ...(encoded.compressionFallback ? { compressionFallback: true } : {}),
           savedAt,
         };
       } catch (err) {

@@ -6,11 +6,11 @@ import type {
   BroughtDesktopStorageReadMeta,
   BroughtDisplayInfo,
   BroughtDisplaySelector,
-  BroughtHubMessage,
+  BroughtGamepadTextInputOptions,
   BroughtPowerEvent,
+  BroughtSteamCloudFileInfo,
+  BroughtSteamUserInfo,
   BroughtWindowMode,
-  TuioBridgeStatus,
-  TuioFrame,
 } from '../shared/types.js';
 import { BROUGHT_IPC_CHANNELS } from './channels.js';
 
@@ -191,45 +191,93 @@ const desktopBridge: BroughtDesktopBridge = Object.freeze({
       ) as Promise<boolean>;
     },
   }),
-  tuio: Object.freeze({
-    onFrame(listener: (frame: TuioFrame) => void): () => void {
-      if (typeof listener !== 'function') {
-        return () => {};
-      }
-      const handler = (_event: IpcRendererEvent, frame: TuioFrame): void => {
-        listener(frame);
-      };
-      ipcRenderer.on(BROUGHT_IPC_CHANNELS.tuioFrame, handler);
-      return () => {
-        ipcRenderer.removeListener(BROUGHT_IPC_CHANNELS.tuioFrame, handler);
-      };
+  steam: Object.freeze({
+    isAvailable(): Promise<boolean> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.steamIsAvailable) as Promise<boolean>;
     },
-    getStatus(): Promise<TuioBridgeStatus> {
-      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.tuioGetStatus) as Promise<TuioBridgeStatus>;
-    },
-  }),
-  hub: Object.freeze({
-    invoke<T = unknown>(channel: string, payload?: unknown): Promise<T> {
+    getUserInfo(): Promise<BroughtSteamUserInfo | null> {
       return ipcRenderer.invoke(
-        BROUGHT_IPC_CHANNELS.hubInvoke,
-        String(channel),
-        payload,
-      ) as Promise<T>;
+        BROUGHT_IPC_CHANNELS.steamGetUserInfo,
+      ) as Promise<BroughtSteamUserInfo | null>;
     },
-    send(channel: string, payload?: unknown): void {
-      ipcRenderer.send(BROUGHT_IPC_CHANNELS.hubSend, String(channel), payload);
+    isSteamDeck(): Promise<boolean> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.steamIsSteamDeck) as Promise<boolean>;
     },
-    onMessage(listener: (message: BroughtHubMessage) => void): () => void {
-      if (typeof listener !== 'function') {
-        return () => {};
-      }
-      const handler = (_event: IpcRendererEvent, message: BroughtHubMessage): void => {
-        listener(message);
-      };
-      ipcRenderer.on(BROUGHT_IPC_CHANNELS.hubMessage, handler);
-      return () => {
-        ipcRenderer.removeListener(BROUGHT_IPC_CHANNELS.hubMessage, handler);
-      };
+    unlockAchievement(name: string): Promise<boolean> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamUnlockAchievement,
+        String(name),
+      ) as Promise<boolean>;
+    },
+    clearAchievement(name: string): Promise<boolean> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamClearAchievement,
+        String(name),
+      ) as Promise<boolean>;
+    },
+    getAchievement(name: string): Promise<boolean> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamGetAchievement,
+        String(name),
+      ) as Promise<boolean>;
+    },
+    getStatInt(name: string): Promise<number | null> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamGetStatInt,
+        String(name),
+      ) as Promise<number | null>;
+    },
+    setStatInt(name: string, value: number): Promise<boolean> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamSetStatInt,
+        String(name),
+        Number(value),
+      ) as Promise<boolean>;
+    },
+    storeStats(): Promise<boolean> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.steamStoreStats) as Promise<boolean>;
+    },
+    setRichPresence(key: string, value: string | null): Promise<boolean> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamSetRichPresence,
+        String(key),
+        value === null ? null : String(value),
+      ) as Promise<boolean>;
+    },
+    cloudIsEnabled(): Promise<boolean> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.steamCloudIsEnabled) as Promise<boolean>;
+    },
+    cloudReadFile(name: string): Promise<string | null> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamCloudReadFile,
+        String(name),
+      ) as Promise<string | null>;
+    },
+    cloudWriteFile(name: string, data: string): Promise<boolean> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamCloudWriteFile,
+        String(name),
+        String(data),
+      ) as Promise<boolean>;
+    },
+    cloudDeleteFile(name: string): Promise<boolean> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamCloudDeleteFile,
+        String(name),
+      ) as Promise<boolean>;
+    },
+    cloudListFiles(): Promise<readonly BroughtSteamCloudFileInfo[]> {
+      return ipcRenderer.invoke(BROUGHT_IPC_CHANNELS.steamCloudListFiles) as Promise<
+        readonly BroughtSteamCloudFileInfo[]
+      >;
+    },
+    showGamepadTextInput(
+      options?: BroughtGamepadTextInputOptions,
+    ): Promise<string | null> {
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.steamShowGamepadTextInput,
+        options,
+      ) as Promise<string | null>;
     },
   }),
 });

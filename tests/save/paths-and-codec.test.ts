@@ -20,6 +20,8 @@ import {
   getBackupSaveKey,
   hashChunkId,
   isBackupOrTempKey,
+  isCompressionSupported,
+  isDecompressionSupported,
   sanitizeSaveKey,
 } from '../../src/save/index';
 
@@ -205,6 +207,97 @@ describe('brought/save path hardening, IEEE CRC32, compression, BSAV & chunks', 
     await expect(
       decodeBsavContainer(encoded.bytes, { maxSaveBytes: 16 }),
     ).rejects.toMatchObject({ code: 'size_limit' });
+  });
+
+  it('falls back cleanly to uncompressed BSAV when CompressionStream is unavailable while staying strict on DecompressionStream reads', async () => {
+    const payload = utf8('{"level":5,"hp":99,"zone":"citadel"}');
+    const g = globalThis as {
+      CompressionStream?: typeof CompressionStream;
+      DecompressionStream?: typeof DecompressionStream;
+    };
+    const origCompress = g.CompressionStream;
+    const origDecompress = g.DecompressionStream;
+
+    // Pre-encode a genuinely gzip-compressed container while streams are available.
+    const gzipEncoded = await encodeBsavContainer({
+      payload,
+      payloadKind: 'json',
+      compression: 'gzip',
+      schemaVersion: 2,
+    });
+    expect(gzipEncoded.compression).toBe('gzip');
+    expect(gzipEncoded.compressionFallback).toBe(false);
+
+    // 1. Simulate runtime with missing CompressionStream: encode falls back to 'none' cleanly.
+    try {
+      g.CompressionStream = undefined;
+      expect(isCompressionSupported('none')).toBe(true);
+      expect(isCompressionSupported('gzip')).toBe(false);
+
+      // Direct compressBytes still reports unsupported explicitly.
+      await expect(compressBytes(payload, 'gzip')).rejects.toMatchObject({
+        name: 'SaveCodecError',
+        code: 'unsupported',
+      });
+
+      // encodeBsavContainer defaults to falling back cleanly to 'none'.
+      const fallbackEncoded = await encodeBsavContainer({
+        payload,
+        payloadKind: 'json',
+        compression: 'gzip',
+        schemaVersion: 2,
+      });
+      expect(fallbackEncoded.compression).toBe('none');
+      expect(fallbackEncoded.compressionFallback).toBe(true);
+
+      const decoded = await decodeBsavContainer(fallbackEncoded.bytes, {
+        expectedKind: 'json',
+      });
+      expect(decoded.compression).toBe('none');
+      expect(decoded.payload).toEqual(payload);
+      expect(decoded.crc32Hex).toBe(fallbackEncoded.crc32Hex);
+
+      // Strict opt-out still rejects with SaveCodecError('unsupported').
+      await expect(
+        encodeBsavContainer({
+          payload,
+          payloadKind: 'json',
+          compression: 'gzip',
+          fallbackToNoneOnUnsupported: false,
+        }),
+      ).rejects.toMatchObject({
+        name: 'SaveCodecError',
+        code: 'unsupported',
+      });
+
+      // Simulate CompressionStream throwing TypeError for unsupported codec (e.g. 'deflate').
+      g.CompressionStream = function UnsupportedCodecStream() {
+        throw new TypeError('Unsupported compression format');
+      } as unknown as typeof CompressionStream;
+      const deflateFallback = await encodeBsavContainer({
+        payload,
+        payloadKind: 'chunked',
+        compression: 'deflate',
+      });
+      expect(deflateFallback.compression).toBe('none');
+      expect(deflateFallback.compressionFallback).toBe(true);
+    } finally {
+      g.CompressionStream = origCompress;
+    }
+
+    // 2. Reading a compressed BSAV without DecompressionStream stays strictly rejected.
+    try {
+      g.DecompressionStream = undefined;
+      expect(isDecompressionSupported('none')).toBe(true);
+      expect(isDecompressionSupported('gzip')).toBe(false);
+
+      await expect(decodeBsavContainer(gzipEncoded.bytes)).rejects.toMatchObject({
+        name: 'SaveCodecError',
+        code: 'unsupported',
+      });
+    } finally {
+      g.DecompressionStream = origDecompress;
+    }
   });
 
   it('writes and reads Bring-style 16-byte SaveChunks (skipping unknown, optional missing, flagging malformed)', () => {

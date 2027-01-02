@@ -181,6 +181,26 @@ function toArrayBufferUint8Array(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 }
 
 /**
+ * Returns `true` when Web `CompressionStream` is available in this runtime for `mode`.
+ */
+export function isCompressionSupported(mode: SaveCompression): boolean {
+  if (mode === 'none') {
+    return true;
+  }
+  return typeof globalThis.CompressionStream === 'function';
+}
+
+/**
+ * Returns `true` when Web `DecompressionStream` is available in this runtime for `mode`.
+ */
+export function isDecompressionSupported(mode: SaveCompression): boolean {
+  if (mode === 'none') {
+    return true;
+  }
+  return typeof globalThis.DecompressionStream === 'function';
+}
+
+/**
  * Compresses `bytes` using standard Web `CompressionStream` (`'gzip'` or `'deflate'`),
  * or returns a copy when `mode === 'none'`.
  */
@@ -198,7 +218,15 @@ export async function compressBytes(
     );
   }
 
-  const stream = new globalThis.CompressionStream(mode);
+  let stream: CompressionStream;
+  try {
+    stream = new globalThis.CompressionStream(mode);
+  } catch (err) {
+    throw new SaveCodecError(
+      'unsupported',
+      `CompressionStream does not support '${mode}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   const writer = stream.writable.getWriter();
   const reader = stream.readable.getReader();
 
@@ -258,7 +286,15 @@ export async function decompressBytes(
     );
   }
 
-  const stream = new globalThis.DecompressionStream(mode);
+  let stream: DecompressionStream;
+  try {
+    stream = new globalThis.DecompressionStream(mode);
+  } catch (err) {
+    throw new SaveCodecError(
+      'unsupported',
+      `DecompressionStream does not support '${mode}': ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   const writer = stream.writable.getWriter();
   const reader = stream.readable.getReader();
 
@@ -380,19 +416,42 @@ export interface EncodeBsavOptions {
   readonly payload: Uint8Array;
   readonly payloadKind: BsavPayloadKind;
   readonly compression?: SaveCompression;
+  /**
+   * When `true` (default), fall back cleanly to `'none'` if `CompressionStream`
+   * is unavailable or does not support the requested algorithm in this runtime.
+   * Set to `false` to strictly reject with {@link SaveCodecError} (`'unsupported'`).
+   */
+  readonly fallbackToNoneOnUnsupported?: boolean;
   readonly schemaVersion?: number;
   readonly savedAtMs?: number;
   readonly maxSaveBytes?: number;
 }
 
 /**
+ * Encoded `BSAV` binary container output returned by {@link encodeBsavContainer}.
+ */
+export interface EncodedBsavContainer {
+  readonly bytes: Uint8Array;
+  readonly crc32: number;
+  readonly crc32Hex: string;
+  /** Effective compression algorithm stored in the `BSAV` header. */
+  readonly compression: SaveCompression;
+  /** `true` when requested compression was unavailable and cleanly fell back to `'none'`. */
+  readonly compressionFallback: boolean;
+}
+
+/**
  * Wraps raw payload bytes inside a Bring-compatible 32-byte little-endian
  * `BSAV` binary container with IEEE CRC32 integrity verification and optional
  * `'gzip'` / `'deflate'` compression.
+ *
+ * When `CompressionStream` is absent in the host runtime and
+ * `fallbackToNoneOnUnsupported` is not `false`, falls back cleanly to `'none'`
+ * so saves still succeed with full CRC32 verification.
  */
 export async function encodeBsavContainer(
   options: EncodeBsavOptions,
-): Promise<{ readonly bytes: Uint8Array; readonly crc32: number; readonly crc32Hex: string }> {
+): Promise<EncodedBsavContainer> {
   const maxSaveBytes = options.maxSaveBytes ?? DEFAULT_MAX_SAVE_BYTES;
   const payload = options.payload;
   if (payload.byteLength > maxSaveBytes) {
@@ -402,15 +461,41 @@ export async function encodeBsavContainer(
     );
   }
 
-  const compression = options.compression ?? 'none';
+  const requestedCompression = options.compression ?? 'none';
+  const allowFallback = options.fallbackToNoneOnUnsupported ?? true;
   const schemaVersion = Math.max(0, Math.floor(options.schemaVersion ?? 1)) >>> 0;
   const savedAtMs = Math.floor(options.savedAtMs ?? Date.now());
   const checksum = crc32(payload);
 
-  const compressed =
-    payload.byteLength === 0 || compression === 'none'
-      ? payload
-      : await compressBytes(payload, compression);
+  let effectiveCompression: SaveCompression = requestedCompression;
+  let compressed: Uint8Array;
+
+  if (requestedCompression === 'none') {
+    compressed = payload;
+  } else if (payload.byteLength === 0) {
+    compressed = payload;
+    if (!isCompressionSupported(requestedCompression) && allowFallback) {
+      effectiveCompression = 'none';
+    }
+  } else if (!isCompressionSupported(requestedCompression) && allowFallback) {
+    effectiveCompression = 'none';
+    compressed = payload;
+  } else {
+    try {
+      compressed = await compressBytes(payload, requestedCompression);
+    } catch (err) {
+      if (
+        allowFallback &&
+        err instanceof SaveCodecError &&
+        err.code === 'unsupported'
+      ) {
+        effectiveCompression = 'none';
+        compressed = payload;
+      } else {
+        throw err;
+      }
+    }
+  }
 
   const out = new Uint8Array(BSAV_HEADER_BYTES + compressed.byteLength);
   const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
@@ -418,7 +503,7 @@ export async function encodeBsavContainer(
   view.setUint32(0, BSAV_MAGIC, true);
   view.setUint16(4, BSAV_FORMAT_VERSION, true);
   view.setUint8(6, PAYLOAD_KIND_TO_BYTE[options.payloadKind]);
-  view.setUint8(7, COMPRESSION_TO_BYTE[compression]);
+  view.setUint8(7, COMPRESSION_TO_BYTE[effectiveCompression]);
   view.setUint32(8, schemaVersion, true);
   view.setInt32(12, payload.byteLength, true);
   view.setInt32(16, compressed.byteLength, true);
@@ -433,6 +518,8 @@ export async function encodeBsavContainer(
     bytes: out,
     crc32: checksum,
     crc32Hex: checksum.toString(16).padStart(8, '0'),
+    compression: effectiveCompression,
+    compressionFallback: effectiveCompression !== requestedCompression,
   };
 }
 

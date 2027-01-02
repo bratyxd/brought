@@ -779,4 +779,76 @@ describe('brought/save 3-lane UnifiedSaveSystem, crash recovery, backends & Game
       1,
     );
   });
+
+  it('writes and reads envelopes & chunks cleanly when CompressionStream is absent (falling back to uncompressed BSAV)', async () => {
+    const store = createMemoryBackupStore();
+    const logger = createBroughtLogger({ level: 'debug' });
+    const saveSystem = createUnifiedSaveSystem({
+      store,
+      logger,
+      defaultCompression: 'gzip',
+    });
+
+    // Write one genuinely compressed slot before disabling streams to verify strict decode failure.
+    expect((await saveSystem.saveEnvelope('precompressed.bsav', { stage: 9 })).ok).toBe(true);
+
+    const g = globalThis as {
+      CompressionStream?: typeof CompressionStream;
+      DecompressionStream?: typeof DecompressionStream;
+    };
+    const origCompress = g.CompressionStream;
+    const origDecompress = g.DecompressionStream;
+
+    try {
+      g.CompressionStream = undefined;
+
+      // Envelope save falls back cleanly to 'none' instead of failing with io_error.
+      const envWrite = await saveSystem.saveEnvelope('fallback_env.bsav', {
+        hero: 'Lyra',
+        score: 4200,
+      });
+      expect(envWrite.ok).toBe(true);
+      if (envWrite.ok) {
+        expect(envWrite.compression).toBe('none');
+        expect(envWrite.compressionFallback).toBe(true);
+      }
+
+      const envLoad = await saveSystem.loadEnvelope<{ hero: string; score: number }>(
+        'fallback_env.bsav',
+      );
+      expect(envLoad.ok).toBe(true);
+      if (envLoad.ok) {
+        expect(envLoad.data.snapshot).toEqual({ hero: 'Lyra', score: 4200 });
+      }
+
+      // Chunked save falls back cleanly to 'none' too.
+      const chunkWrite = await saveSystem.saveChunked('fallback_chunk.bsav', (w) => {
+        w.writeJsonChunk('meta', 1, { area: 'caverns' });
+      });
+      expect(chunkWrite.ok).toBe(true);
+      if (chunkWrite.ok) {
+        expect(chunkWrite.compression).toBe('none');
+        expect(chunkWrite.compressionFallback).toBe(true);
+      }
+
+      const chunkLoad = await saveSystem.loadChunked('fallback_chunk.bsav');
+      expect(chunkLoad.ok).toBe(true);
+      if (chunkLoad.ok) {
+        expect(chunkLoad.data.reader.find('meta')?.asJson()).toEqual({ area: 'caverns' });
+      }
+
+      expect(logger.getEntries({ minLevel: 'warn' }).length).toBeGreaterThanOrEqual(2);
+
+      // Reading a previously gzip-compressed payload without DecompressionStream fails strictly.
+      g.DecompressionStream = undefined;
+      const failedLoad = await saveSystem.loadEnvelope('precompressed.bsav');
+      expect(failedLoad.ok).toBe(false);
+      if (!failedLoad.ok) {
+        expect(failedLoad.error).toBe('corrupted');
+      }
+    } finally {
+      g.CompressionStream = origCompress;
+      g.DecompressionStream = origDecompress;
+    }
+  });
 });

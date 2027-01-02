@@ -165,17 +165,17 @@ describe('registerBroughtScheme & mountBroughtProtocol', () => {
   });
 
   it('supports multi-host resolveRoot routing with strict per-host path & symlink jailing', async () => {
-    const hubDir = makeTempDir('brought-hub-');
+    const appDir = makeTempDir('brought-app-');
     const gameADir = makeTempDir('brought-game-a-');
     const gameBDir = makeTempDir('brought-game-b-');
 
-    writeFileSync(path.join(hubDir, 'index.html'), '<h1>hub</h1>', 'utf8');
+    writeFileSync(path.join(appDir, 'index.html'), '<h1>app</h1>', 'utf8');
     writeFileSync(path.join(gameADir, 'index.html'), '<h1>game-a</h1>', 'utf8');
     writeFileSync(path.join(gameBDir, 'index.html'), '<h1>game-b</h1>', 'utf8');
     writeFileSync(path.join(gameBDir, 'secret.txt'), 'game-b-secret', 'utf8');
 
     const hosts: Record<string, string> = {
-      hub: hubDir,
+      app: appDir,
       'game-a': gameADir,
       'game-b': gameBDir,
     };
@@ -202,9 +202,9 @@ describe('registerBroughtScheme & mountBroughtProtocol', () => {
     expect(extractSchemeHostname('brought://../evil/index.html')).toBeNull();
     expect(extractSchemeHostname('brought://user@game-a/index.html')).toBeNull();
 
-    const hubRes = await handler!(new Request('brought://hub/index.html'));
-    expect(hubRes.status).toBe(200);
-    expect(await hubRes.text()).toContain('brought-hub-');
+    const appRes = await handler!(new Request('brought://app/index.html'));
+    expect(appRes.status).toBe(200);
+    expect(await appRes.text()).toContain('brought-app-');
 
     const gameARes = await handler!(new Request('brought://game-a/'));
     expect(gameARes.status).toBe(200);
@@ -281,15 +281,15 @@ describe('configureWebGpuForElectron autoplay/switches & resolveTargetDisplay', 
   it('resolves primary, external, index, and display ID via resolveTargetDisplay and lists displays', () => {
     const primary: BroughtElectronDisplayLike = {
       id: 1001,
-      label: 'Operator Display',
+      label: 'Primary Monitor',
       bounds: { x: 0, y: 0, width: 1920, height: 1080 },
       workArea: { x: 0, y: 0, width: 1920, height: 1040 },
       scaleFactor: 1,
       rotation: 0,
     };
-    const projector: BroughtElectronDisplayLike = {
+    const external: BroughtElectronDisplayLike = {
       id: 2002,
-      label: 'Wall Projector',
+      label: 'External Monitor',
       bounds: { x: 1920, y: 0, width: 1920, height: 1200 },
       workArea: { x: 1920, y: 0, width: 1920, height: 1200 },
       scaleFactor: 1,
@@ -298,7 +298,7 @@ describe('configureWebGpuForElectron autoplay/switches & resolveTargetDisplay', 
 
     const dualScreen: BroughtElectronScreenLike = {
       getPrimaryDisplay: () => primary,
-      getAllDisplays: () => [primary, projector],
+      getAllDisplays: () => [primary, external],
     };
 
     expect(resolveTargetDisplay(dualScreen, 'primary').id).toBe(1001);
@@ -316,8 +316,8 @@ describe('configureWebGpuForElectron autoplay/switches & resolveTargetDisplay', 
 
     const listed = listBroughtDisplays(dualScreen);
     expect(listed).toHaveLength(2);
-    expect(listed[0]).toMatchObject({ id: 1001, index: 0, primary: true, label: 'Operator Display' });
-    expect(listed[1]).toMatchObject({ id: 2002, index: 1, primary: false, label: 'Wall Projector' });
+    expect(listed[0]).toMatchObject({ id: 1001, index: 0, primary: true, label: 'Primary Monitor' });
+    expect(listed[1]).toMatchObject({ id: 2002, index: 1, primary: false, label: 'External Monitor' });
   });
 });
 

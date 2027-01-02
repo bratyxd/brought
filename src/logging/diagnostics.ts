@@ -110,13 +110,12 @@ export const BroughtDiagnosticBundleSchema = z.object({
       extra: z.record(z.string(), z.unknown()).optional(),
     })
     .optional(),
-  liveops: z
+  steam: z
     .object({
-      playerIdHash: z.string().optional(),
-      activeEvents: z.array(z.string()).optional(),
-      configVersion: z.string().optional(),
-      flags: z.record(z.string(), z.unknown()).optional(),
-      recentLedger: z.array(z.unknown()).optional(),
+      available: z.boolean(),
+      appId: z.number().optional(),
+      isSteamDeck: z.boolean().optional(),
+      cloudEnabled: z.boolean().optional(),
       extra: z.record(z.string(), z.unknown()).optional(),
     })
     .optional(),
@@ -172,31 +171,12 @@ export interface ExportDiagnosticBundleOptions {
   readonly renderer?: BroughtDiagnosticBundle['renderer'];
   /** Optional simulation diagnostics (tickStep, saveSchemaFingerprint, worldChecksum, snapshot). */
   readonly simulation?: BroughtDiagnosticBundle['simulation'];
-  /** Optional redacted LiveOps/meta summary (directly accepts `LiveOpsHub.getDiagnosticSummary()`). */
-  readonly liveops?: {
-    readonly playerIdHash?: string;
-    readonly activeEvents?: readonly (
-      | string
-      | {
-          readonly id: string;
-          readonly status?: string;
-          readonly occurrenceId?: string;
-          readonly remainingMs?: number;
-        }
-    )[];
-    readonly configVersion?: string;
-    readonly flags?: Readonly<Record<string, unknown>>;
-    readonly recentLedger?: readonly unknown[];
-    readonly redactedLedger?: readonly unknown[];
-    readonly level?: number;
-    readonly schemaVersion?: number;
-    readonly dirty?: boolean;
-    readonly configEtag?: string | null;
-    readonly currencyBalances?: Readonly<Record<string, number>>;
-    readonly inventorySlotCount?: number;
-    readonly activeQuestCount?: number;
-    readonly completedAchievementCount?: number;
-    readonly committedRunCount?: number;
+  /** Optional lightweight Steam runtime diagnostics (availability, AppID, Steam Deck, Cloud status). */
+  readonly steam?: {
+    readonly available: boolean;
+    readonly appId?: number;
+    readonly isSteamDeck?: boolean;
+    readonly cloudEnabled?: boolean;
     readonly extra?: Readonly<Record<string, unknown>>;
   };
   /** Optional save-system diagnostics (backend, slots, backup recoveries, corrupt slots). */
@@ -361,16 +341,6 @@ function generateBundleId(gameId: string, nowMs: number): string {
   return `${cleanGame}-${ts}-${rand}`;
 }
 
-const KNOWN_LIVEOPS_TOP_KEYS = new Set([
-  'playerIdHash',
-  'activeEvents',
-  'configVersion',
-  'flags',
-  'recentLedger',
-  'redactedLedger',
-  'extra',
-]);
-
 function redactRecordField(
   value: Readonly<Record<string, unknown>>,
   options: RedactOptions,
@@ -383,7 +353,7 @@ function redactRecordField(
 
 /**
  * Exports a Zod-validated, privacy-redacted v1 {@link BroughtDiagnosticBundle}
- * combining game metadata, runtime environment, renderer/sim/liveops/save state,
+ * combining game metadata, runtime environment, renderer/sim/steam/save state,
  * logger ring buffer, optional desktop `engine.log`/`crash.log` tails, and player note.
  */
 export async function exportDiagnosticBundle(
@@ -447,54 +417,20 @@ export async function exportDiagnosticBundle(
     ),
   };
 
-  let normalizedLiveOps: Record<string, unknown> | undefined;
-  if (options.liveops !== undefined) {
-    const liveops = options.liveops;
-    const ledger = liveops.recentLedger ?? liveops.redactedLedger;
-    const mergedExtra: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(liveops as Record<string, unknown>)) {
-      if (!KNOWN_LIVEOPS_TOP_KEYS.has(key) && val !== undefined) {
-        mergedExtra[key] = val;
-      }
-    }
-    if (liveops.activeEvents !== undefined) {
-      const detailedEvents = liveops.activeEvents.filter(
-        (ev): ev is Exclude<typeof ev, string> => typeof ev !== 'string',
-      );
-      if (detailedEvents.length > 0 && mergedExtra.activeEventDetails === undefined) {
-        mergedExtra.activeEventDetails = detailedEvents;
-      }
-    }
-    if (liveops.extra !== undefined) {
-      Object.assign(mergedExtra, liveops.extra);
-    }
-
-    normalizedLiveOps = {
-      ...(liveops.playerIdHash !== undefined
-        ? { playerIdHash: redactString(liveops.playerIdHash, baseRedactOptions) }
+  let normalizedSteam: Record<string, unknown> | undefined;
+  if (options.steam !== undefined) {
+    const steam = options.steam;
+    normalizedSteam = {
+      available: Boolean(steam.available),
+      ...(steam.appId !== undefined ? { appId: steam.appId } : {}),
+      ...(steam.isSteamDeck !== undefined
+        ? { isSteamDeck: Boolean(steam.isSteamDeck) }
         : {}),
-      ...(liveops.activeEvents !== undefined
-        ? {
-            activeEvents: liveops.activeEvents.map((ev) =>
-              redactString(typeof ev === 'string' ? ev : ev.id, baseRedactOptions),
-            ),
-          }
+      ...(steam.cloudEnabled !== undefined
+        ? { cloudEnabled: Boolean(steam.cloudEnabled) }
         : {}),
-      ...(liveops.configVersion !== undefined
-        ? { configVersion: redactString(liveops.configVersion, baseRedactOptions) }
-        : {}),
-      ...(liveops.flags !== undefined
-        ? { flags: redactRecordField(liveops.flags, baseRedactOptions) }
-        : {}),
-      ...(ledger !== undefined
-        ? {
-            recentLedger: ledger.map((item) =>
-              redactDiagnosticData(item, baseRedactOptions),
-            ),
-          }
-        : {}),
-      ...(Object.keys(mergedExtra).length > 0
-        ? { extra: redactRecordField(mergedExtra, baseRedactOptions) }
+      ...(steam.extra !== undefined
+        ? { extra: redactRecordField(steam.extra, baseRedactOptions) }
         : {}),
     };
   }
@@ -572,7 +508,7 @@ export async function exportDiagnosticBundle(
           ),
         }
       : {}),
-    ...(normalizedLiveOps !== undefined ? { liveops: normalizedLiveOps } : {}),
+    ...(normalizedSteam !== undefined ? { steam: normalizedSteam } : {}),
     ...(normalizedSaves !== undefined ? { saves: normalizedSaves } : {}),
     logs: {
       stats,
@@ -675,20 +611,18 @@ export function formatDiagnosticSummaryText(
     }
   }
 
-  if (bundle.liveops !== undefined) {
-    const parts: string[] = [];
-    if (bundle.liveops.playerIdHash) {
-      parts.push(`player=${bundle.liveops.playerIdHash}`);
+  if (bundle.steam !== undefined) {
+    const parts = [`available=${bundle.steam.available}`];
+    if (bundle.steam.appId !== undefined) {
+      parts.push(`appId=${bundle.steam.appId}`);
     }
-    if (bundle.liveops.configVersion) {
-      parts.push(`config=${bundle.liveops.configVersion}`);
+    if (bundle.steam.isSteamDeck !== undefined) {
+      parts.push(`steamDeck=${bundle.steam.isSteamDeck}`);
     }
-    if (bundle.liveops.activeEvents !== undefined) {
-      parts.push(`events=[${bundle.liveops.activeEvents.join(', ')}]`);
+    if (bundle.steam.cloudEnabled !== undefined) {
+      parts.push(`cloud=${bundle.steam.cloudEnabled}`);
     }
-    if (parts.length > 0) {
-      lines.push(`LiveOps: ${parts.join(', ')}`);
-    }
+    lines.push(`Steam: ${parts.join(', ')}`);
   }
 
   if (bundle.saves !== undefined) {

@@ -4,12 +4,14 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { defineGameConfig } from '../../src/core/runtime.js';
 import {
+  BROUGHT_IPC_CHANNELS,
   createElectronLogManager,
   createRotatingLineFileLogWriter,
   createUserDataStorageManager,
   isAllowedExternalUrl,
   loadBroughtGameConfig,
   resolveBroughtGameConfig,
+  resolveUserDataStorageRoot,
   sanitizeSingleLogLine,
 } from '../../src/electron/index.js';
 import {
@@ -352,14 +354,20 @@ describe('Electron storage readWithMeta, readBackup & brought/save end-to-end re
     }
   });
 
-  it('preserves logging/save/liveops, scheme://, and tuio/hub identically across core and electron config resolvers and tightens mailto validation', () => {
+  it('preserves logging/save/steam and scheme:// identically across core and electron config resolvers, isolates Steam-ID storage, and tightens mailto validation', async () => {
     const fullConfig = {
-      id: 'ops-game',
-      name: 'Ops Game',
+      id: 'steam-game',
+      name: 'Steam Game',
       desktop: {
         scheme: 'MyGame://',
-        tuio: { enabled: true, udpPort: 4444 },
-        hub: { enabled: true, allowedChannels: ['launch', 'quit'] },
+      },
+      steam: {
+        enabled: true,
+        appId: 480,
+        restartAppIfNecessary: true,
+        cloudSaves: true,
+        steamIdScopedStorage: true,
+        overlaySafe: true,
       },
       logging: {
         level: 'debug' as const,
@@ -369,15 +377,10 @@ describe('Electron storage readWithMeta, readBackup & brought/save end-to-end re
         redact: true,
       },
       save: {
-        namespace: 'ops-custom',
+        namespace: 'steam-custom',
         defaultCompression: 'deflate' as const,
         maxUncompressedBytes: 8 * 1024 * 1024,
         backupOnWrite: true,
-      },
-      liveops: {
-        enabled: true,
-        storageKey: 'custom-liveops-slot',
-        syncIntervalMs: 30_000,
       },
     };
 
@@ -385,27 +388,42 @@ describe('Electron storage readWithMeta, readBackup & brought/save end-to-end re
     const electronResolved = resolveBroughtGameConfig(fullConfig);
     expect(electronResolved).toEqual(coreResolved);
     expect(electronResolved.desktop.scheme).toBe('mygame');
-    expect(electronResolved.desktop.tuio).toEqual({
-      enabled: true,
-      udpPort: 4444,
-      udpHost: '0.0.0.0',
-    });
-    expect(electronResolved.desktop.hub).toEqual({
-      enabled: true,
-      allowedChannels: ['launch', 'quit'],
-    });
+    expect(electronResolved.steam).toEqual(fullConfig.steam);
     expect(electronResolved.logging).toEqual(fullConfig.logging);
     expect(electronResolved.save).toEqual(fullConfig.save);
-    expect(electronResolved.liveops).toEqual(fullConfig.liveops);
 
-    // Also verify loadBroughtGameConfig reads and preserves logging/save/liveops from disk.
-    const cfgDir = makeTempDir('brought-cfg-ops-');
+    // Also verify loadBroughtGameConfig reads and preserves logging/save/steam from disk.
+    const cfgDir = makeTempDir('brought-cfg-steam-');
     writeFileSync(path.join(cfgDir, 'brought.config.json'), JSON.stringify(fullConfig), 'utf8');
     const loadedFromDisk = loadBroughtGameConfig(cfgDir);
+    expect(loadedFromDisk.steam).toEqual(fullConfig.steam);
     expect(loadedFromDisk.logging).toEqual(fullConfig.logging);
     expect(loadedFromDisk.save).toEqual(fullConfig.save);
-    expect(loadedFromDisk.liveops).toEqual(fullConfig.liveops);
     expect(loadedFromDisk.desktop.scheme).toBe('mygame');
+
+    // Steam IPC channels are present while removed TUIO/hub channels are gone.
+    const channelValues = Object.values(BROUGHT_IPC_CHANNELS);
+    expect(channelValues).toContain('brought:steam:is-available');
+    expect(channelValues).toContain('brought:steam:cloud-write-file');
+    expect(channelValues.some((c) => c.includes('tuio') || c.includes('hub'))).toBe(false);
+
+    // Steam-ID-scoped userData storage isolates two Steam accounts cleanly on disk.
+    const userDataDir = makeTempDir('brought-steam-scoped-');
+    const accountARoot = resolveUserDataStorageRoot(userDataDir, {
+      steamId: '76561198000000001',
+      steamIdScopedStorage: true,
+    });
+    const accountBRoot = resolveUserDataStorageRoot(userDataDir, {
+      steamId: '76561198000000002',
+      steamIdScopedStorage: true,
+    });
+    expect(accountARoot).not.toBe(accountBRoot);
+    const storeA = createUserDataStorageManager(accountARoot);
+    const storeB = createUserDataStorageManager(accountBRoot);
+    await storeA.write('profile.json', '{"user":"A"}');
+    await storeB.write('profile.json', '{"user":"B"}');
+    expect(await storeA.read('profile.json')).toBe('{"user":"A"}');
+    expect(await storeB.read('profile.json')).toBe('{"user":"B"}');
 
     // Tightened mailto: URL validation rejects malformed recipients.
     expect(isAllowedExternalUrl('mailto:support@example.com')).toBe(true);

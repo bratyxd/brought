@@ -10,16 +10,13 @@ import {
   type BroughtDisplayInfo,
   type BroughtDisplaySelector,
   type BroughtGameConfig,
-  type BroughtHubConfig,
-  type BroughtLiveOpsConfig,
   type BroughtLoggingConfig,
   type BroughtPowerEvent,
   type BroughtRendererBackend,
   type BroughtSaveConfig,
-  type BroughtTuioConfig,
+  type BroughtSteamConfig,
   type BroughtWindowMode,
   type ResolvedBroughtGameConfig,
-  type TuioBridgeStatus,
 } from '../shared/types.js';
 
 export type { ResolvedBroughtGameConfig } from '../shared/types.js';
@@ -46,15 +43,18 @@ import {
   type BroughtProtocolRootResolver,
 } from './protocol.js';
 import {
+  configureElectronForSteam,
+  createSteamMainBridge,
+  createUnavailableSteamMainBridge,
+  detectSteamDeckEnv,
+  registerSteamIpcHandlers,
+  type SteamMainBridge,
+} from './steam.js';
+import {
   createUserDataStorageManager,
+  resolveUserDataStorageRoot,
   type UserDataStorageManager,
 } from './storage.js';
-import {
-  createTuioUdpReceiver,
-  createTuioWebSocketRelay,
-  type TuioUdpReceiver,
-  type TuioWebSocketRelay,
-} from './tuio.js';
 import {
   buildMacOsProductionMenuTemplate,
   clampWindowBoundsToDisplays,
@@ -109,25 +109,26 @@ export {
   type MountBroughtProtocolOptions,
 } from './protocol.js';
 export {
+  configureElectronForSteam,
+  createSteamMainBridge,
+  createUnavailableSteamMainBridge,
+  detectSteamDeckEnv,
+  registerSteamIpcHandlers,
+  sanitizeSteamId,
+  type ConfigureElectronForSteamOptions,
+  type CreateSteamMainBridgeOptions,
+  type SteamDeckEnvInfo,
+  type SteamElectronConfigResult,
+  type SteamMainBridge,
+} from './steam.js';
+export {
   createUserDataStorageManager,
+  resolveUserDataStorageRoot,
   validateStorageKey,
+  type ResolveUserDataStorageRootOptions,
   type UserDataStorageManager,
   type UserDataStorageManagerOptions,
 } from './storage.js';
-export {
-  createTuioUdpReceiver,
-  createTuioUdpSender,
-  createTuioWebSocketRelay,
-  type SendTuio2DCurOptions,
-  type TuioUdpBindInfo,
-  type TuioUdpReceiver,
-  type TuioUdpReceiverOptions,
-  type TuioUdpSender,
-  type TuioUdpSenderOptions,
-  type TuioWebSocketRelay,
-  type TuioWebSocketRelayInfo,
-  type TuioWebSocketRelayOptions,
-} from './tuio.js';
 export {
   buildMacOsProductionMenuTemplate,
   clampWindowBoundsToDisplays,
@@ -152,6 +153,9 @@ export interface WebGpuElectronConfigResult {
   readonly unsafeWebGpu: boolean;
   readonly swiftShader: boolean;
   readonly autoplayNoUserGesture: boolean;
+  readonly steamOverlaySafe: boolean;
+  readonly steamDeck: boolean;
+  readonly gameScope: boolean;
   readonly appliedSwitches: readonly string[];
 }
 
@@ -175,9 +179,7 @@ export interface BroughtDesktopLifecycleContext {
   readonly scheme: string;
   readonly webgpu: WebGpuElectronConfigResult;
   getWindow(): BrowserWindow | null;
-  getTuioReceiver(): TuioUdpReceiver | null;
-  getTuioWebSocketRelay(): TuioWebSocketRelay | null;
-  sendHubMessage(channel: string, payload?: unknown): void;
+  getSteam(): SteamMainBridge;
 }
 
 /**
@@ -201,6 +203,8 @@ export interface CreateBroughtDesktopAppOptions {
    * (overrides single-directory `distWebDir` hosting with per-host path jailing).
    */
   readonly protocolResolver?: BroughtProtocolRootResolver;
+  /** Optional injectable `steamworks.js` dynamic module loader for deterministic testing. */
+  readonly steamLoader?: () => Promise<unknown>;
   /** Optional Electron `crashReporter.start(...)` configuration. */
   readonly crashReporter?: BroughtCrashReporterOptions;
   /** Optional callback invoked whenever a structured crash/GPU-loss event is recorded. */
@@ -216,32 +220,16 @@ export interface CreateBroughtDesktopAppOptions {
   readonly onBeforeReady?: (context: BroughtDesktopLifecycleContext) => void;
   /**
    * Hook invoked AFTER `app.whenReady()` and window creation/loading.
-   * Ideal for registering custom IPC handlers, sidecars, or multi-game hub controllers.
+   * Ideal for registering custom IPC handlers or sidecar services.
    */
   readonly onReady?: (
     win: BrowserWindow,
     context: BroughtDesktopLifecycleContext,
   ) => Promise<void> | void;
   /**
-   * Hook invoked during `app.on('will-quit')` for clean teardown of child processes or sensors.
+   * Hook invoked during `app.on('will-quit')` for clean teardown of background services.
    */
   readonly onWillQuit?: (context: BroughtDesktopLifecycleContext) => Promise<void> | void;
-  /**
-   * Optional handler for renderer `window.broughtDesktop.hub.invoke(channel, payload)` calls.
-   */
-  readonly onHubInvoke?: (
-    channel: string,
-    payload: unknown,
-    context: BroughtDesktopLifecycleContext,
-  ) => unknown;
-  /**
-   * Optional listener for renderer `window.broughtDesktop.hub.send(channel, payload)` calls.
-   */
-  readonly onHubMessage?: (
-    channel: string,
-    payload: unknown,
-    context: BroughtDesktopLifecycleContext,
-  ) => void;
 }
 
 /**
@@ -259,9 +247,7 @@ export interface BroughtDesktopAppHandle {
   setCursorVisible(visible: boolean): Promise<boolean>;
   getDisplays(): readonly BroughtDisplayInfo[];
   moveToDisplay(selector: BroughtDisplaySelector): Promise<BroughtDisplayInfo | null>;
-  getTuioReceiver(): TuioUdpReceiver | null;
-  getTuioWebSocketRelay(): TuioWebSocketRelay | null;
-  sendHubMessage(channel: string, payload?: unknown): void;
+  getSteam(): SteamMainBridge;
 }
 
 /** Minimal Electron `Display` shape used by {@link resolveTargetDisplay} and {@link listBroughtDisplays}. */
@@ -398,8 +384,8 @@ export function listBroughtDisplays(
 }
 
 /**
- * Always enables WebGPU (and configured autoplay/kiosk Chromium switches) on Electron
- * before `app.whenReady()`.
+ * Always enables WebGPU (plus configured autoplay, Steam Overlay-safe, and
+ * Steam Deck / GameScope Chromium switches) on Electron before `app.whenReady()`.
  *
  * VSync stays enabled by default (never appends `--disable-gpu-vsync` or
  * `--disable-frame-rate-limit`).
@@ -408,24 +394,54 @@ export function configureWebGpuForElectron(
   app: Pick<App, 'disableDomainBlockingFor3DAPIs' | 'commandLine'>,
   desktopConfig?: BroughtDesktopConfig,
   platform: NodeJS.Platform = process.platform,
+  steamConfig?: BroughtSteamConfig,
+  env: NodeJS.ProcessEnv = process.env,
 ): WebGpuElectronConfigResult {
   app.disableDomainBlockingFor3DAPIs();
+
+  const deckEnv = detectSteamDeckEnv(env);
+  const wantSteamOverlaySafe =
+    steamConfig?.overlaySafe ?? Boolean(steamConfig?.enabled);
+  const isSteamLinuxDeckOrGamescope =
+    platform === 'linux' && (deckEnv.isSteamDeckEnv || deckEnv.isGameScope);
 
   let linuxVulkan = false;
   if (platform === 'linux') {
     mergeCommandLineFeature(app, 'Vulkan');
-    app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+    if (!deckEnv.isGameScope) {
+      app.commandLine.appendSwitch('ozone-platform-hint', 'auto');
+    }
     linuxVulkan = true;
   }
 
+  let steamOverlaySafe = false;
+  let steamDeck = deckEnv.isSteamDeckEnv;
+  let gameScope = platform === 'linux' && deckEnv.isGameScope;
+
+  if (
+    wantSteamOverlaySafe ||
+    steamConfig?.enabled === true ||
+    isSteamLinuxDeckOrGamescope
+  ) {
+    const steamResult = configureElectronForSteam(app, {
+      overlaySafe: wantSteamOverlaySafe,
+      steamDeck: deckEnv.isSteamDeckEnv,
+      platform,
+      env,
+    });
+    steamOverlaySafe = steamResult.overlaySafe;
+    steamDeck = steamResult.steamDeck;
+    gameScope = steamResult.gameScope;
+  }
+
   const unsafeWebGpu =
-    desktopConfig?.webgpuUnsafe === true || process.env.BROUGHT_UNSAFE_WEBGPU === '1';
+    desktopConfig?.webgpuUnsafe === true || env.BROUGHT_UNSAFE_WEBGPU === '1';
   if (unsafeWebGpu) {
     app.commandLine.appendSwitch('enable-unsafe-webgpu');
     app.commandLine.appendSwitch('ignore-gpu-blocklist');
   }
 
-  const swiftShader = process.env.BROUGHT_SWIFTSHADER === '1';
+  const swiftShader = env.BROUGHT_SWIFTSHADER === '1';
   if (swiftShader) {
     app.commandLine.appendSwitch('enable-unsafe-swiftshader');
   }
@@ -451,36 +467,38 @@ export function configureWebGpuForElectron(
     unsafeWebGpu,
     swiftShader,
     autoplayNoUserGesture,
+    steamOverlaySafe,
+    steamDeck,
+    gameScope,
     appliedSwitches,
   };
 }
 
-function normalizeTuioConfig(
-  tuio: BroughtTuioConfig | undefined,
-): BroughtTuioConfig | undefined {
-  if (tuio === undefined) {
+function cloneSteamConfig(
+  steam: BroughtSteamConfig | undefined,
+): BroughtSteamConfig | undefined {
+  if (steam === undefined) {
     return undefined;
   }
-  return {
-    enabled: tuio.enabled ?? false,
-    udpPort: tuio.udpPort ?? 3333,
-    udpHost: tuio.udpHost ?? '0.0.0.0',
-    ...(tuio.wsPort !== undefined ? { wsPort: tuio.wsPort } : {}),
-    ...(tuio.wsHost !== undefined ? { wsHost: tuio.wsHost } : {}),
-  };
-}
-
-function normalizeHubConfig(
-  hub: BroughtHubConfig | undefined,
-): BroughtHubConfig | undefined {
-  if (hub === undefined) {
-    return undefined;
+  if (
+    steam.appId !== undefined &&
+    (!Number.isSafeInteger(steam.appId) || steam.appId <= 0)
+  ) {
+    throw new RangeError(
+      `BroughtSteamConfig.appId must be a positive whole number, received ${String(steam.appId)}.`,
+    );
   }
   return {
-    enabled: hub.enabled ?? false,
-    ...(hub.allowedChannels !== undefined
-      ? { allowedChannels: [...hub.allowedChannels] }
+    ...(steam.enabled !== undefined ? { enabled: steam.enabled } : {}),
+    ...(steam.appId !== undefined ? { appId: steam.appId } : {}),
+    ...(steam.restartAppIfNecessary !== undefined
+      ? { restartAppIfNecessary: steam.restartAppIfNecessary }
       : {}),
+    ...(steam.cloudSaves !== undefined ? { cloudSaves: steam.cloudSaves } : {}),
+    ...(steam.steamIdScopedStorage !== undefined
+      ? { steamIdScopedStorage: steam.steamIdScopedStorage }
+      : {}),
+    ...(steam.overlaySafe !== undefined ? { overlaySafe: steam.overlaySafe } : {}),
   };
 }
 
@@ -519,24 +537,6 @@ function cloneSaveConfig(
   };
 }
 
-function cloneLiveOpsConfig(
-  liveops: BroughtLiveOpsConfig | undefined,
-): BroughtLiveOpsConfig | undefined {
-  if (liveops === undefined) {
-    return undefined;
-  }
-  return {
-    ...(liveops.enabled !== undefined ? { enabled: liveops.enabled } : {}),
-    ...(liveops.storageKey !== undefined ? { storageKey: liveops.storageKey } : {}),
-    ...(liveops.remoteConfigUrl !== undefined
-      ? { remoteConfigUrl: liveops.remoteConfigUrl }
-      : {}),
-    ...(liveops.syncIntervalMs !== undefined
-      ? { syncIntervalMs: liveops.syncIntervalMs }
-      : {}),
-  };
-}
-
 /**
  * Normalizes a partial {@link BroughtGameConfig} by merging Brought's canonical
  * WebGPU-first renderer and borderless-fullscreen desktop defaults.
@@ -544,7 +544,7 @@ function cloneLiveOpsConfig(
  * Produces the exact same {@link ResolvedBroughtGameConfig} shape and normalized
  * semantics as `defineGameConfig` in `brought/core` (filtering `'canvas'`,
  * deduplicating `preference`, normalizing `scheme`, syncing `webgpuRequiredOnDesktop`,
- * and populating `web`).
+ * validating `steam`, and populating `web`).
  */
 export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): ResolvedBroughtGameConfig {
   const id = gameConfig.id?.trim() || 'brought-game';
@@ -594,8 +594,6 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
   const title = gameConfig.desktop?.title ?? name;
   const appId =
     gameConfig.desktop?.appId ?? `com.brought.${id.replace(/[^a-zA-Z0-9.-]/g, '-')}`;
-  const tuio = normalizeTuioConfig(gameConfig.desktop?.tuio);
-  const hub = normalizeHubConfig(gameConfig.desktop?.hub);
 
   const desktop: ResolvedBroughtGameConfig['desktop'] = {
     ...DEFAULT_BROUGHT_DESKTOP_CONFIG,
@@ -612,13 +610,11 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
       ...(gameConfig.desktop?.allowedPermissions ??
         DEFAULT_BROUGHT_DESKTOP_CONFIG.allowedPermissions),
     ],
-    ...(tuio !== undefined ? { tuio } : {}),
-    ...(hub !== undefined ? { hub } : {}),
   };
 
+  const steam = cloneSteamConfig(gameConfig.steam);
   const logging = cloneLoggingConfig(gameConfig.logging);
   const save = cloneSaveConfig(gameConfig.save);
-  const liveops = cloneLiveOpsConfig(gameConfig.liveops);
 
   return {
     id,
@@ -633,9 +629,9 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
       base: gameConfig.web?.base ?? './',
       outDir: gameConfig.web?.outDir ?? 'dist-web',
     },
+    ...(steam !== undefined ? { steam } : {}),
     ...(logging !== undefined ? { logging } : {}),
     ...(save !== undefined ? { save } : {}),
-    ...(liveops !== undefined ? { liveops } : {}),
   };
 }
 
@@ -756,28 +752,18 @@ function parseSmokeDelayMs(): number | null {
   return Math.floor(parsed);
 }
 
-function createDisabledTuioStatus(): TuioBridgeStatus {
-  return {
-    enabled: false,
-    listening: false,
-    udpPort: null,
-    udpHost: null,
-    wsPort: null,
-    packetsReceived: 0,
-    framesEmitted: 0,
-    activeCursors: 0,
-    lastFrameAt: null,
-  };
-}
-
 /**
- * Bootstraps the security-hardened, WebGPU-first Brought Electron desktop shell.
+ * Bootstraps the security-hardened, WebGPU-first, Steam-ready Brought Electron desktop shell.
  *
  * Defaults & capabilities:
- * - WebGPU & configured Chromium/autoplay switches always enabled before `app.whenReady()`
- *   via {@link configureWebGpuForElectron} (VSync stays on by default).
+ * - WebGPU, Steam Overlay-safe, Steam Deck / GameScope, & configured Chromium/autoplay
+ *   switches always enabled before `app.whenReady()` via {@link configureWebGpuForElectron}
+ *   (VSync stays on by default).
  * - Privileged secure `${scheme}://` protocol registered via {@link registerBroughtScheme}
- *   (supports single-game `distWebDir` OR multi-game `protocolResolver`).
+ *   (supports single-game `distWebDir` OR multi-host `protocolResolver`).
+ * - Optional Steamworks SDK host bridge (`steamworks.js`) exposed on `window.broughtDesktop.steam`,
+ *   with `RestartAppIfNecessary`, Achievements/Stats/Rich Presence/Cloud/Steam Deck OSK,
+ *   and optional Steam-ID-scoped `userData/storage/<steamId>/` isolation.
  * - Production crash & GPU-loss handling (`uncaughtException`, `unhandledRejection`,
  *   `render-process-gone`, `child-process-gone`, `did-fail-load`, optional `crashReporter`)
  *   with rotating NDJSON logs under `userData/logs/crash.log`.
@@ -786,7 +772,7 @@ function createDisabledTuioStatus(): TuioBridgeStatus {
  *   Windows AppUserModelId, minimal production macOS menu, focus/powerMonitor push
  *   events, allowlisted `openExternal`, configurable `backgroundThrottling` &
  *   `allowedPermissions`, dev-only `F12` DevTools toggle, multi-display targeting,
- *   cursor visibility, TUIO 1.1 UDP/WS bridge, and generic hub IPC.
+ *   and race-free cursor visibility control.
  */
 export function createBroughtDesktopApp(
   gameConfig: BroughtGameConfig,
@@ -829,13 +815,15 @@ export function createBroughtDesktopApp(
     app.setAppUserModelId(desktop.appId);
   }
 
-  // 2. Always enable WebGPU, autoplay/custom switches & register secure scheme BEFORE app.whenReady().
-  const webgpu = configureWebGpuForElectron(app, desktop, platform);
+  // 2. Always enable WebGPU, Steam/autoplay/custom switches & register secure scheme BEFORE app.whenReady().
+  const webgpu = configureWebGpuForElectron(app, desktop, platform, config.steam);
   registerBroughtScheme(scheme, electron.protocol);
 
   let mainWindow: BrowserWindow | null = null;
-  let tuioReceiver: TuioUdpReceiver | null = null;
-  let tuioWsRelay: TuioWebSocketRelay | null = null;
+  let steamBridge: SteamMainBridge = createUnavailableSteamMainBridge(
+    config.steam?.enabled ? 'initializing' : 'disabled',
+    { steamDeck: webgpu.steamDeck },
+  );
   let currentMode: BroughtWindowMode = desktop.windowMode;
   const cursorController = createCursorVisibilityController({
     initialVisible: !desktop.hideCursor,
@@ -891,7 +879,15 @@ export function createBroughtDesktopApp(
 
   const getStorageManager = (): UserDataStorageManager => {
     if (storageManager === null) {
-      storageManager = createUserDataStorageManager(path.join(getUserDataDir(), 'storage'), {
+      const storageRoot = resolveUserDataStorageRoot(getUserDataDir(), {
+        steamId:
+          config.steam?.enabled === true &&
+          config.steam.steamIdScopedStorage !== false
+            ? steamBridge.sanitizedSteamId
+            : null,
+        steamIdScopedStorage: config.steam?.steamIdScopedStorage !== false,
+      });
+      storageManager = createUserDataStorageManager(storageRoot, {
         openDir: async (dirPath) => {
           const result = await shell.openPath(dirPath);
           return result === '';
@@ -904,7 +900,7 @@ export function createBroughtDesktopApp(
   const getWindowStatePath = (): string => path.join(getUserDataDir(), 'window-state.json');
 
   const persistWindowStateNow = (): void => {
-    if (!desktop.persistWindowState || smokeMs !== null || desktop.kiosk) {
+    if (!desktop.persistWindowState || smokeMs !== null) {
       return;
     }
     if (windowStateSaveTimer !== null) {
@@ -924,7 +920,7 @@ export function createBroughtDesktopApp(
   };
 
   const schedulePersistWindowState = (): void => {
-    if (!desktop.persistWindowState || smokeMs !== null || desktop.kiosk) {
+    if (!desktop.persistWindowState || smokeMs !== null) {
       return;
     }
     if (windowStateSaveTimer !== null) {
@@ -1007,9 +1003,7 @@ export function createBroughtDesktopApp(
         setCursorVisible: async () => cursorController.getDesiredVisible(),
         getDisplays: () => [],
         moveToDisplay: async () => null,
-        getTuioReceiver: () => null,
-        getTuioWebSocketRelay: () => null,
-        sendHubMessage: () => {},
+        getSteam: () => steamBridge,
       };
     }
 
@@ -1024,24 +1018,13 @@ export function createBroughtDesktopApp(
     });
   }
 
-  const sendHubMessage = (channel: string, payload?: unknown): void => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send(BROUGHT_IPC_CHANNELS.hubMessage, {
-        channel,
-        payload,
-      });
-    }
-  };
-
   const lifecycleContext: BroughtDesktopLifecycleContext = {
     app,
     config,
     scheme,
     webgpu,
     getWindow: () => mainWindow,
-    getTuioReceiver: () => tuioReceiver,
-    getTuioWebSocketRelay: () => tuioWsRelay,
-    sendHubMessage,
+    getSteam: () => steamBridge,
   };
 
   opts.onBeforeReady?.(lifecycleContext);
@@ -1089,9 +1072,6 @@ export function createBroughtDesktopApp(
       win.setFullScreen(true);
       currentMode = 'fullscreen';
     } else {
-      if (win.isKiosk()) {
-        win.setKiosk(false);
-      }
       if (platform === 'darwin' && win.isSimpleFullScreen()) {
         win.setSimpleFullScreen(false);
       }
@@ -1159,13 +1139,9 @@ export function createBroughtDesktopApp(
       return info;
     }
 
-    const wasKiosk = win.isKiosk();
     const wasFullscreen = win.isFullScreen();
     const wasSimpleFullscreen = platform === 'darwin' && win.isSimpleFullScreen();
 
-    if (wasKiosk) {
-      win.setKiosk(false);
-    }
     if (wasSimpleFullscreen) {
       win.setSimpleFullScreen(false);
     }
@@ -1197,9 +1173,7 @@ export function createBroughtDesktopApp(
       height: targetHeight,
     });
 
-    if (wasKiosk) {
-      win.setKiosk(true);
-    } else if (wasSimpleFullscreen) {
+    if (wasSimpleFullscreen) {
       win.setSimpleFullScreen(true);
     } else if (wasFullscreen) {
       win.setFullScreen(true);
@@ -1207,27 +1181,6 @@ export function createBroughtDesktopApp(
 
     schedulePersistWindowState();
     return info;
-  };
-
-  const getTuioStatus = (): TuioBridgeStatus => {
-    if (!tuioReceiver) {
-      return {
-        ...createDisabledTuioStatus(),
-        wsPort: tuioWsRelay?.getPort() ?? null,
-      };
-    }
-    return {
-      ...tuioReceiver.getStatus(),
-      wsPort: tuioWsRelay?.getPort() ?? null,
-    };
-  };
-
-  const isHubChannelAllowed = (channel: string): boolean => {
-    const allowed = desktop.hub?.allowedChannels;
-    if (!allowed || allowed.length === 0) {
-      return true;
-    }
-    return allowed.includes(channel);
   };
 
   const registerIpcHandlers = (): void => {
@@ -1259,9 +1212,6 @@ export function createBroughtDesktopApp(
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.logsReadTail);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.logsWriteDiagnosticBundle);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.logsRevealDir);
-    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.tuioGetStatus);
-    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.hubInvoke);
-    ipcMain.removeAllListeners(BROUGHT_IPC_CHANNELS.hubSend);
 
     ipcMain.handle(BROUGHT_IPC_CHANNELS.getWindowMode, (event) => {
       ensureSender(event.sender);
@@ -1416,75 +1366,7 @@ export function createBroughtDesktopApp(
       return getLogManager().revealDir(kind === 'diagnostics' ? 'diagnostics' : 'logs');
     });
 
-    ipcMain.handle(BROUGHT_IPC_CHANNELS.tuioGetStatus, (event) => {
-      ensureSender(event.sender);
-      return getTuioStatus();
-    });
-
-    ipcMain.handle(
-      BROUGHT_IPC_CHANNELS.hubInvoke,
-      async (event, channel: unknown, payload: unknown) => {
-        ensureSender(event.sender);
-        if (typeof channel !== 'string' || channel.length === 0) {
-          throw new Error('Invalid hub channel.');
-        }
-        if (!isHubChannelAllowed(channel)) {
-          throw new Error(`Hub channel "${channel}" is not allowlisted.`);
-        }
-        if (!opts.onHubInvoke) {
-          throw new Error(`No hub handler registered for channel "${channel}".`);
-        }
-        return opts.onHubInvoke(channel, payload, lifecycleContext);
-      },
-    );
-
-    ipcMain.on(BROUGHT_IPC_CHANNELS.hubSend, (event, channel: unknown, payload: unknown) => {
-      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents !== event.sender) {
-        return;
-      }
-      if (typeof channel !== 'string' || channel.length === 0) {
-        return;
-      }
-      if (!isHubChannelAllowed(channel)) {
-        return;
-      }
-      opts.onHubMessage?.(channel, payload, lifecycleContext);
-    });
-  };
-
-  const startTuioServices = async (): Promise<void> => {
-    const tuioConfig = desktop.tuio;
-    if (!tuioConfig?.enabled) {
-      return;
-    }
-
-    if (tuioConfig.wsPort !== undefined) {
-      tuioWsRelay = createTuioWebSocketRelay({
-        port: tuioConfig.wsPort,
-        host: tuioConfig.wsHost ?? '127.0.0.1',
-      });
-      await tuioWsRelay.start();
-    }
-
-    tuioReceiver = createTuioUdpReceiver({
-      port: tuioConfig.udpPort ?? 3333,
-      host: tuioConfig.udpHost ?? '0.0.0.0',
-      onFrame: (frame) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send(BROUGHT_IPC_CHANNELS.tuioFrame, frame);
-        }
-        tuioWsRelay?.broadcastFrame(frame);
-      },
-    });
-    await tuioReceiver.start();
-  };
-
-  const stopTuioServices = async (): Promise<void> => {
-    const receiver = tuioReceiver;
-    const relay = tuioWsRelay;
-    tuioReceiver = null;
-    tuioWsRelay = null;
-    await Promise.all([receiver?.stop(), relay?.stop()]);
+    registerSteamIpcHandlers(ipcMain, () => steamBridge, ensureSender);
   };
 
   const powerMonitorCleanup: Array<() => void> = [];
@@ -1669,7 +1551,7 @@ export function createBroughtDesktopApp(
     const displays = listBroughtDisplays(screen);
     const targetDisplay = resolveTargetDisplay(screen, desktop.display);
 
-    if (!restoredPersistedState && desktop.persistWindowState && smokeMs === null && !desktop.kiosk) {
+    if (!restoredPersistedState && desktop.persistWindowState && smokeMs === null) {
       restoredPersistedState = true;
       const saved = loadPersistedWindowState(getWindowStatePath());
       if (saved !== null) {
@@ -1683,21 +1565,20 @@ export function createBroughtDesktopApp(
       }
     }
 
-    const startKiosk = desktop.kiosk === true;
-    const startBorderless = !startKiosk && currentMode === 'borderless';
-    const startFullscreen = !startKiosk && currentMode === 'fullscreen';
+    const startBorderless = currentMode === 'borderless';
+    const startFullscreen = currentMode === 'fullscreen';
     const iconPath = desktop.icon ? path.resolve(projectDir, desktop.icon) : undefined;
 
     const initialWidth = windowedBounds.width;
     const initialHeight = windowedBounds.height;
     const initialX =
-      startKiosk || startBorderless || startFullscreen
+      startBorderless || startFullscreen
         ? targetDisplay.bounds.x
         : windowedBounds.x ??
           targetDisplay.workArea.x +
             Math.max(0, Math.floor((targetDisplay.workArea.width - initialWidth) / 2));
     const initialY =
-      startKiosk || startBorderless || startFullscreen
+      startBorderless || startFullscreen
         ? targetDisplay.bounds.y
         : windowedBounds.y ??
           targetDisplay.workArea.y +
@@ -1714,13 +1595,7 @@ export function createBroughtDesktopApp(
       resizable: desktop.resizable,
       frame: true,
       fullscreenable: true,
-      kiosk: startKiosk,
-      fullscreen:
-        startKiosk
-          ? true
-          : platform === 'darwin'
-            ? startFullscreen
-            : startBorderless || startFullscreen,
+      fullscreen: platform === 'darwin' ? startFullscreen : startBorderless || startFullscreen,
       simpleFullscreen: platform === 'darwin' ? startBorderless : false,
       autoHideMenuBar: true,
       backgroundColor: desktop.backgroundColor,
@@ -1799,10 +1674,7 @@ export function createBroughtDesktopApp(
         msg,
       );
       if (smokeMs === null && details.reason !== 'clean-exit' && !win.isDestroyed()) {
-        // Release exclusive/kiosk lock so players are never stranded on a frozen fullscreen shell.
-        if (win.isKiosk()) {
-          win.setKiosk(false);
-        }
+        // Release fullscreen so players are never stranded on a frozen fullscreen shell.
         if (platform === 'darwin' && win.isSimpleFullScreen()) {
           win.setSimpleFullScreen(false);
         }
@@ -1907,7 +1779,7 @@ export function createBroughtDesktopApp(
     }
     process.off('uncaughtException', onUncaughtException);
     process.off('unhandledRejection', onUnhandledRejection);
-    void stopTuioServices();
+    steamBridge.dispose();
     void opts.onWillQuit?.(lifecycleContext);
     // Stop and flush rotating file logs LAST (Bring Engine shutdown discipline).
     logManager?.dispose();
@@ -1915,7 +1787,32 @@ export function createBroughtDesktopApp(
 
   const ready = app.whenReady().then(async () => {
     attachPowerMonitorListeners();
-    await startTuioServices();
+    steamBridge = await createSteamMainBridge(config.steam, {
+      loader: opts.steamLoader,
+      onWarn: (message) => {
+        const nowMs = Date.now();
+        void Promise.resolve(
+          getLogManager().append([
+            {
+              timestampMs: nowMs,
+              level: 'warn',
+              category: 'steam',
+              message,
+              formatted: `[${new Date(nowMs).toISOString()}] [WARN ] [steam] ${message}`,
+            },
+          ]),
+        ).catch(() => {});
+      },
+    });
+    if (steamBridge.shouldRestart) {
+      app.quit();
+      return new Promise<BrowserWindow>(() => {
+        // Relaunch requested by Steam RestartAppIfNecessary.
+      });
+    }
+    if (steamBridge.available && config.steam?.overlaySafe !== false) {
+      steamBridge.enableElectronOverlay();
+    }
     app.on('activate', () => {
       if (ElectronBrowserWindow.getAllWindows().length === 0) {
         void createMainWindow();
@@ -1936,8 +1833,6 @@ export function createBroughtDesktopApp(
     setCursorVisible: (visible) => applyCursorVisibility(mainWindow, visible),
     getDisplays: () => listBroughtDisplays(screen),
     moveToDisplay: (selector) => moveWindowToDisplay(mainWindow, selector),
-    getTuioReceiver: () => tuioReceiver,
-    getTuioWebSocketRelay: () => tuioWsRelay,
-    sendHubMessage,
+    getSteam: () => steamBridge,
   };
 }

@@ -299,7 +299,7 @@ export function extractSchemeHostname(requestUrl: string): string | null {
  * Accepts either:
  * - A single `distWebDir: string` (backwards-compatible single-game hosting), OR
  * - A `resolveRoot: (hostname: string) => string | null` function for multi-host
- *   `brought://<host>/...` routing (e.g. `brought://hub/*`, `brought://game-<slug>/*`)
+ *   `brought://<host>/...` routing (e.g. `brought://app/*`, `brought://dlc-<slug>/*`)
  *   with strict independent per-host path & symlink jailing.
  *
  * Call after `app.whenReady()`.
