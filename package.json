@@ -1,7 +1,7 @@
 {
   "name": "brought",
   "version": "0.2.2",
-  "description": "Deterministic 2D/3D TypeScript game engine built on Ritmo ECS, PixiJS v8 + @pixi/3d (WebGPU-first), Rapier physics, and Vite + Electron.",
+  "description": "Steam-first, Web-ready deterministic 2D/3D TypeScript game engine built on Ritmo ECS, PixiJS v8 (WebGPU-first, opt-in 3D), Electron + Steamworks, and Vite.",
   "license": "MIT",
   "author": "bratyxd",
   "type": "module",
@@ -26,8 +26,8 @@
     "LICENSE"
   ],
   "sideEffects": [
-    "./dist/render/**",
-    "./dist/audio/**",
+    "./dist/render3d/**",
+    "./dist/audio/index.js",
     "./dist/electron/main.js",
     "./dist/electron/preload.cjs"
   ],
@@ -46,6 +46,11 @@
       "types": "./dist/render/index.d.ts",
       "brought-dev": "./src/render/index.ts",
       "import": "./dist/render/index.js"
+    },
+    "./render3d": {
+      "types": "./dist/render3d/index.d.ts",
+      "brought-dev": "./src/render3d/index.ts",
+      "import": "./dist/render3d/index.js"
     },
     "./physics2d": {
       "types": "./dist/physics2d/index.d.ts",
@@ -67,16 +72,6 @@
       "brought-dev": "./src/audio/procedural.ts",
       "import": "./dist/audio/procedural.js"
     },
-    "./wall": {
-      "types": "./dist/wall/index.d.ts",
-      "brought-dev": "./src/wall/index.ts",
-      "import": "./dist/wall/index.js"
-    },
-    "./wall/sim": {
-      "types": "./dist/wall/sim.d.ts",
-      "brought-dev": "./src/wall/sim.ts",
-      "import": "./dist/wall/sim.js"
-    },
     "./logging": {
       "types": "./dist/logging/index.d.ts",
       "brought-dev": "./src/logging/index.ts",
@@ -87,10 +82,10 @@
       "brought-dev": "./src/save/index.ts",
       "import": "./dist/save/index.js"
     },
-    "./liveops": {
-      "types": "./dist/liveops/index.d.ts",
-      "brought-dev": "./src/liveops/index.ts",
-      "import": "./dist/liveops/index.js"
+    "./steam": {
+      "types": "./dist/steam/index.d.ts",
+      "brought-dev": "./src/steam/index.ts",
+      "import": "./dist/steam/index.js"
     },
     "./electron": {
       "types": "./dist/electron/index.d.ts",
@@ -131,9 +126,6 @@
     "check": "pnpm run typecheck && pnpm run lint && pnpm run test"
   },
   "dependencies": {
-    "@dimforge/rapier2d-compat": "0.21.0",
-    "@dimforge/rapier3d-compat": "0.21.0",
-    "@pixi/3d": "0.2.1",
     "@pixi/sound": "6.2.0",
     "@typeonce/oxlint-plugin-ritmo": "0.30.0",
     "@typeonce/ritmo": "0.30.0",
@@ -147,6 +139,9 @@
     "zod": "4.6.7"
   },
   "peerDependencies": {
+    "@dimforge/rapier2d-compat": ">=0.21.0",
+    "@dimforge/rapier3d-compat": ">=0.21.0",
+    "@pixi/3d": ">=0.2.1",
     "@typeonce/ritmo-tools": "0.30.0",
     "@vitest/browser-playwright": ">=5.0.0",
     "electron": ">=40.0.0",
@@ -154,11 +149,21 @@
     "oxlint": ">=1.86.0",
     "oxlint-tsgolint": ">=7.0.0",
     "playwright": ">=1.40.0",
+    "steamworks.js": ">=0.3.0",
     "typescript": ">=5.9.0",
     "vite": ">=8.0.0",
     "vitest": ">=5.0.0"
   },
   "peerDependenciesMeta": {
+    "@dimforge/rapier2d-compat": {
+      "optional": true
+    },
+    "@dimforge/rapier3d-compat": {
+      "optional": true
+    },
+    "@pixi/3d": {
+      "optional": true
+    },
     "@typeonce/ritmo-tools": {
       "optional": true
     },
@@ -180,6 +185,9 @@
     "playwright": {
       "optional": true
     },
+    "steamworks.js": {
+      "optional": true
+    },
     "typescript": {
       "optional": true
     },
@@ -191,6 +199,9 @@
     }
   },
   "devDependencies": {
+    "@dimforge/rapier2d-compat": "0.21.0",
+    "@dimforge/rapier3d-compat": "0.21.0",
+    "@pixi/3d": "0.2.1",
     "@typeonce/ritmo-tools": "0.30.0",
     "@types/node": "24.19.5",
     "@types/web": "0.0.369",

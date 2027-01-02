@@ -115,7 +115,6 @@
           "enum": ["no-user-gesture-required", "default"],
           "default": "default"
         },
-        "kiosk": { "type": "boolean", "default": false },
         "display": {
           "oneOf": [
             { "type": "string", "enum": ["primary", "external"] },
@@ -136,29 +135,20 @@
           "default": ["fullscreen", "pointerLock"]
         },
         "persistWindowState": { "type": "boolean", "default": true },
-        "singleInstance": { "type": "boolean", "default": true },
-        "tuio": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": { "type": "boolean", "default": false },
-            "udpPort": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 3333 },
-            "udpHost": { "type": "string", "default": "0.0.0.0" },
-            "wsPort": { "type": "integer", "minimum": 0, "maximum": 65535 },
-            "wsHost": { "type": "string", "default": "127.0.0.1" }
-          }
-        },
-        "hub": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "enabled": { "type": "boolean", "default": false },
-            "allowedChannels": {
-              "type": "array",
-              "items": { "type": "string" }
-            }
-          }
-        }
+        "singleInstance": { "type": "boolean", "default": true }
+      }
+    },
+    "steam": {
+      "type": "object",
+      "description": "Steam / Steamworks SDK desktop integration settings.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "appId": { "type": "integer", "minimum": 1 },
+        "restartAppIfNecessary": { "type": "boolean", "default": false },
+        "cloudSaves": { "type": "boolean", "default": false },
+        "steamIdScopedStorage": { "type": "boolean", "default": true },
+        "overlaySafe": { "type": "boolean", "default": true }
       }
     },
     "web": {
@@ -199,17 +189,6 @@
         },
         "maxUncompressedBytes": { "type": "integer", "minimum": 1024, "default": 16777216 },
         "backupOnWrite": { "type": "boolean", "default": true }
-      }
-    },
-    "liveops": {
-      "type": "object",
-      "description": "OOP LiveOps / Meta layer defaults for brought/liveops.",
-      "additionalProperties": false,
-      "properties": {
-        "enabled": { "type": "boolean", "default": false },
-        "storageKey": { "type": "string", "minLength": 1, "default": "liveops-state" },
-        "remoteConfigUrl": { "type": "string", "format": "uri" },
-        "syncIntervalMs": { "type": "integer", "minimum": 1000 }
       }
     }
   }

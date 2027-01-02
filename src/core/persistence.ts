@@ -1,17 +1,19 @@
-import * as Result from '@typeonce/ritmo/Result';
-import type { Runtime } from '@typeonce/ritmo/Runtime';
-import * as Snapshot from '@typeonce/ritmo/Snapshot';
-import type { z } from 'zod';
-
 import type {
   SaveSlotEnvelope,
   SaveSlotMeta,
+  SaveStorageBackend,
+  SaveStorageService,
+} from '../shared/types';
+
+export type {
+  SaveSlotEnvelope,
+  SaveSlotMeta,
+  SaveStorageBackend,
   SaveStorageService,
 } from '../shared/types';
 
 const SLOT_PREFIX = 'slots/';
 const SLOT_SUFFIX = '.json';
-const DEFAULT_EPOCH_ISO = '1970-01-01T00:00:00.000Z';
 
 function compareCodeUnit(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -81,7 +83,7 @@ function parseSlotEnvelope<TSnapshot = unknown>(
 
 interface RawStorageAdapter {
   readonly isHeadless: boolean;
-  readonly backend: SaveStorageService['backend'];
+  readonly backend: SaveStorageBackend;
   readRaw(key: string): Promise<string | null>;
   writeRaw(key: string, data: string): Promise<void>;
   removeRaw(key: string): Promise<void>;
@@ -168,9 +170,9 @@ function buildSaveStorageService(
  * Creates a zero-DOM, in-memory {@link SaveStorageService} for headless Node
  * Vitest suites, deterministic bots, and preview sandboxes.
  *
- * For browser/desktop host persistence (`createAutoSaveStore`, IndexedDB,
- * `localStorage`, Electron `userData`, and 3-lane CRC32/gzip/chunked `.bak`
- * recovery), import from `brought/save`.
+ * For browser/desktop/Steam host persistence (`createAutoSaveStore`, IndexedDB,
+ * `localStorage`, Electron `userData`, Steam Cloud, and 3-lane CRC32/gzip/chunked
+ * `.bak` recovery with `createGameSaveCoordinator`), import from `brought/save`.
  */
 export function createMemorySaveStore(
   initial?: Readonly<Record<string, string>>,
@@ -207,332 +209,4 @@ export function createMemorySaveStore(
       return Promise.resolve(keys);
     },
   });
-}
-
-// ── Save Slot Manager (Envelopes, Snapshot Save/Restore, Settings/Keybinds) ─
-
-/** Optional game-level metadata attached when saving a runtime slot. */
-export interface SaveSlotWriteMeta {
-  readonly label?: string;
-  readonly playtimeSteps?: number;
-  readonly playtimeSeconds?: number;
-  readonly extra?: Readonly<Record<string, unknown>>;
-}
-
-/** Options for {@link createSaveSlotManager}. */
-export interface SaveSlotManagerOptions {
-  /** Envelope container format version (defaults to `1`). */
-  readonly formatVersion?: number;
-  /** Default schema version stamped onto slot metadata when runtime has no migrations. */
-  readonly schemaVersion?: number;
-  /** Default Ritmo schema fingerprint stamped when runtime snapshot has none. */
-  readonly schemaFingerprint?: string;
-  /** Raw storage key for user settings JSON (defaults to `'settings.json'`). */
-  readonly settingsKey?: string;
-  /** Raw storage key for keybind overrides JSON (defaults to `'keybinds.json'`). */
-  readonly keybindsKey?: string;
-  /**
-   * Injectable ISO-8601 timestamp provider. Defaults to the pure deterministic
-   * epoch `'1970-01-01T00:00:00.000Z'` so `brought/core` stays 100% free of
-   * wall-clock calls; pass a host clock in view/meta code or use `brought/save`.
-   */
-  readonly nowIso?: () => string;
-}
-
-/** Structured error union returned by {@link SaveSlotManager} operations. */
-export type SaveSlotError =
-  | {
-      readonly _tag: 'SnapshotSaveFailed';
-      readonly slotId: string;
-      readonly error: Snapshot.SnapshotError;
-    }
-  | { readonly _tag: 'SlotNotFound'; readonly slotId: string }
-  | {
-      readonly _tag: 'CorruptSlot';
-      readonly slotId: string;
-      readonly message: string;
-    }
-  | {
-      readonly _tag: 'RestoreFailed';
-      readonly slotId: string;
-      readonly error: Snapshot.RestoreError;
-    }
-  | {
-      readonly _tag: 'ValidationFailed';
-      readonly key: string;
-      readonly issues: readonly z.core.$ZodIssue[];
-    }
-  | {
-      readonly _tag: 'StorageIoFailed';
-      readonly key: string;
-      readonly message: string;
-    };
-
-/** High-level persistence manager built atop {@link SaveStorageService}. */
-export interface SaveSlotManager {
-  readonly storage: SaveStorageService;
-  /** Captures `Snapshot.save(runtime)` + checksum and writes a versioned {@link SaveSlotEnvelope}. */
-  saveRuntime(
-    slotId: string,
-    runtime: Runtime<any, any, any, any, any>,
-    meta?: SaveSlotWriteMeta,
-  ): Promise<Result.Result<SaveSlotMeta, SaveSlotError>>;
-  /** Loads a save slot envelope and restores it into `runtime` via `Snapshot.restore` (running any configured `Snapshot.migrations`). */
-  loadRuntime(
-    slotId: string,
-    runtime: Runtime<any, any, any, any, any>,
-  ): Promise<
-    Result.Result<SaveSlotEnvelope<Snapshot.WorldSnapshot>, SaveSlotError>
-  >;
-  /** Lists all persisted save slot metadata entries in deterministic sorted order. */
-  listSlots(): Promise<readonly SaveSlotMeta[]>;
-  /** Checks whether `slotId` exists in storage. */
-  hasSlot(slotId: string): Promise<boolean>;
-  /** Deletes a persisted save slot. */
-  deleteSlot(slotId: string): Promise<void>;
-  /** Persists validated JSON settings (e.g. audio mix, graphics, accessibility). */
-  saveSettings<T>(
-    settings: T,
-    schema?: z.ZodType<T>,
-  ): Promise<Result.Result<void, SaveSlotError>>;
-  /** Loads and validates persisted settings, returning `fallback` when absent. */
-  loadSettings<T>(
-    schema: z.ZodType<T>,
-    fallback: T,
-  ): Promise<Result.Result<T, SaveSlotError>>;
-  /** Persists validated JSON keybind / controller rebind mappings. */
-  saveKeybinds<T>(
-    keybinds: T,
-    schema?: z.ZodType<T>,
-  ): Promise<Result.Result<void, SaveSlotError>>;
-  /** Loads and validates persisted keybind mappings, returning `fallback` when absent. */
-  loadKeybinds<T>(
-    schema: z.ZodType<T>,
-    fallback: T,
-  ): Promise<Result.Result<T, SaveSlotError>>;
-}
-
-/**
- * Creates a high-level {@link SaveSlotManager} coordinating Ritmo
- * `Snapshot.save` / `Snapshot.restore` (with schema migrations), versioned
- * slot envelopes, settings JSON, and keybind JSON over any {@link SaveStorageService}.
- */
-export function createSaveSlotManager(
-  storage: SaveStorageService,
-  options: SaveSlotManagerOptions = {},
-): SaveSlotManager {
-  const formatVersion = options.formatVersion ?? 1;
-  const settingsKey = options.settingsKey ?? 'settings.json';
-  const keybindsKey = options.keybindsKey ?? 'keybinds.json';
-  const nowIso = options.nowIso ?? (() => DEFAULT_EPOCH_ISO);
-
-  const saveJsonDoc = async <T>(
-    key: string,
-    value: T,
-    schema?: z.ZodType<T>,
-  ): Promise<Result.Result<void, SaveSlotError>> => {
-    let payload: unknown = value;
-    if (schema !== undefined) {
-      const parsed = schema.safeParse(value);
-      if (!parsed.success) {
-        return Result.failure({
-          _tag: 'ValidationFailed',
-          key,
-          issues: parsed.error.issues,
-        });
-      }
-      payload = parsed.data;
-    }
-    try {
-      await storage.writeRaw(key, JSON.stringify(payload));
-      return Result.success(undefined);
-    } catch (err) {
-      return Result.failure({
-        _tag: 'StorageIoFailed',
-        key,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-  };
-
-  const loadJsonDoc = async <T>(
-    key: string,
-    schema: z.ZodType<T>,
-    fallback: T,
-  ): Promise<Result.Result<T, SaveSlotError>> => {
-    let raw: string | null;
-    try {
-      raw = await storage.readRaw(key);
-    } catch (err) {
-      return Result.failure({
-        _tag: 'StorageIoFailed',
-        key,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-    if (raw === null) {
-      return Result.success(fallback);
-    }
-    let decoded: unknown;
-    try {
-      decoded = JSON.parse(raw);
-    } catch (err) {
-      return Result.failure({
-        _tag: 'StorageIoFailed',
-        key,
-        message: `Invalid JSON in "${key}": ${err instanceof Error ? err.message : String(err)}`,
-      });
-    }
-    const parsed = schema.safeParse(decoded);
-    if (!parsed.success) {
-      return Result.failure({
-        _tag: 'ValidationFailed',
-        key,
-        issues: parsed.error.issues,
-      });
-    }
-    return Result.success(parsed.data);
-  };
-
-  return {
-    storage,
-    async saveRuntime(
-      slotId: string,
-      runtime: Runtime<any, any, any, any, any>,
-      metaOptions: SaveSlotWriteMeta = {},
-    ): Promise<Result.Result<SaveSlotMeta, SaveSlotError>> {
-      const saved = Snapshot.save(runtime);
-      if (!saved.ok) {
-        return Result.failure({
-          _tag: 'SnapshotSaveFailed',
-          slotId,
-          error: saved.error,
-        });
-      }
-      const checksumResult = Snapshot.checksum(runtime);
-      const checksum = checksumResult.ok ? checksumResult.value : undefined;
-      const schemaFingerprint =
-        saved.value.schema ?? options.schemaFingerprint;
-      const schemaVersion =
-        saved.value.gameVersion > 0
-          ? saved.value.gameVersion
-          : (options.schemaVersion ?? saved.value.gameVersion);
-
-      const meta: SaveSlotMeta = {
-        slotId,
-        savedAt: nowIso(),
-        schemaVersion,
-        ...(schemaFingerprint !== undefined ? { schemaFingerprint } : {}),
-        ...(checksum !== undefined ? { checksum } : {}),
-        ...(metaOptions.label !== undefined ? { label: metaOptions.label } : {}),
-        ...(metaOptions.playtimeSteps !== undefined
-          ? { playtimeSteps: metaOptions.playtimeSteps }
-          : {}),
-        ...(metaOptions.playtimeSeconds !== undefined
-          ? { playtimeSeconds: metaOptions.playtimeSeconds }
-          : {}),
-        ...(metaOptions.extra !== undefined ? { extra: metaOptions.extra } : {}),
-      };
-
-      const envelope: SaveSlotEnvelope<Snapshot.WorldSnapshot> = {
-        formatVersion,
-        meta,
-        snapshot: saved.value,
-      };
-
-      try {
-        await storage.saveSlot(slotId, envelope);
-      } catch (err) {
-        return Result.failure({
-          _tag: 'StorageIoFailed',
-          key: slotId,
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
-
-      return Result.success(meta);
-    },
-    async loadRuntime(
-      slotId: string,
-      runtime: Runtime<any, any, any, any, any>,
-    ): Promise<
-      Result.Result<SaveSlotEnvelope<Snapshot.WorldSnapshot>, SaveSlotError>
-    > {
-      let exists: boolean;
-      try {
-        exists = await storage.hasSlot(slotId);
-      } catch (err) {
-        return Result.failure({
-          _tag: 'StorageIoFailed',
-          key: slotId,
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
-      if (!exists) {
-        return Result.failure({ _tag: 'SlotNotFound', slotId });
-      }
-
-      let envelope: SaveSlotEnvelope<Snapshot.WorldSnapshot> | null;
-      try {
-        envelope = await storage.loadSlot<Snapshot.WorldSnapshot>(slotId);
-      } catch (err) {
-        return Result.failure({
-          _tag: 'StorageIoFailed',
-          key: slotId,
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
-      if (envelope === null) {
-        return Result.failure({
-          _tag: 'CorruptSlot',
-          slotId,
-          message: `Save slot "${slotId}" could not be parsed as a valid SaveSlotEnvelope.`,
-        });
-      }
-
-      const restored = Snapshot.restore(runtime, envelope.snapshot);
-      if (!restored.ok) {
-        return Result.failure({
-          _tag: 'RestoreFailed',
-          slotId,
-          error: restored.error,
-        });
-      }
-
-      return Result.success(envelope);
-    },
-    listSlots(): Promise<readonly SaveSlotMeta[]> {
-      return storage.listSlots();
-    },
-    hasSlot(slotId: string): Promise<boolean> {
-      return storage.hasSlot(slotId);
-    },
-    deleteSlot(slotId: string): Promise<void> {
-      return storage.deleteSlot(slotId);
-    },
-    saveSettings<T>(
-      settings: T,
-      schema?: z.ZodType<T>,
-    ): Promise<Result.Result<void, SaveSlotError>> {
-      return saveJsonDoc(settingsKey, settings, schema);
-    },
-    loadSettings<T>(
-      schema: z.ZodType<T>,
-      fallback: T,
-    ): Promise<Result.Result<T, SaveSlotError>> {
-      return loadJsonDoc(settingsKey, schema, fallback);
-    },
-    saveKeybinds<T>(
-      keybinds: T,
-      schema?: z.ZodType<T>,
-    ): Promise<Result.Result<void, SaveSlotError>> {
-      return saveJsonDoc(keybindsKey, keybinds, schema);
-    },
-    loadKeybinds<T>(
-      schema: z.ZodType<T>,
-      fallback: T,
-    ): Promise<Result.Result<T, SaveSlotError>> {
-      return loadJsonDoc(keybindsKey, schema, fallback);
-    },
-  };
 }

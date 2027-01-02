@@ -18,8 +18,8 @@ export type BroughtWindowMode = 'borderless' | 'windowed' | 'fullscreen';
 /**
  * Supported hardware-accelerated GPU rendering backends.
  *
- * Brought intentionally excludes `'canvas'` so filters, meshes, and `@pixi/3d`
- * never silently degrade into an unsupported software 2D backend.
+ * Brought intentionally excludes `'canvas'` so filters, meshes, and optional 3D
+ * views never silently degrade into an unsupported software 2D backend.
  */
 export type BroughtRendererBackend = 'webgpu' | 'webgl';
 
@@ -76,7 +76,99 @@ export const DEFAULT_BROUGHT_RENDERER_CONFIG = {
 } as const satisfies Required<Omit<BroughtRendererConfig, 'resolution'>>;
 
 /**
- * Target display selector for multi-monitor & wall-projector Electron launches.
+ * Self-hosted Draco decoder URL pair for offline 3D glTF/GLB loading (`brought/render3d`).
+ */
+export interface BroughtDracoDecoderUrls {
+  readonly jsUrl?: string;
+  readonly wasmUrl?: string;
+}
+
+/**
+ * Draco decoder URL configuration for offline / self-hosted Steam & Web 3D builds.
+ *
+ * Pass either a base directory URL (e.g. `'./draco'` or `'/draco'`, resolving
+ * `draco_wasm_wrapper.js` and `draco_decoder.wasm`) or explicit `{ jsUrl, wasmUrl }`
+ * overrides.
+ */
+export type BroughtDracoDecoderPathConfig = string | BroughtDracoDecoderUrls;
+
+/**
+ * Callback invoked whenever the renderer canvas resizes.
+ */
+export type BroughtRendererResizeListener = (
+  width: number,
+  height: number,
+) => void;
+
+/**
+ * Diagnostic payload forwarded to renderer context-loss and context-restored listeners.
+ */
+export interface BroughtRendererContextEvent {
+  readonly backend: BroughtRendererBackend;
+  readonly reason?: string;
+  readonly nativeEvent?: unknown;
+}
+
+/**
+ * Listener invoked on GPU/WebGL context loss or restoration.
+ */
+export type BroughtRendererContextListener = (
+  event: BroughtRendererContextEvent,
+) => void;
+
+/**
+ * Runtime-agnostic 2D renderer initialization options shared by `brought/render`
+ * (zero `@pixi/3d` imports or 3D fields).
+ */
+export interface BroughtRenderer2DOptions extends BroughtRendererConfig {
+  /** Logical canvas width in CSS pixels (ignored when `resizeTo` is active). */
+  readonly width?: number;
+  /** Logical canvas height in CSS pixels (ignored when `resizeTo` is active). */
+  readonly height?: number;
+  /**
+   * Whether `app.ticker` should start automatically.
+   *
+   * Defaults to `false` so Ritmo's fixed-step loop owns frame timing cleanly and calls
+   * `renderer.renderFrame()`.
+   */
+  readonly autoStart?: boolean;
+  /**
+   * Pass `releaseGlobalResources: true` to `app.destroy(...)` when tearing down and
+   * recreating an application in the same tab. Defaults to `false`.
+   */
+  readonly releaseGlobalResourcesOnDispose?: boolean;
+  /**
+   * Remove the canvas element from the DOM during `dispose()`. Defaults to `true`.
+   */
+  readonly removeViewOnDispose?: boolean;
+}
+
+/**
+ * Runtime-agnostic 3D renderer options extending {@link BroughtRenderer2DOptions}
+ * for `brought/render3d` (`@pixi/3d` View3D + Draco configuration).
+ */
+export interface BroughtRenderer3DOptions<
+  TView3DOptions = Readonly<Record<string, unknown>>,
+> extends BroughtRenderer2DOptions {
+  /**
+   * Enable the `@pixi/3d` 3D pipeline by mounting a `View3D` between `background2d`
+   * and `world2d`, plus a dedicated `world3d` child container inside `view3d.root`.
+   */
+  readonly enable3D?: boolean;
+  /**
+   * Optional overrides forwarded to `new View3D(...)` when 3D is enabled.
+   * Defaults `toneMapping` to `'aces'` and `autoResize` to `true` (unless explicit width/height are given).
+   */
+  readonly view3d?: TView3DOptions;
+  /**
+   * Configure self-hosted Draco decoder URLs before initialization so desktop/offline
+   * builds never fetch decoders from Google's CDN.
+   */
+  readonly dracoDecoderPath?: BroughtDracoDecoderPathConfig;
+}
+
+/**
+ * Target display selector for multi-monitor desktop & Steam PC launches.
  *
  * - `'primary'`: OS primary display (default).
  * - `'external'`: First non-primary display (falls back to primary if only one display is attached).
@@ -87,90 +179,10 @@ export type BroughtDisplaySelector = 'primary' | 'external' | number;
 /**
  * Chromium media autoplay policy configured before `app.whenReady()`.
  *
- * - `'no-user-gesture-required'`: Allows unattended kiosk/wall audio without a click.
+ * - `'no-user-gesture-required'`: Allows desktop/Steam games to play intro/menu audio immediately on launch.
  * - `'default'`: Standard Chromium autoplay behavior.
  */
 export type BroughtAutoplayPolicy = 'no-user-gesture-required' | 'default';
-
-/**
- * TUIO 1.1 OSC profile address supported by Brought wall input.
- */
-export type TuioProfile = '/tuio/2Dcur' | '/tuio/2Dobj' | '/tuio/2Dblb';
-
-/**
- * Normalized 2D TUIO 1.1 cursor contact (`/tuio/2Dcur`).
- */
-export interface TuioCursor {
-  readonly sessionId: number;
-  readonly x: number;
-  readonly y: number;
-  readonly vx: number;
-  readonly vy: number;
-  readonly accel: number;
-}
-
-/**
- * Normalized 2D TUIO 1.1 fiducial object (`/tuio/2Dobj`).
- */
-export interface TuioObject {
-  readonly sessionId: number;
-  readonly classId: number;
-  readonly x: number;
-  readonly y: number;
-  readonly angle: number;
-  readonly vx: number;
-  readonly vy: number;
-  readonly vAngle: number;
-  readonly accel: number;
-  readonly rotAccel: number;
-}
-
-/**
- * Normalized 2D TUIO 1.1 blob contact (`/tuio/2Dblb`).
- */
-export interface TuioBlob {
-  readonly sessionId: number;
-  readonly x: number;
-  readonly y: number;
-  readonly angle: number;
-  readonly width: number;
-  readonly height: number;
-  readonly area: number;
-  readonly vx: number;
-  readonly vy: number;
-  readonly vAngle: number;
-  readonly accel: number;
-  readonly rotAccel: number;
-}
-
-/**
- * Atomic TUIO 1.1 frame committed on `fseq`.
- * Plain JSON-serializable so it crosses Electron IPC, `postMessage`, and WebSocket cleanly.
- */
-export interface TuioFrame {
-  readonly profile: TuioProfile;
-  readonly fseq: number;
-  readonly source: string | null;
-  readonly timestamp: number;
-  readonly cursors: readonly TuioCursor[];
-  readonly objects: readonly TuioObject[];
-  readonly blobs: readonly TuioBlob[];
-}
-
-/**
- * Diagnostic status reported by the main-process TUIO UDP/WebSocket bridge.
- */
-export interface TuioBridgeStatus {
-  readonly enabled: boolean;
-  readonly listening: boolean;
-  readonly udpPort: number | null;
-  readonly udpHost: string | null;
-  readonly wsPort: number | null;
-  readonly packetsReceived: number;
-  readonly framesEmitted: number;
-  readonly activeCursors: number;
-  readonly lastFrameAt: number | null;
-}
 
 /**
  * Serializable monitor descriptor returned by Electron display helpers.
@@ -199,29 +211,94 @@ export interface BroughtDisplayInfo {
 }
 
 /**
- * Optional built-in TUIO 1.1 UDP receiver & WebSocket relay configuration for Electron shells.
+ * Steam / Steamworks SDK desktop integration configuration (`brought.config.json`).
  */
-export interface BroughtTuioConfig {
-  /** Enable the main-process TUIO 1.1 UDP receiver. Defaults to `false`. */
+export interface BroughtSteamConfig {
+  /** Enable Steamworks SDK initialization in Electron desktop builds. Defaults to `false`. */
   readonly enabled?: boolean;
-  /** UDP listen port. Defaults to `3333`. */
-  readonly udpPort?: number;
-  /** UDP bind address. Defaults to `'0.0.0.0'`. */
-  readonly udpHost?: string;
-  /** Optional local WebSocket relay port for browser dev/Playwright clients. */
-  readonly wsPort?: number;
-  /** Optional WebSocket relay bind address. Defaults to `'127.0.0.1'`. */
-  readonly wsHost?: string;
+  /** Numeric Steam App ID (e.g. `480` for Spacewar local dev testing). */
+  readonly appId?: number;
+  /**
+   * Call Steam's `RestartAppIfNecessary(appId)` during Electron startup when launched outside Steam.
+   * Defaults to `false` in development; recommended `true` for Steam depot builds.
+   */
+  readonly restartAppIfNecessary?: boolean;
+  /** Enable Steam Cloud (`ISteamRemoteStorage`) save sync integration. Defaults to `false`. */
+  readonly cloudSaves?: boolean;
+  /** Scope local `userData` save directories by active Steam64 ID on multi-account PCs. Defaults to `true`. */
+  readonly steamIdScopedStorage?: boolean;
+  /** Apply Steam Overlay-compatible GPU/window presentation flags in Electron. Defaults to `true`. */
+  readonly overlaySafe?: boolean;
 }
 
 /**
- * Optional multi-game host shell (hub) IPC configuration for Electron shells.
+ * Active Steam user identity and runtime metadata returned by {@link BroughtSteamBridge.getUserInfo}.
  */
-export interface BroughtHubConfig {
-  /** Enable the `window.broughtDesktop.hub` IPC bridge. Defaults to `false`. */
-  readonly enabled?: boolean;
-  /** Optional allowlist of hub IPC channels permitted from the renderer. */
-  readonly allowedChannels?: readonly string[];
+export interface BroughtSteamUserInfo {
+  readonly steamId: string;
+  readonly personaName: string;
+  readonly isSteamDeck: boolean;
+  readonly appId: number;
+}
+
+/**
+ * Metadata record describing a single file persisted in Steam Cloud.
+ */
+export interface BroughtSteamCloudFileInfo {
+  readonly name: string;
+  readonly size: number;
+}
+
+/**
+ * Options for invoking Steam's gamepad on-screen keyboard (Steam Deck / Big Picture).
+ */
+export interface BroughtGamepadTextInputOptions {
+  readonly description?: string;
+  readonly existingText?: string;
+  readonly maxLength?: number;
+  readonly multiline?: boolean;
+  readonly password?: boolean;
+}
+
+/**
+ * Sandboxed Steamworks IPC bridge exposed on `window.broughtDesktop.steam`
+ * inside Steam-enabled Electron desktop shells.
+ */
+export interface BroughtSteamBridge {
+  /** Returns `true` when the Steamworks client is initialized and connected. */
+  isAvailable(): Promise<boolean>;
+  /** Returns active Steam user info (`steamId`, `personaName`, `isSteamDeck`, `appId`), or `null` when unavailable. */
+  getUserInfo(): Promise<BroughtSteamUserInfo | null>;
+  /** Returns `true` when running on Steam Deck (SteamOS / handheld Big Picture). */
+  isSteamDeck(): Promise<boolean>;
+  /** Unlock a Steam achievement by API name. Returns `true` on success. */
+  unlockAchievement(name: string): Promise<boolean>;
+  /** Clear a Steam achievement by API name. Returns `true` on success. */
+  clearAchievement(name: string): Promise<boolean>;
+  /** Query whether a Steam achievement is currently unlocked. */
+  getAchievement(name: string): Promise<boolean>;
+  /** Read an integer Steam stat by API name, or `null` when unavailable. */
+  getStatInt(name: string): Promise<number | null>;
+  /** Set an integer Steam stat by API name (call `storeStats()` to flush). Returns `true` on success. */
+  setStatInt(name: string, value: number): Promise<boolean>;
+  /** Persist modified achievements and stats to Steam servers. Returns `true` on success. */
+  storeStats(): Promise<boolean>;
+  /** Set or clear (`null` / `''`) a Steam Rich Presence key-value pair. Returns `true` on success. */
+  setRichPresence(key: string, value: string | null): Promise<boolean>;
+  /** Query whether Steam Cloud is enabled for both the user account and this app. */
+  cloudIsEnabled(): Promise<boolean>;
+  /** Read a UTF-8 file from Steam Cloud, or `null` when absent or unavailable. */
+  cloudReadFile(name: string): Promise<string | null>;
+  /** Write a UTF-8 file to Steam Cloud. Returns `true` on success. */
+  cloudWriteFile(name: string, data: string): Promise<boolean>;
+  /** Delete a file from Steam Cloud. Returns `true` on success. */
+  cloudDeleteFile(name: string): Promise<boolean>;
+  /** List files currently stored in Steam Cloud for this app. */
+  cloudListFiles(): Promise<readonly BroughtSteamCloudFileInfo[]>;
+  /** Open the Steam / Steam Deck gamepad on-screen keyboard and return submitted text, or `null` if cancelled/unavailable. */
+  showGamepadTextInput(
+    options?: BroughtGamepadTextInputOptions,
+  ): Promise<string | null>;
 }
 
 /**
@@ -279,21 +356,19 @@ export interface BroughtDesktopConfig {
   readonly icon?: string;
   /**
    * Chromium autoplay policy applied before `app.whenReady()`.
-   * Use `'no-user-gesture-required'` for unattended kiosk / interactive wall installations.
+   * Use `'no-user-gesture-required'` to play intro/menu audio immediately on desktop launch.
    * Defaults to `'default'`.
    */
   readonly autoplayPolicy?: BroughtAutoplayPolicy;
-  /** Launch the window in locked OS kiosk mode. Defaults to `false`. */
-  readonly kiosk?: boolean;
   /** Target monitor (`'primary'`, `'external'`, 0-based index, or display ID). Defaults to `'primary'`. */
   readonly display?: BroughtDisplaySelector;
-  /** Hide the OS cursor inside the window via injected CSS. Defaults to `false`. */
+  /** Hide the OS cursor inside the window via injected CSS (e.g. for custom/gamepad cursors). Defaults to `false`. */
   readonly hideCursor?: boolean;
   /** Extra Chromium command-line switches appended before `app.whenReady()`. */
   readonly chromiumSwitches?: readonly string[];
   /**
    * Throttle timers and animations while the window is unfocused/backgrounded.
-   * Set to `false` for netcode hosts or wall installations that must keep stepping when unfocused.
+   * Set to `false` for netcode hosts or desktop games that must keep stepping when unfocused.
    * Defaults to `true`.
    */
   readonly backgroundThrottling?: boolean;
@@ -312,10 +387,6 @@ export interface BroughtDesktopConfig {
    * Defaults to `true`.
    */
   readonly singleInstance?: boolean;
-  /** Optional main-process TUIO 1.1 UDP receiver & WebSocket relay configuration. */
-  readonly tuio?: BroughtTuioConfig;
-  /** Optional multi-game host shell (hub) IPC configuration. */
-  readonly hub?: BroughtHubConfig;
 }
 
 /**
@@ -337,7 +408,6 @@ export const DEFAULT_BROUGHT_DESKTOP_CONFIG = {
   scheme: 'brought',
   distWebDir: 'dist-web',
   autoplayPolicy: 'default' as BroughtAutoplayPolicy,
-  kiosk: false,
   display: 'primary' as BroughtDisplaySelector,
   hideCursor: false,
   chromiumSwitches: [] as readonly string[],
@@ -346,7 +416,7 @@ export const DEFAULT_BROUGHT_DESKTOP_CONFIG = {
   persistWindowState: true,
   singleInstance: true,
 } as const satisfies Required<
-  Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon' | 'tuio' | 'hub'>
+  Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon'>
 >;
 
 /**
@@ -380,20 +450,6 @@ export interface BroughtSaveConfig {
 }
 
 /**
- * Optional LiveOps / Meta service defaults in `brought.config.json` (consumed by `brought/liveops`).
- */
-export interface BroughtLiveOpsConfig {
-  /** Enable LiveOps meta layer wiring. Defaults to `false`. */
-  readonly enabled?: boolean;
-  /** Primary save key storing the `LiveOpsStateEnvelope`. Defaults to `'liveops-state'`. */
-  readonly storageKey?: string;
-  /** Optional HTTPS remote config endpoint (strictly offline-first when omitted). */
-  readonly remoteConfigUrl?: string;
-  /** Optional periodic remote config sync interval in ms. */
-  readonly syncIntervalMs?: number;
-}
-
-/**
  * Top-level Brought game configuration (consumed by CLI, Vite preset, Electron shell, and runtime).
  */
 export interface BroughtGameConfig {
@@ -409,6 +465,8 @@ export interface BroughtGameConfig {
   readonly renderer?: BroughtRendererConfig;
   /** Optional desktop (Electron) settings. */
   readonly desktop?: BroughtDesktopConfig;
+  /** Optional Steam / Steamworks SDK desktop integration settings. */
+  readonly steam?: BroughtSteamConfig;
   /** Optional web bundle settings. */
   readonly web?: {
     readonly base?: string;
@@ -418,8 +476,6 @@ export interface BroughtGameConfig {
   readonly logging?: BroughtLoggingConfig;
   /** Optional unified 3-lane save settings (`brought/save`). */
   readonly save?: BroughtSaveConfig;
-  /** Optional OOP LiveOps / Meta layer settings (`brought/liveops`). */
-  readonly liveops?: BroughtLiveOpsConfig;
 }
 
 /**
@@ -435,13 +491,11 @@ export interface ResolvedBroughtRendererConfig
  */
 export interface ResolvedBroughtDesktopConfig
   extends Readonly<
-    Required<Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon' | 'tuio' | 'hub'>>
+    Required<Omit<BroughtDesktopConfig, 'title' | 'appId' | 'icon'>>
   > {
   readonly title: string;
   readonly appId: string;
   readonly icon?: string;
-  readonly tuio?: BroughtTuioConfig;
-  readonly hub?: BroughtHubConfig;
 }
 
 /**
@@ -466,36 +520,6 @@ export interface ResolvedBroughtGameConfig extends BroughtGameConfig {
   readonly renderer: ResolvedBroughtRendererConfig;
   readonly desktop: ResolvedBroughtDesktopConfig;
   readonly web: ResolvedBroughtWebConfig;
-}
-
-/**
- * Sandboxed TUIO 1.1 bridge surface exposed on `window.broughtDesktop.tuio`.
- */
-export interface BroughtDesktopTuioBridge {
-  /** Subscribe to atomic TUIO 1.1 frames forwarded from the Electron main process. Returns an unsubscribe callback. */
-  onFrame(listener: (frame: TuioFrame) => void): () => void;
-  /** Query the current status of the main-process TUIO UDP receiver / WS relay. */
-  getStatus(): Promise<TuioBridgeStatus>;
-}
-
-/**
- * Envelope delivered over `window.broughtDesktop.hub.onMessage`.
- */
-export interface BroughtHubMessage {
-  readonly channel: string;
-  readonly payload?: unknown;
-}
-
-/**
- * Generic IPC bridge exposed on `window.broughtDesktop.hub` for multi-game host shells (e.g. SensorHub).
- */
-export interface BroughtDesktopHubBridge {
-  /** Invoke a host-defined hub action and await its response. */
-  invoke<T = unknown>(channel: string, payload?: unknown): Promise<T>;
-  /** Send a fire-and-forget message to the host hub shell. */
-  send(channel: string, payload?: unknown): void;
-  /** Subscribe to hub messages sent from the Electron main process. Returns an unsubscribe callback. */
-  onMessage(listener: (message: BroughtHubMessage) => void): () => void;
 }
 
 /**
@@ -613,7 +637,7 @@ export interface BroughtDesktopBridge {
   onPowerEvent?(listener: (event: BroughtPowerEvent) => void): () => void;
   /** Open an allowlisted external `https:` or `mailto:` URL in the user's default browser/client. Returns `true` if opened. */
   openExternal?(url: string): Promise<boolean>;
-  /** Toggle OS cursor visibility inside the window (`false` hides the cursor for wall/kiosk play). */
+  /** Toggle OS cursor visibility inside the window (`false` hides the OS cursor when rendering a custom or gamepad cursor). */
   setCursorVisible?(visible: boolean): Promise<boolean>;
   /** List all connected OS displays in deterministic order. */
   getDisplays?(): Promise<readonly BroughtDisplayInfo[]>;
@@ -623,16 +647,19 @@ export interface BroughtDesktopBridge {
   readonly storage?: BroughtDesktopStorageBridge;
   /** Sandboxed `userData` rotating file logger & diagnostic bundle bridge. */
   readonly logs?: BroughtDesktopLogBridge;
-  /** Optional TUIO 1.1 frame & status bridge forwarded from the main-process UDP receiver. */
-  readonly tuio?: BroughtDesktopTuioBridge;
-  /** Optional generic hub IPC bridge for multi-game shells (such as SensorHub). */
-  readonly hub?: BroughtDesktopHubBridge;
+  /** Optional Steamworks SDK IPC bridge for Steam achievements, stats, rich presence, Cloud saves, and Steam Deck OSK. */
+  readonly steam?: BroughtSteamBridge;
 }
 
 /**
  * Storage backend identifier for {@link SaveStorageService}.
  */
-export type SaveStorageBackend = 'memory' | 'web' | 'desktop' | 'custom';
+export type SaveStorageBackend =
+  | 'memory'
+  | 'web'
+  | 'desktop'
+  | 'steam-cloud'
+  | 'custom';
 
 /**
  * Metadata record describing a persisted save slot.
@@ -1286,7 +1313,7 @@ export interface TilemapData {
 
 /**
  * Runtime-agnostic 3D terrain heightfield shared between Rapier 3D heightfield
- * colliders (`brought/physics3d`) and `@pixi/3d` terrain mesh builders (`brought/render`).
+ * colliders (`brought/physics3d`) and `@pixi/3d` terrain mesh builders (`brought/render3d`).
  *
  * Grid layout:
  * - `rows`: number of vertex samples along the Z axis (`>= 2`, i.e. `rows - 1` cells).

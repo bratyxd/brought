@@ -14,12 +14,11 @@ import {
   type AudioService,
   type BroughtDesktopBridge,
   type BroughtGameConfig,
-  type BroughtHubConfig,
-  type BroughtLiveOpsConfig,
   type BroughtLoggingConfig,
   type BroughtRendererBackend,
   type BroughtSaveConfig,
-  type BroughtTuioConfig,
+  type BroughtSteamBridge,
+  type BroughtSteamConfig,
   type ProceduralNoiseOptions,
   type ProceduralPresetName,
   type ProceduralPresetOptions,
@@ -112,35 +111,6 @@ function normalizeDesktopScheme(rawScheme: string | undefined): string {
   return cleaned;
 }
 
-function normalizeTuioConfig(
-  tuio: BroughtTuioConfig | undefined,
-): BroughtTuioConfig | undefined {
-  if (tuio === undefined) {
-    return undefined;
-  }
-  return {
-    enabled: tuio.enabled ?? false,
-    udpPort: tuio.udpPort ?? 3333,
-    udpHost: tuio.udpHost ?? '0.0.0.0',
-    ...(tuio.wsPort !== undefined ? { wsPort: tuio.wsPort } : {}),
-    ...(tuio.wsHost !== undefined ? { wsHost: tuio.wsHost } : {}),
-  };
-}
-
-function normalizeHubConfig(
-  hub: BroughtHubConfig | undefined,
-): BroughtHubConfig | undefined {
-  if (hub === undefined) {
-    return undefined;
-  }
-  return {
-    enabled: hub.enabled ?? false,
-    ...(hub.allowedChannels !== undefined
-      ? { allowedChannels: [...hub.allowedChannels] }
-      : {}),
-  };
-}
-
 function cloneLoggingConfig(
   logging: BroughtLoggingConfig | undefined,
 ): BroughtLoggingConfig | undefined {
@@ -182,22 +152,34 @@ function cloneSaveConfig(
   };
 }
 
-function cloneLiveOpsConfig(
-  liveops: BroughtLiveOpsConfig | undefined,
-): BroughtLiveOpsConfig | undefined {
-  if (liveops === undefined) {
+function cloneSteamConfig(
+  steam: BroughtSteamConfig | undefined,
+): BroughtSteamConfig | undefined {
+  if (steam === undefined) {
     return undefined;
   }
+  if (
+    steam.appId !== undefined &&
+    (!Number.isSafeInteger(steam.appId) || steam.appId <= 0)
+  ) {
+    throw new RangeError(
+      `BroughtSteamConfig.appId must be a positive whole number, received ${String(steam.appId)}.`,
+    );
+  }
   return {
-    ...(liveops.enabled !== undefined ? { enabled: liveops.enabled } : {}),
-    ...(liveops.storageKey !== undefined
-      ? { storageKey: liveops.storageKey }
+    ...(steam.enabled !== undefined ? { enabled: steam.enabled } : {}),
+    ...(steam.appId !== undefined ? { appId: steam.appId } : {}),
+    ...(steam.restartAppIfNecessary !== undefined
+      ? { restartAppIfNecessary: steam.restartAppIfNecessary }
       : {}),
-    ...(liveops.remoteConfigUrl !== undefined
-      ? { remoteConfigUrl: liveops.remoteConfigUrl }
+    ...(steam.cloudSaves !== undefined
+      ? { cloudSaves: steam.cloudSaves }
       : {}),
-    ...(liveops.syncIntervalMs !== undefined
-      ? { syncIntervalMs: liveops.syncIntervalMs }
+    ...(steam.steamIdScopedStorage !== undefined
+      ? { steamIdScopedStorage: steam.steamIdScopedStorage }
+      : {}),
+    ...(steam.overlaySafe !== undefined
+      ? { overlaySafe: steam.overlaySafe }
       : {}),
   };
 }
@@ -212,7 +194,8 @@ function cloneLiveOpsConfig(
  * - WebGPU-first renderer `preference` (`['webgpu', 'webgl']`, or `['webgpu']` when
  *   `requireWebGpu: true`; `'canvas'` is strictly filtered out)
  * - Cross-synced `webgpuRequiredOnDesktop` between `renderer` and `desktop`
- * - Normalized `desktop` defaults (`scheme`, `distWebDir`, `tuio`, `hub`, switches, permissions)
+ * - Normalized `desktop` defaults (`scheme`, `distWebDir`, switches, permissions)
+ * - Optional `steam` Steamworks integration settings (validating `appId` when set)
  * - Normalized `web` bundle defaults (`base: './'`, `outDir: 'dist-web'`)
  */
 export function resolveBroughtGameConfig(
@@ -283,8 +266,6 @@ export function resolveBroughtGameConfig(
   const appId =
     config.desktop?.appId ??
     `com.brought.${id.replace(/[^a-zA-Z0-9.-]/g, '-')}`;
-  const tuio = normalizeTuioConfig(config.desktop?.tuio);
-  const hub = normalizeHubConfig(config.desktop?.hub);
 
   const desktop: ResolvedBroughtGameConfig['desktop'] = {
     ...DEFAULT_BROUGHT_DESKTOP_CONFIG,
@@ -301,13 +282,11 @@ export function resolveBroughtGameConfig(
       ...(config.desktop?.allowedPermissions ??
         DEFAULT_BROUGHT_DESKTOP_CONFIG.allowedPermissions),
     ],
-    ...(tuio !== undefined ? { tuio } : {}),
-    ...(hub !== undefined ? { hub } : {}),
   };
 
+  const steam = cloneSteamConfig(config.steam);
   const logging = cloneLoggingConfig(config.logging);
   const save = cloneSaveConfig(config.save);
-  const liveops = cloneLiveOpsConfig(config.liveops);
 
   return {
     id,
@@ -322,9 +301,9 @@ export function resolveBroughtGameConfig(
       base: config.web?.base ?? './',
       outDir: config.web?.outDir ?? 'dist-web',
     },
+    ...(steam !== undefined ? { steam } : {}),
     ...(logging !== undefined ? { logging } : {}),
     ...(save !== undefined ? { save } : {}),
-    ...(liveops !== undefined ? { liveops } : {}),
   };
 }
 
@@ -1108,4 +1087,49 @@ export function getDesktopBridge(): BroughtDesktopBridge | null {
  */
 export function isDesktopRuntime(): boolean {
   return getDesktopBridge() !== null;
+}
+
+/**
+ * Returns the Steamworks IPC bridge exposed on `window.broughtDesktop.steam`
+ * when running inside a Steam-enabled Brought desktop shell, or `undefined`
+ * in non-Steam desktop, web browser, or headless Node runtimes.
+ *
+ * Inspects `globalThis` safely without referencing `window` or DOM globals.
+ */
+export function getSteamBridge(): BroughtSteamBridge | undefined {
+  const desktop = getDesktopBridge();
+  const candidate = desktop?.steam;
+  if (typeof candidate !== 'object' || candidate === null) {
+    return undefined;
+  }
+  const steam = candidate as Partial<BroughtSteamBridge>;
+  if (
+    typeof steam.isAvailable === 'function' &&
+    typeof steam.getUserInfo === 'function' &&
+    typeof steam.isSteamDeck === 'function' &&
+    typeof steam.unlockAchievement === 'function' &&
+    typeof steam.clearAchievement === 'function' &&
+    typeof steam.getAchievement === 'function' &&
+    typeof steam.getStatInt === 'function' &&
+    typeof steam.setStatInt === 'function' &&
+    typeof steam.storeStats === 'function' &&
+    typeof steam.setRichPresence === 'function' &&
+    typeof steam.cloudIsEnabled === 'function' &&
+    typeof steam.cloudReadFile === 'function' &&
+    typeof steam.cloudWriteFile === 'function' &&
+    typeof steam.cloudDeleteFile === 'function' &&
+    typeof steam.cloudListFiles === 'function' &&
+    typeof steam.showGamepadTextInput === 'function'
+  ) {
+    return steam as BroughtSteamBridge;
+  }
+  return undefined;
+}
+
+/**
+ * Returns `true` when a valid Steamworks bridge is exposed on the Brought
+ * desktop bridge (`getSteamBridge() !== undefined`).
+ */
+export function isSteamRuntime(): boolean {
+  return getSteamBridge() !== undefined;
 }

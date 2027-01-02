@@ -67,9 +67,9 @@ export * from './gameplay';
 // Pure headless Tiled (.tmj) & LDtk (.ldtk) tilemap parsers and collider/spawn extractors
 export * from './tilemap';
 
-// Pure headless in-memory save store & deterministic save slot manager (zero DOM/localStorage/Date).
-// Note: For browser/desktop persistence (`createAutoSaveStore`, IndexedDB, localStorage, Electron `userData`)
-// and 3-lane CRC32/gzip/chunked + `.bak` recovery in host/view/meta code, use `brought/save`.
+// Pure headless in-memory save store & SaveStorageService contract (zero DOM/localStorage/Date).
+// Note: For browser/desktop/Steam persistence (`createAutoSaveStore`, IndexedDB, localStorage, Electron `userData`,
+// Steam Cloud) and 3-lane CRC32/gzip/chunked + `.bak` recovery (`createGameSaveCoordinator`), use `brought/save`.
 export * from './persistence';
 
 // Pure deterministic simulation log event schema & zero-side-effect no-op logger
@@ -92,5 +92,5 @@ export type {
   LogStats,
 } from '../logging/types';
 
-// Fixed-step clock, canonical config resolver, noop/recording audio spies, and safe desktop bridge helpers
+// Fixed-step clock, canonical config resolver, noop/recording audio spies, and safe desktop/Steam bridge helpers
 export * from './runtime';
