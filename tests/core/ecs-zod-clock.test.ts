@@ -20,7 +20,9 @@ import {
   defineGameConfig,
   entityHandleSchema,
   getDesktopBridge,
+  getSteamBridge,
   isDesktopRuntime,
+  isSteamRuntime,
   quatFromEulerY,
   quatSchema,
   randomStateSchema,
@@ -46,14 +48,20 @@ describe('brought core ECS, Zod 4 codecs, Clock & schema fragments', () => {
     expect('RitmoRender' in BroughtRoot).toBe(false);
   });
 
-  it('aligns resolveBroughtGameConfig and defineGameConfig identically including tuio, hub, and scheme normalization', () => {
+  it('aligns resolveBroughtGameConfig and defineGameConfig identically including steam and scheme normalization', () => {
     const raw = {
-      id: 'wall-arena',
-      name: 'Wall Arena',
+      id: 'steam-arena',
+      name: 'Steam Arena',
       desktop: {
-        scheme: 'My-Wall://',
-        tuio: { enabled: true, wsPort: 3334 },
-        hub: { enabled: true, allowedChannels: ['hub:quit'] },
+        scheme: 'My-Game://',
+      },
+      steam: {
+        enabled: true,
+        appId: 480,
+        restartAppIfNecessary: false,
+        cloudSaves: true,
+        steamIdScopedStorage: true,
+        overlaySafe: true,
       },
       renderer: {
         preference: [
@@ -67,16 +75,14 @@ describe('brought core ECS, Zod 4 codecs, Clock & schema fragments', () => {
     const a = resolveBroughtGameConfig(raw);
     const b = defineGameConfig(raw);
     expect(a).toEqual(b);
-    expect(a.desktop.scheme).toBe('my-wall');
-    expect(a.desktop.tuio).toEqual({
+    expect(a.desktop.scheme).toBe('my-game');
+    expect(a.steam).toEqual({
       enabled: true,
-      udpPort: 3333,
-      udpHost: '0.0.0.0',
-      wsPort: 3334,
-    });
-    expect(a.desktop.hub).toEqual({
-      enabled: true,
-      allowedChannels: ['hub:quit'],
+      appId: 480,
+      restartAppIfNecessary: false,
+      cloudSaves: true,
+      steamIdScopedStorage: true,
+      overlaySafe: true,
     });
     expect(a.renderer.preference).toEqual(['webgpu', 'webgl']);
     expect(() =>
@@ -86,6 +92,15 @@ describe('brought core ECS, Zod 4 codecs, Clock & schema fragments', () => {
         desktop: { scheme: '123bad' },
       }),
     ).toThrow();
+    expect(() =>
+      resolveBroughtGameConfig({
+        id: 'bad-steam',
+        name: 'Bad Steam',
+        steam: { enabled: true, appId: 0 },
+      }),
+    ).toThrow(RangeError);
+    expect(getSteamBridge()).toBeUndefined();
+    expect(isSteamRuntime()).toBe(false);
   });
 
   it('validates prebuilt Zod 4 schemas and rejects non-finite numbers', () => {

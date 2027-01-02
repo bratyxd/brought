@@ -10,7 +10,15 @@ import {
   unlinkSync,
 } from 'node:fs';
 import path from 'node:path';
-import { resolveOwnBroughtRoot, resolvePackageDir, safeRealpath } from './utils.js';
+import {
+  hasDeclaredDependency,
+  projectUsesRender3D,
+  readJsonFile,
+  resolveOwnBroughtRoot,
+  resolvePackageDir,
+  safeRealpath,
+  type PackageManifest,
+} from './utils.js';
 
 /**
  * Known default Ritmo skills shipped by `@typeonce/ritmo` (discovered dynamically when installed).
@@ -117,10 +125,20 @@ export function resolveExpectedSkills(
     });
   }
 
-  // 2. Official PixiJS v8, @pixi/3d, and @pixi/sound skills (3 skills)
+  // 2. Official PixiJS v8, optional @pixi/3d, and @pixi/sound skills.
+  // `@pixi/3d` is an optional peer dependency: pure 2D games without `@pixi/3d`
+  // installed or declared do not require `pixijs-3d`.
+  const projectPkg = readJsonFile<PackageManifest>(path.join(resolvedProject, 'package.json'));
+  const includePixi3D =
+    pixi3dDir !== null ||
+    hasDeclaredDependency(projectPkg, '@pixi/3d') ||
+    projectUsesRender3D(resolvedProject);
+
   const pixiPackages: readonly { name: string; packageName: string; dir: string | null }[] = [
     { name: 'pixijs', packageName: 'pixi.js', dir: pixiDir },
-    { name: 'pixijs-3d', packageName: '@pixi/3d', dir: pixi3dDir },
+    ...(includePixi3D
+      ? [{ name: 'pixijs-3d', packageName: '@pixi/3d', dir: pixi3dDir }]
+      : []),
     { name: 'pixijs-sound', packageName: '@pixi/sound', dir: pixiSoundDir },
   ];
 

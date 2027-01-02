@@ -28,8 +28,15 @@ export const ALLOWED_BUILD_PUBLISH: readonly BuildPublishPolicy[] = [
 export interface BuildCommandOptions {
   /** Game project directory. Defaults to `process.cwd()`. */
   readonly dir?: string;
+  /** Explicitly build the standalone Web bundle (`dist-web/`) only (pair with `--zip` for itch.io). */
+  readonly web?: boolean;
   /** Also package desktop app via `electron-builder` after building `dist-web/`. */
   readonly desktop?: boolean;
+  /**
+   * Build the lean Vite web bundle and produce an unpacked SteamPipe-ready Electron
+   * depot folder (`electron-builder --dir`) with `steam_appid.txt` hygiene checks.
+   */
+  readonly steam?: boolean;
   /** Pass `--dir` to `electron-builder` to produce an unpacked desktop directory (fast, no installer). */
   readonly unpack?: boolean;
   /** Target desktop platform(s) passed to `electron-builder` (`win`, `mac`, `linux`). */
@@ -44,6 +51,12 @@ export interface BuildCommandOptions {
   readonly base?: string;
   /** Emit production sourcemaps (`vite build --sourcemap`). */
   readonly sourcemap?: boolean;
+}
+
+export interface SteamDepotHygieneResult {
+  readonly ok: boolean;
+  readonly steamAppIdFiles: readonly string[];
+  readonly warnings: readonly string[];
 }
 
 export interface ZipDirectoryResult {
@@ -70,18 +83,21 @@ export function buildViteBuildArgs(
 }
 
 /**
- * Builds the `electron-builder` argument list for `--desktop` packaging.
+ * Builds the `electron-builder` argument list for `--desktop` and `--steam` packaging.
+ *
+ * `--steam` always enables `--dir` (unpacked SteamPipe depot output) and defaults
+ * `--publish` to `never` so SteamPipe uploads never accidentally trigger auto-publish.
  */
 export function buildElectronBuilderArgs(
   projectDir: string,
-  options: Pick<BuildCommandOptions, 'unpack' | 'platform' | 'arch' | 'publish'>,
+  options: Pick<BuildCommandOptions, 'steam' | 'unpack' | 'platform' | 'arch' | 'publish'>,
 ): string[] {
   const args: string[] = [];
   const configPath = path.join(projectDir, 'electron-builder.yml');
   if (existsSync(configPath)) {
     args.push('--config', configPath);
   }
-  if (options.unpack) {
+  if (options.unpack || options.steam) {
     args.push('--dir');
   }
   if (options.platform !== undefined) {
@@ -96,10 +112,66 @@ export function buildElectronBuilderArgs(
       args.push(`--${a}`);
     }
   }
-  if (options.publish !== undefined) {
-    args.push('--publish', options.publish);
+  const publishPolicy = options.publish ?? (options.steam ? 'never' : undefined);
+  if (publishPolicy !== undefined) {
+    args.push('--publish', publishPolicy);
   }
   return args;
+}
+
+/**
+ * Scans SteamPipe release / web output directories for `steam_appid.txt`.
+ *
+ * Valve's Steamworks SDK uses `steam_appid.txt` strictly for local development outside
+ * Steam; shipping it inside a SteamPipe depot bypasses `RestartAppIfNecessary` and
+ * Steam ownership verification.
+ */
+export function checkSteamDepotHygiene(
+  projectDir: string,
+  dirs?: readonly string[],
+): SteamDepotHygieneResult {
+  const resolvedRoot = path.resolve(projectDir);
+  const { outDir } = resolveWebOutDir(resolvedRoot);
+  const targets = dirs ?? [outDir, 'release'];
+  const found: string[] = [];
+
+  const scanDir = (dir: string, depth: number): void => {
+    if (depth > 10 || !existsSync(dir)) {
+      return;
+    }
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        scanDir(fullPath, depth + 1);
+      } else if (entry.isFile() && entry.name.toLowerCase() === 'steam_appid.txt') {
+        found.push(path.relative(resolvedRoot, fullPath).replace(/\\/g, '/'));
+      }
+    }
+  };
+
+  for (const target of targets) {
+    scanDir(path.resolve(resolvedRoot, target), 0);
+  }
+
+  found.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const warnings =
+    found.length > 0
+      ? [
+          `Found steam_appid.txt in release output (${found.join(', ')}). Remove steam_appid.txt before uploading via SteamPipe — shipping it breaks Steam ownership checks and RestartAppIfNecessary.`,
+        ]
+      : [];
+
+  return {
+    ok: found.length === 0,
+    steamAppIdFiles: found,
+    warnings,
+  };
 }
 
 // Reproducible DOS timestamp (2026-01-01 00:00:00).
@@ -234,9 +306,18 @@ function resolveWebOutDir(projectDir: string): { readonly outDir: string; readon
 
 /**
  * Runs Vite 8 production build into `dist-web/`, optionally zips it for itch.io (`--zip`),
- * and with `--desktop`, runs `electron-builder` using Brought's prebuilt Electron main & preload.
+ * and with `--desktop` or `--steam`, runs `electron-builder` using Brought's prebuilt
+ * Electron main & preload (`--steam` produces an unpacked SteamPipe-ready depot folder
+ * and verifies `steam_appid.txt` hygiene).
  */
 export function runBuildCommand(options: BuildCommandOptions = {}): number {
+  if (options.web && (options.desktop || options.steam)) {
+    console.error(
+      '[brought] Cannot combine --web with --desktop or --steam. Run separate builds for web and desktop/Steam targets.',
+    );
+    return 2;
+  }
+
   const projectDir = path.resolve(options.dir ?? process.cwd());
   const ownRoot = resolveOwnBroughtRoot();
   const viteBin = resolvePackageBin(projectDir, 'vite', 'vite', [ownRoot]);
@@ -246,6 +327,8 @@ export function runBuildCommand(options: BuildCommandOptions = {}): number {
     return 1;
   }
 
+  const isDesktopBuild = Boolean(options.desktop || options.steam);
+
   console.log(`[brought] Building web bundle in ${projectDir}...`);
   const viteArgs = buildViteBuildArgs(viteBin, options);
   const viteResult = spawnSync(process.execPath, viteArgs, {
@@ -253,7 +336,8 @@ export function runBuildCommand(options: BuildCommandOptions = {}): number {
     stdio: 'inherit',
     env: {
       ...process.env,
-      BROUGHT_TARGET: options.desktop ? 'desktop' : 'web',
+      BROUGHT_TARGET: isDesktopBuild ? 'desktop' : 'web',
+      ...(options.steam ? { BROUGHT_STEAM: '1' } : {}),
     },
   });
 
@@ -274,7 +358,7 @@ export function runBuildCommand(options: BuildCommandOptions = {}): number {
     );
   }
 
-  if (!options.desktop) {
+  if (!isDesktopBuild) {
     return 0;
   }
 
@@ -307,17 +391,32 @@ export function runBuildCommand(options: BuildCommandOptions = {}): number {
   }
 
   const builderArgs = buildElectronBuilderArgs(projectDir, options);
+  const modeLabel = options.steam
+    ? 'SteamPipe unpacked depot (--dir)'
+    : options.unpack
+      ? 'unpacked --dir'
+      : 'installer';
 
-  console.log(
-    `[brought] Packaging Electron desktop app (${options.unpack ? 'unpacked --dir' : 'installer'})...`,
-  );
+  console.log(`[brought] Packaging Electron desktop app (${modeLabel})...`);
   const builderResult = spawnSync(process.execPath, [builderBin, ...builderArgs], {
     cwd: projectDir,
     stdio: 'inherit',
     env: cleanElectronEnv(process.env, {
       BROUGHT_TARGET: 'desktop',
+      ...(options.steam ? { BROUGHT_STEAM: '1' } : {}),
     }),
   });
 
-  return builderResult.status ?? 0;
+  const status = builderResult.status ?? 0;
+  if (status === 0 && options.steam) {
+    const hygiene = checkSteamDepotHygiene(projectDir);
+    for (const warning of hygiene.warnings) {
+      console.warn(`[brought] WARNING: ${warning}`);
+    }
+    console.log(
+      '[brought] SteamPipe-ready unpacked Electron depot created under release/ (upload the unpacked folder directly with SteamCMD / SteamPipe).',
+    );
+  }
+
+  return status;
 }

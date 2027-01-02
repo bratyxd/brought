@@ -64,9 +64,9 @@ describe('headless simulation purity scan & brought/core vs brought/save separat
     expect('createWebSaveStore' in coreMod).toBe(false);
     expect('createDesktopSaveStore' in coreMod).toBe(false);
 
-    // Pure headless persistence exports stay in brought/core
+    // Pure headless persistence keeps only createMemorySaveStore in brought/core
     expect('createMemorySaveStore' in coreMod).toBe(true);
-    expect('createSaveSlotManager' in coreMod).toBe(true);
+    expect('createSaveSlotManager' in coreMod).toBe(false);
 
     // Host save persistence lives exclusively in brought/save
     expect('createAutoSaveStore' in saveMod).toBe(true);
@@ -91,7 +91,6 @@ describe('headless simulation purity scan & brought/core vs brought/save separat
       const sourceEntries = [
         'src/index.ts',
         'src/core/index.ts',
-        'src/wall/sim.ts',
         'src/physics2d/index.ts',
         'src/physics3d/index.ts',
       ] as const;
@@ -114,7 +113,6 @@ describe('headless simulation purity scan & brought/core vs brought/save separat
       const distEntries = [
         'dist/index.js',
         'dist/core/index.js',
-        'dist/wall/sim.js',
         'dist/physics2d/index.js',
         'dist/physics3d/index.js',
       ] as const;

@@ -13,13 +13,16 @@ import * as ReplayVitePlugin from '@typeonce/ritmo-devtools/ReplayVitePlugin';
 import type { Plugin, PluginOption, UserConfig } from 'vite';
 
 /**
- * Core engine & ecosystem packages deduplicated by default so Vite 8 never
- * bundles duplicate copies of PixiJS, `@pixi/3d`, `@pixi/sound`, `@typeonce/ritmo*`,
+ * Core 2D & shared engine packages deduplicated by default so Vite 8 never
+ * bundles duplicate copies of PixiJS, `@pixi/sound`, `@typeonce/ritmo*`,
  * `zod`, or `brought` (preventing nominal brand & renderer singleton mismatches).
+ *
+ * `@pixi/3d` is added automatically only when a project opts into 3D (`enable3D: true`,
+ * `@pixi/3d` in `package.json`, or `brought/render3d` imports in `src/`), keeping
+ * 2D Steam and Web configs completely free of unnecessary 3D package references.
  */
 export const BROUGHT_DEDUPE_PACKAGES = [
   'pixi.js',
-  '@pixi/3d',
   '@pixi/sound',
   '@typeonce/ritmo',
   '@typeonce/ritmo-math',
@@ -30,13 +33,20 @@ export const BROUGHT_DEDUPE_PACKAGES = [
   '@typeonce/ritmo-devtools',
   'zod',
   'brought',
-  'brought/wall',
-  'brought/wall/sim',
+  'brought/core',
+  'brought/render',
+  'brought/render3d',
+  'brought/audio',
   'brought/audio/procedural',
   'brought/logging',
   'brought/save',
-  'brought/liveops',
+  'brought/steam',
 ] as const;
+
+/**
+ * Opt-in 3D packages appended to `resolve.dedupe` only when 3D rendering is used.
+ */
+export const BROUGHT_3D_DEDUPE_PACKAGES = ['@pixi/3d'] as const;
 
 /**
  * Canonical self-hosted Draco 1.5.7 decoder filenames required by `@pixi/3d`.
@@ -117,11 +127,19 @@ export interface BroughtViteConfigOptions {
   /**
    * Emit `Cross-Origin-Opener-Policy: same-origin` and
    * `Cross-Origin-Embedder-Policy: require-corp` in both `server.headers` and
-   * `preview.headers` so `SharedArrayBuffer` works identically in dev, preview, and
-   * packaged Electron. Defaults to `brought.config.json`'s `desktop.crossOriginIsolated`
-   * (or `false`).
+   * `preview.headers` so `SharedArrayBuffer` works identically across Web, preview,
+   * and Steam/Electron desktop targets.
+   *
+   * Defaults to `brought.config.json` (`web.crossOriginIsolated` / top-level
+   * `crossOriginIsolated` / backward-compatible `desktop.crossOriginIsolated`,
+   * or `false`).
    */
   readonly crossOriginIsolated?: boolean;
+  /**
+   * Explicitly toggle 3D (`@pixi/3d`) Vite deduplication. When omitted, auto-detects
+   * whether the project declares `@pixi/3d` or imports `brought/render3d` in `src/`.
+   */
+  readonly enable3D?: boolean;
   /**
    * Auto-wire `@typeonce/ritmo-devtools/ReplayVitePlugin` in dev (`apply: 'serve'`).
    * Pass `false` to disable, or `{ directory: '.replays' }` to customize output directory.
@@ -190,18 +208,45 @@ interface BroughtConfigDefaults {
   readonly crossOriginIsolated?: boolean;
 }
 
-function readBroughtConfigDefaults(projectRoot: string): BroughtConfigDefaults {
+function readBroughtConfigDefaults(
+  projectRoot: string,
+  target: 'web' | 'desktop',
+): BroughtConfigDefaults {
   const configPath = path.join(projectRoot, 'brought.config.json');
   if (!existsSync(configPath)) {
     return {};
   }
   try {
     const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as {
-      readonly web?: { readonly base?: unknown; readonly outDir?: unknown };
+      readonly crossOriginIsolated?: unknown;
+      readonly web?: {
+        readonly base?: unknown;
+        readonly outDir?: unknown;
+        readonly crossOriginIsolated?: unknown;
+      };
       readonly desktop?: { readonly crossOriginIsolated?: unknown };
     };
     const web = parsed?.web;
     const desktop = parsed?.desktop;
+    const targetSpecificCoop =
+      target === 'web'
+        ? typeof web?.crossOriginIsolated === 'boolean'
+          ? web.crossOriginIsolated
+          : undefined
+        : typeof desktop?.crossOriginIsolated === 'boolean'
+          ? desktop.crossOriginIsolated
+          : undefined;
+    const crossOriginIsolated =
+      targetSpecificCoop ??
+      (typeof parsed?.crossOriginIsolated === 'boolean'
+        ? parsed.crossOriginIsolated
+        : undefined) ??
+      (typeof web?.crossOriginIsolated === 'boolean'
+        ? web.crossOriginIsolated
+        : undefined) ??
+      (typeof desktop?.crossOriginIsolated === 'boolean'
+        ? desktop.crossOriginIsolated
+        : undefined);
     return {
       base:
         web && typeof web.base === 'string' && web.base.trim().length > 0
@@ -211,14 +256,89 @@ function readBroughtConfigDefaults(projectRoot: string): BroughtConfigDefaults {
         web && typeof web.outDir === 'string' && web.outDir.trim().length > 0
           ? web.outDir
           : undefined,
-      crossOriginIsolated:
-        desktop && typeof desktop.crossOriginIsolated === 'boolean'
-          ? desktop.crossOriginIsolated
-          : undefined,
+      crossOriginIsolated,
     };
   } catch {
     return {};
   }
+}
+
+const IMPORT_3D_PATTERN = /(?:['"]brought\/render3d['"]|['"]@pixi\/3d(?:\/extras)?['"])/;
+
+/**
+ * Returns `true` when the project opts into 3D rendering (declares `@pixi/3d` in
+ * `package.json` or imports `brought/render3d` / `@pixi/3d` in `src/`).
+ */
+export function detectProject3DUsage(projectRoot: string): boolean {
+  const resolvedRoot = path.resolve(projectRoot);
+  const pkgPath = path.join(resolvedRoot, 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+        readonly name?: unknown;
+        readonly dependencies?: Record<string, unknown>;
+        readonly devDependencies?: Record<string, unknown>;
+        readonly peerDependencies?: Record<string, unknown>;
+        readonly optionalDependencies?: Record<string, unknown>;
+      };
+      if (pkg?.name !== 'brought') {
+        for (const group of [
+          pkg?.dependencies,
+          pkg?.devDependencies,
+          pkg?.peerDependencies,
+          pkg?.optionalDependencies,
+        ]) {
+          if (group && Object.prototype.hasOwnProperty.call(group, '@pixi/3d')) {
+            return true;
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable package.json.
+    }
+  }
+
+  const srcDir = path.resolve(resolvedRoot, 'src');
+  const scanDir = (dir: string, depth: number): boolean => {
+    if (depth > 8 || !existsSync(dir)) {
+      return false;
+    }
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const entry of entries) {
+      if (IGNORED_SCAN_DIRS.has(entry.name)) {
+        continue;
+      }
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (scanDir(fullPath, depth + 1)) {
+          return true;
+        }
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      const ext = path.extname(entry.name).toLowerCase();
+      if (SOURCE_EXTENSIONS.has(ext)) {
+        try {
+          const text = readFileSync(fullPath, 'utf8');
+          if (IMPORT_3D_PATTERN.test(text)) {
+            return true;
+          }
+        } catch {
+          // Ignore unreadable source file.
+        }
+      }
+    }
+    return false;
+  };
+
+  return scanDir(srcDir, 0);
 }
 
 function resolveDracoTargetDir(
@@ -414,17 +534,21 @@ function buildReplayPlugin(
 }
 
 /**
- * Vite 8 configuration preset for Brought games (Web + Electron desktop).
+ * Vite 8 configuration preset for Brought games (Steam Electron + lean Web).
  *
  * Configures:
- * - Reads `web.base`, `web.outDir`, and `desktop.crossOriginIsolated` defaults from
- *   `<projectRoot>/brought.config.json` when present (defaulting to `base: './'` and
- *   `build.outDir: 'dist-web'`).
+ * - Reads `web.base`, `web.outDir`, and `crossOriginIsolated` (`web.crossOriginIsolated`,
+ *   top-level `crossOriginIsolated`, or backward-compatible `desktop.crossOriginIsolated`)
+ *   defaults from `<projectRoot>/brought.config.json` when present (defaulting to
+ *   `base: './'` and `build.outDir: 'dist-web'`).
  * - Emits COOP/COEP headers in both `server.headers` and `preview.headers` when
- *   `crossOriginIsolated: true`.
+ *   `crossOriginIsolated: true` on either Web or desktop targets.
  * - Auto-wires `@typeonce/ritmo-devtools/ReplayVitePlugin` in dev (unless `replayPlugin: false`).
- * - Attaches the Draco self-hosting check/copy plugin (unless `dracoPublicDir: false`).
- * - `resolve.dedupe` for `pixi.js`, `@pixi/3d`, `@pixi/sound`, all `@typeonce/ritmo*`, `zod`, and `brought`.
+ * - Attaches the Draco self-hosting check/copy plugin (only warns when Draco assets/config exist,
+ *   unless `dracoPublicDir` is explicitly set or `false`).
+ * - `resolve.dedupe` for `pixi.js`, `@pixi/sound`, all `@typeonce/ritmo*`, `zod`, and `brought`
+ *   subpaths (`brought/render`, `brought/render3d`, `brought/steam`, etc.), appending `@pixi/3d`
+ *   only when 3D rendering is enabled/detected.
  * - `server.fs.allow` including both the game project root and the resolved `brought` package root
  *   so local `file:` engine linking works cleanly.
  * - `define.__BROUGHT_TARGET__` (`"web"` or `"desktop"`).
@@ -432,19 +556,21 @@ function buildReplayPlugin(
 export function broughtViteConfig(options: BroughtViteConfigOptions = {}): UserConfig {
   const projectRoot = path.resolve(options.root ?? process.cwd());
   const broughtRoot = resolveBroughtPackageRoot(projectRoot);
-  const configDefaults = readBroughtConfigDefaults(projectRoot);
   const resolvedTarget =
     options.target ?? (process.env.BROUGHT_TARGET === 'desktop' ? 'desktop' : 'web');
+  const configDefaults = readBroughtConfigDefaults(projectRoot, resolvedTarget);
   const useSourceExports =
     options.useSourceExports ?? process.env.BROUGHT_DEV_SOURCE === '1';
   const crossOriginIsolated =
     options.crossOriginIsolated ?? configDefaults.crossOriginIsolated ?? false;
+  const use3D = options.enable3D ?? detectProject3DUsage(projectRoot);
 
   const extra = options.vite;
 
   const dedupe = Array.from(
     new Set([
       ...BROUGHT_DEDUPE_PACKAGES,
+      ...(use3D ? BROUGHT_3D_DEDUPE_PACKAGES : []),
       ...(options.dedupe ?? []),
       ...(extra?.resolve?.dedupe ?? []),
     ]),

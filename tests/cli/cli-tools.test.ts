@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildElectronBuilderArgs,
   buildViteBuildArgs,
+  checkSteamDepotHygiene,
   createZipFromDirectory,
 } from '../../src/cli/build.js';
 import { cleanProject } from '../../src/cli/clean.js';
@@ -23,6 +24,7 @@ import { buildDevElectronEnv, buildDevViteArgs, buildDevViteEnv } from '../../sr
 import { runDoctor, stripJsonc } from '../../src/cli/doctor.js';
 import {
   checkDracoDecoders,
+  detectProjectDracoRequired,
   installDracoDecoders,
   runDracoCommand,
 } from '../../src/cli/draco.js';
@@ -48,7 +50,7 @@ afterEach(() => {
 });
 
 describe('strict CLI flag parsing & per-command help', () => {
-  it('exits with code 2 on unknown flags or value flags missing their values', async () => {
+  it('exits with code 2 on unknown, removed, conflicting, or malformed flags', async () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
     expect(await runCli(['dev', '--deskop'])).toBe(2);
@@ -59,8 +61,14 @@ describe('strict CLI flag parsing & per-command help', () => {
     expect(await runCli(['dev', '--port', '--desktop'])).toBe(2);
     expect(await runCli(['create', 'my-app', '--template'])).toBe(2);
     expect(await runCli(['create', 'my-app', '--template='])).toBe(2);
+    expect(await runCli(['create', 'my-app', '--liveops'])).toBe(2);
+    expect(await runCli(['create', 'my-app', '--physics=4d'])).toBe(2);
+    expect(await runCli(['create', 'my-app', '--physics', 'bogus'])).toBe(2);
+    expect(await runCli(['create', 'my-app', '--steam', '--web-only'])).toBe(2);
     expect(await runCli(['doctor', '--dir'])).toBe(2);
     expect(await runCli(['dev', '--desktop=true'])).toBe(2);
+    expect(await runCli(['build', '--web', '--steam'])).toBe(2);
+    expect(await runCli(['build', '--web', '--desktop'])).toBe(2);
     expect(await runCli(['build', '--platform', 'amiga'])).toBe(2);
     expect(await runCli(['build', '--arch', 'mips'])).toBe(2);
     expect(await runCli(['build', '--publish', 'sometimes'])).toBe(2);
@@ -122,7 +130,7 @@ describe('brought dev & build argument/packaging helpers', () => {
     expect(electronEnv.BROUGHT_SMOKE_MS).toBe('3000');
   });
 
-  it('builds Vite build args, electron-builder args, and valid itch.io-ready ZIP archives', () => {
+  it('builds Vite build args, electron-builder args (including --steam unpacked depot), SteamPipe hygiene checks, and valid itch.io ZIPs', () => {
     expect(buildViteBuildArgs('/bin/vite.js', { base: '/sub/', sourcemap: true })).toEqual([
       '/bin/vite.js',
       'build',
@@ -150,6 +158,40 @@ describe('brought dev & build argument/packaging helpers', () => {
       '--publish',
       'never',
     ]);
+
+    // `--steam` automatically passes `--dir` (unpacked SteamPipe depot) and defaults `--publish never`.
+    const steamArgs = buildElectronBuilderArgs(projectDir, {
+      steam: true,
+      platform: 'win',
+      arch: 'x64',
+    });
+    expect(steamArgs).toEqual([
+      '--config',
+      path.join(projectDir, 'electron-builder.yml'),
+      '--dir',
+      '--win',
+      '--x64',
+      '--publish',
+      'never',
+    ]);
+
+    // Verify SteamPipe hygiene check flags `steam_appid.txt` inside dist-web/ or release/.
+    expect(checkSteamDepotHygiene(projectDir)).toEqual({
+      ok: true,
+      steamAppIdFiles: [],
+      warnings: [],
+    });
+    mkdirSync(path.join(projectDir, 'release', 'win-unpacked'), { recursive: true });
+    writeFileSync(
+      path.join(projectDir, 'release', 'win-unpacked', 'steam_appid.txt'),
+      '480\n',
+      'utf8',
+    );
+    const dirtyHygiene = checkSteamDepotHygiene(projectDir);
+    expect(dirtyHygiene.ok).toBe(false);
+    expect(dirtyHygiene.steamAppIdFiles).toEqual(['release/win-unpacked/steam_appid.txt']);
+    expect(dirtyHygiene.warnings[0]).toContain('steam_appid.txt');
+    expect(dirtyHygiene.warnings[0]).toContain('SteamPipe');
 
     // Verify ZIP packaging produces a valid PKZIP 2.0 archive readable with standard inflate.
     const distWeb = path.join(projectDir, 'dist-web');
@@ -286,31 +328,43 @@ describe('brought preview, clean, and draco helpers', () => {
     expect(existsSync(path.join(projectDir, 'src', 'main.ts'))).toBe(true);
   });
 
-  it('verifies, offline-copies (--from), and downloads Draco 1.5.7 decoders with WASM header checks', async () => {
-    const projectDir = makeTempDir('brought-draco-proj-');
-    const offlineSrc = makeTempDir('brought-draco-offline-');
-    const validWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-
-    writeFileSync(path.join(offlineSrc, 'draco_wasm_wrapper.js'), '// draco 1.5.7 wrapper', 'utf8');
-    writeFileSync(path.join(offlineSrc, 'draco_decoder.wasm'), validWasm);
-
+  it('skips Draco nagging on pure 2D games while enforcing Draco 1.5.7 checks on 3D / Draco projects', async () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    // Missing initially -> check fails with exit code 1.
-    expect(await runDracoCommand({ dir: projectDir, check: true })).toBe(1);
+    // Pure 2D game: does NOT fail `brought draco --check`!
+    const project2D = makeTempDir('brought-draco-2d-');
+    createGameProject({ dir: project2D, template: '2d', name: 'Pure 2D' });
+    expect(detectProjectDracoRequired(project2D)).toBe(false);
+    const check2D = await installDracoDecoders({ dir: project2D, check: true });
+    expect(check2D.ok).toBe(true);
+    expect(check2D.mode).toBe('not-required');
+    expect(check2D.required).toBe(false);
+    expect(await runDracoCommand({ dir: project2D, check: true })).toBe(0);
+
+    // 3D project (imports brought/render3d): requires self-hosted Draco decoders!
+    const project3D = makeTempDir('brought-draco-3d-');
+    createGameProject({ dir: project3D, template: '3d', name: 'Hero 3D' });
+    expect(detectProjectDracoRequired(project3D)).toBe(true);
+    expect(await runDracoCommand({ dir: project3D, check: true })).toBe(1);
+
+    const offlineSrc = makeTempDir('brought-draco-offline-');
+    const validWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    writeFileSync(path.join(offlineSrc, 'draco_wasm_wrapper.js'), '// draco 1.5.7 wrapper', 'utf8');
+    writeFileSync(path.join(offlineSrc, 'draco_decoder.wasm'), validWasm);
 
     // Offline copy succeeds and passes subsequent --check.
-    const copied = await installDracoDecoders({ dir: projectDir, from: offlineSrc });
+    const copied = await installDracoDecoders({ dir: project3D, from: offlineSrc });
     expect(copied.ok).toBe(true);
     expect(copied.mode).toBe('copy');
-    expect(await runDracoCommand({ dir: projectDir, check: true })).toBe(0);
+    expect(await runDracoCommand({ dir: project3D, check: true })).toBe(0);
 
     // Corrupting .wasm makes check fail.
-    writeFileSync(path.join(projectDir, 'public', 'draco', 'draco_decoder.wasm'), 'not-wasm', 'utf8');
-    expect(checkDracoDecoders(path.join(projectDir, 'public', 'draco')).invalid).toEqual([
+    writeFileSync(path.join(project3D, 'public', 'draco', 'draco_decoder.wasm'), 'not-wasm', 'utf8');
+    expect(checkDracoDecoders(path.join(project3D, 'public', 'draco')).invalid).toEqual([
       'draco_decoder.wasm',
     ]);
+    expect(await runDracoCommand({ dir: project3D, check: true })).toBe(1);
 
     // Download mode with mocked fetchImpl installs cleanly and validates WASM magic.
     const downloadDir = makeTempDir('brought-draco-dl-');
@@ -334,7 +388,7 @@ describe('brought preview, clean, and draco helpers', () => {
 });
 
 describe('hardened brought doctor checks', () => {
-  function scaffoldHealthyProject(): string {
+  function scaffoldHealthyProject(overrides: Partial<Parameters<typeof createGameProject>[0]> = {}): string {
     const engineRoot = resolveOwnBroughtRoot();
     const projectDir = makeTempDir('brought-doctor-');
     createGameProject({
@@ -342,9 +396,79 @@ describe('hardened brought doctor checks', () => {
       template: '2d',
       engine: `file:${engineRoot}`,
       name: 'Doctor Check',
+      ...overrides,
     });
     return projectDir;
   }
+
+  it('passes web-only games cleanly without requiring Electron or electron allowBuilds', () => {
+    const webProject = scaffoldHealthyProject({ webOnly: true });
+    const report = runDoctor(webProject, { pnpmVersion: '12.31.0' });
+
+    expect(report.ok).toBe(true);
+    expect(report.checks.find((c) => c.id === 'pnpm-workspace')?.status).toBe('pass');
+    expect(report.checks.find((c) => c.id === 'electron')?.status).toBe('pass');
+    expect(report.checks.find((c) => c.id === 'steam')?.status).toBe('pass');
+    expect(report.checks.find((c) => c.id === 'brought-config')?.status).toBe('pass');
+    expect(report.checks.find((c) => c.id === 'pixi-compat')?.status).toBe('pass');
+
+    // Web-only project with custom web.outDir (and no desktop block) still passes!
+    const cfgPath = path.join(webProject, 'brought.config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as { web: { outDir: string } };
+    cfg.web.outDir = 'public-build';
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
+    expect(
+      runDoctor(webProject, { pnpmVersion: '12.31.0' }).checks.find((c) => c.id === 'brought-config')
+        ?.status,
+    ).toBe('pass');
+  });
+
+  it('checks brought/render3d <-> @pixi/3d peer parity and Steam config/depot readiness', () => {
+    // 1. Importing brought/render3d without @pixi/3d declared/installed MUST fail pixi-compat.
+    const broken3D = scaffoldHealthyProject({ template: '3d' });
+    const pkgPath = path.join(broken3D, 'package.json');
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      dependencies: Record<string, string>;
+    };
+    delete pkg.dependencies['@pixi/3d'];
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2), 'utf8');
+
+    const missingPeerReport = runDoctor(broken3D, { pnpmVersion: '12.31.0' });
+    const pixiCheck = missingPeerReport.checks.find((c) => c.id === 'pixi-compat');
+    expect(pixiCheck?.status).toBe('fail');
+    expect(pixiCheck?.summary).toContain('brought/render3d');
+    expect(pixiCheck?.summary).toContain('@pixi/3d');
+
+    // 2. Steam-enabled project passes when configured cleanly, warns if steam_appid.txt leaks into release/
+    const steamProject = scaffoldHealthyProject({ steam: true, save: true });
+    const cleanSteamReport = runDoctor(steamProject, { pnpmVersion: '12.31.0' });
+    expect(cleanSteamReport.ok).toBe(true);
+    expect(cleanSteamReport.checks.find((c) => c.id === 'steam')?.status).toBe('pass');
+
+    mkdirSync(path.join(steamProject, 'release', 'win-unpacked'), { recursive: true });
+    writeFileSync(
+      path.join(steamProject, 'release', 'win-unpacked', 'steam_appid.txt'),
+      '480\n',
+      'utf8',
+    );
+    const leakedAppIdReport = runDoctor(steamProject, { pnpmVersion: '12.31.0' });
+    const steamCheck = leakedAppIdReport.checks.find((c) => c.id === 'steam');
+    expect(steamCheck?.status).toBe('warn');
+    expect(steamCheck?.summary).toContain('steam_appid.txt');
+
+    // 3. Invalid steam.appId in brought.config.json fails brought-config
+    const cfgPath = path.join(steamProject, 'brought.config.json');
+    const badSteamCfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as {
+      steam: Record<string, unknown>;
+    };
+    badSteamCfg.steam.appId = 0;
+    writeFileSync(cfgPath, JSON.stringify(badSteamCfg, null, 2), 'utf8');
+    const badSteamCheck = runDoctor(steamProject, { pnpmVersion: '12.31.0' }).checks.find(
+      (c) => c.id === 'brought-config',
+    );
+    expect(badSteamCheck?.status).toBe('fail');
+    expect(badSteamCheck?.summary).toContain('steam.appId');
+  });
 
   it('parses JSONC .oxlintrc.json and fails when any required ritmo/* rule is set to "off" or 0', () => {
     expect(
@@ -398,7 +522,7 @@ describe('hardened brought doctor checks', () => {
     const goodPnpm = runDoctor(projectDir, { pnpmVersion: '12.31.0' });
     expect(goodPnpm.checks.find((c) => c.id === 'pnpm')?.status).toBe('pass');
 
-    // Missing nodeLinker: hoisted fails in game project.
+    // Missing nodeLinker: hoisted fails in desktop game project.
     writeFileSync(
       path.join(projectDir, 'pnpm-workspace.yaml'),
       'allowBuilds:\n  electron: true\n',
@@ -449,12 +573,11 @@ describe('hardened brought doctor checks', () => {
     expect(driftCheck?.status).toBe('fail');
     expect(driftCheck?.summary).toContain('outDir drift');
 
-    // brought.config.json invalid logging / save / liveops sections fail (including maxFileLines / crashLogMaxLines < 100).
+    // brought.config.json invalid logging / save sections fail (including maxFileLines / crashLogMaxLines < 100).
     const badSubCfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
     badSubCfg.web = { base: './', outDir: 'dist-web' };
     badSubCfg.logging = { level: 'verbose', maxFileLines: 50, crashLogMaxLines: 10 };
     badSubCfg.save = { defaultCompression: 'lzma' };
-    badSubCfg.liveops = { syncIntervalMs: 50 };
     writeFileSync(cfgPath, JSON.stringify(badSubCfg, null, 2), 'utf8');
     const badSubCheck = runDoctor(projectDir, { pnpmVersion: '12.31.0' }).checks.find(
       (c) => c.id === 'brought-config',
@@ -464,7 +587,6 @@ describe('hardened brought doctor checks', () => {
     expect(badSubCheck?.summary).toContain('logging.maxFileLines');
     expect(badSubCheck?.summary).toContain('logging.crashLogMaxLines');
     expect(badSubCheck?.summary).toContain('save.defaultCompression');
-    expect(badSubCheck?.summary).toContain('liveops.syncIntervalMs');
 
     // Skills linked inside .claude/skills/ are accepted alongside .agents/skills/.
     const claudeProject = scaffoldHealthyProject();

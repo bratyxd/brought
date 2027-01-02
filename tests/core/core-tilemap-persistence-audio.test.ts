@@ -9,7 +9,6 @@ import {
   createNoopAudioService,
   createNoopProceduralSfx,
   createRecordingAudioService,
-  createSaveSlotManager,
   extractTilemapColliders,
   extractTilemapSpawns,
   parseLdtkLevel,
@@ -17,7 +16,7 @@ import {
   z,
 } from '../../src/core/index';
 
-describe('headless tilemap parsers, persistence stores & save slot manager, and audio spies', () => {
+describe('headless tilemap parsers, memory save store, and audio spies', () => {
   it('parses Tiled .tmj maps with flip flags, nested groups, tileset solid properties, and extracts merged colliders & spawns', () => {
     const FLIP_H = 0x80000000;
     const tmj = {
@@ -518,12 +517,25 @@ describe('headless tilemap parsers, persistence stores & save slot manager, and 
     });
   });
 
-  it('persists save slots, Ritmo Snapshot.migrations, settings, and keybinds deterministically with pure createMemorySaveStore & createSaveSlotManager', async () => {
-    // 1. Memory store + SaveSlotManager + Snapshot save/restore + migrations
-    const mem = createMemorySaveStore();
+  it('persists save slots, raw keys, and Ritmo Snapshot.migrations deterministically with pure createMemorySaveStore', async () => {
+    const mem = createMemorySaveStore({
+      'settings.json': JSON.stringify({ masterVolume: 0.8 }),
+    });
     expect(mem.isHeadless).toBe(true);
     expect(mem.backend).toBe('memory');
+    expect(await mem.readRaw('settings.json')).toBe('{"masterVolume":0.8}');
 
+    // Raw key operations & validation
+    await mem.writeRaw('prefs/b.json', '2');
+    await mem.writeRaw('prefs/a.json', '1');
+    expect(await mem.listKeys('prefs/')).toEqual(['prefs/a.json', 'prefs/b.json']);
+    await mem.removeRaw('prefs/a.json');
+    expect(await mem.readRaw('prefs/a.json')).toBeNull();
+    expect(() => mem.readRaw('../escape')).toThrow();
+    expect(() => mem.writeRaw('/abs/path', 'x')).toThrow();
+    await expect(mem.hasSlot('bad/slot')).rejects.toThrow();
+
+    // Save slots + Ritmo Snapshot save/restore + migrations
     const Gold = Descriptor.ConstructedResource(z.int().min(0))('SaveTest/Gold');
     const Level = Descriptor.ConstructedResource(z.int().min(1))('SaveTest/Level');
     const Root = Schema.defineRoot('SaveTest');
@@ -570,31 +582,37 @@ describe('headless tilemap parsers, persistence stores & save slot manager, and 
     if (!made.ok) return;
     const runtime = made.value;
 
-    const manager = createSaveSlotManager(mem, {
-      nowIso: () => '2026-12-27T00:00:00.000Z',
-    });
+    const savedSnap = Snapshot.save(runtime);
+    const savedChecksum = Snapshot.checksum(runtime);
+    expect(savedSnap.ok).toBe(true);
+    expect(savedChecksum.ok).toBe(true);
+    if (!savedSnap.ok || !savedChecksum.ok) return;
 
-    const saveRes = await manager.saveRuntime('slot-1', runtime, {
-      label: 'Town Square',
-      playtimeSteps: 3600,
-      playtimeSeconds: 60,
+    await mem.saveSlot('slot-1', {
+      formatVersion: 1,
+      meta: {
+        slotId: 'slot-1',
+        savedAt: '2026-12-27T00:00:00.000Z',
+        label: 'Town Square',
+        playtimeSteps: 3600,
+        playtimeSeconds: 60,
+        checksum: savedChecksum.value,
+      },
+      snapshot: savedSnap.value,
     });
-    expect(saveRes.ok).toBe(true);
-    if (!saveRes.ok) return;
-    expect(saveRes.value.slotId).toBe('slot-1');
-    expect(saveRes.value.savedAt).toBe('2026-12-27T00:00:00.000Z');
-    expect(saveRes.value.label).toBe('Town Square');
-    expect(saveRes.value.checksum).toHaveLength(16);
+    expect(await mem.hasSlot('slot-1')).toBe(true);
 
     // Mutate runtime, then restore from slot-1
     expect(runtime.tick(Game.Schedule(AddGold)).ok).toBe(true);
     expect(Inspector.run(runtime, ReadStats)).toEqual({ gold: 150, level: 3 });
 
-    const loadRes = await manager.loadRuntime('slot-1', runtime);
-    expect(loadRes.ok).toBe(true);
+    const loaded = await mem.loadSlot<Snapshot.WorldSnapshot>('slot-1');
+    expect(loaded).not.toBeNull();
+    expect(loaded?.meta.label).toBe('Town Square');
+    expect(Snapshot.restore(runtime, loaded!.snapshot).ok).toBe(true);
     expect(Inspector.run(runtime, ReadStats)).toEqual({ gold: 50, level: 3 });
 
-    // Test migration from older gameVersion=0 save missing Level
+    // Migration from older gameVersion=0 save missing Level
     const legacySnapshot = {
       version: Snapshot.version,
       gameVersion: 0,
@@ -611,72 +629,21 @@ describe('headless tilemap parsers, persistence stores & save slot manager, and 
       meta: { slotId: 'legacy', savedAt: '2025-01-01T00:00:00.000Z' },
       snapshot: legacySnapshot,
     });
-    const migrated = await manager.loadRuntime('legacy', runtime);
-    expect(migrated.ok).toBe(true);
+    const loadedLegacy = await mem.loadSlot('legacy');
+    expect(loadedLegacy).not.toBeNull();
+    expect(Snapshot.restore(runtime, loadedLegacy!.snapshot).ok).toBe(true);
     expect(Inspector.run(runtime, ReadStats)).toEqual({ gold: 777, level: 1 });
 
-    // listSlots returns deterministic sorted order
-    const slots = await manager.listSlots();
+    // listSlots returns deterministic sorted order & skips corrupt JSON slots
+    await mem.writeRaw('slots/broken.json', '{not valid json');
+    expect(await mem.loadSlot('broken')).toBeNull();
+    expect(await mem.loadSlot('does-not-exist')).toBeNull();
+    const slots = await mem.listSlots();
     expect(slots.map((s) => s.slotId)).toEqual(['legacy', 'slot-1']);
 
-    // Missing & corrupt slot errors
-    const missing = await manager.loadRuntime('does-not-exist', runtime);
-    expect(missing.ok).toBe(false);
-    if (!missing.ok) {
-      expect(missing.error._tag).toBe('SlotNotFound');
-    }
-
-    await mem.writeRaw('slots/broken.json', '{not valid json');
-    const corrupt = await manager.loadRuntime('broken', runtime);
-    expect(corrupt.ok).toBe(false);
-    if (!corrupt.ok) {
-      expect(corrupt.error._tag).toBe('CorruptSlot');
-    }
-
-    // Settings & Keybinds persistence with Zod validation
-    const settingsSchema = z.object({
-      masterVolume: z.number().min(0).max(1),
-      reducedMotion: z.boolean(),
-    });
-    const defaultSettings = { masterVolume: 0.8, reducedMotion: false };
-    const initialSettings = await manager.loadSettings(
-      settingsSchema,
-      defaultSettings,
-    );
-    expect(initialSettings).toEqual({ ok: true, value: defaultSettings });
-
-    expect(
-      (
-        await manager.saveSettings(
-          { masterVolume: 0.5, reducedMotion: true },
-          settingsSchema,
-        )
-      ).ok,
-    ).toBe(true);
-    expect(
-      await manager.loadSettings(settingsSchema, defaultSettings),
-    ).toEqual({
-      ok: true,
-      value: { masterVolume: 0.5, reducedMotion: true },
-    });
-
-    const keybindsSchema = z.record(z.string(), z.array(z.string()));
-    expect(
-      (await manager.saveKeybinds({ jump: ['Space', 'KeyW'] }, keybindsSchema))
-        .ok,
-    ).toBe(true);
-    expect(await manager.loadKeybinds(keybindsSchema, {})).toEqual({
-      ok: true,
-      value: { jump: ['Space', 'KeyW'] },
-    });
-
-    // Default nowIso is pure deterministic epoch (zero wall-clock Date calls)
-    const defaultClockManager = createSaveSlotManager(createMemorySaveStore());
-    const epochSave = await defaultClockManager.saveRuntime('slot-epoch', runtime);
-    expect(epochSave.ok).toBe(true);
-    if (epochSave.ok) {
-      expect(epochSave.value.savedAt).toBe('1970-01-01T00:00:00.000Z');
-    }
+    await mem.deleteSlot('legacy');
+    expect(await mem.hasSlot('legacy')).toBe(false);
+    expect((await mem.listSlots()).map((s) => s.slotId)).toEqual(['slot-1']);
   });
 
   it('provides complete noop AudioService, RecordingAudioService spy, and noop ProceduralSfxService with zero DOM', async () => {

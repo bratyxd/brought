@@ -2,13 +2,17 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { checkSteamDepotHygiene } from './build.js';
 import { resolveExpectedSkills } from './sync-skills.js';
 import {
+  hasDeclaredDependency,
   inspectElectronBinary,
   isVersionAtLeast,
+  projectUsesElectron,
   readJsonFile,
   resolveOwnBroughtRoot,
   resolvePackageDir,
+  scanProjectSourceFiles,
   type PackageManifest,
 } from './utils.js';
 
@@ -61,15 +65,19 @@ const FALLBACK_RITMO_RULE_SCOPES: Readonly<Record<string, RitmoRuleScope>> = {
 
 const REQUIRED_HEADLESS_PACKAGES = [
   'brought/render',
+  'brought/render3d',
   'brought/audio',
   'brought/electron',
+  'brought/steam',
   'brought/logging',
   'brought/save',
-  'brought/liveops',
   'pixi.js',
   '@pixi/3d',
   '@pixi/sound',
 ] as const;
+
+const RENDER3D_IMPORT_PATTERN =
+  /(?:from\s+['"]brought\/render3d['"]|import\s*\(\s*['"]brought\/render3d['"]\s*\)|import\s+['"]brought\/render3d['"])/;
 
 const VALID_LOG_LEVELS = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'none']);
 const VALID_SAVE_COMPRESSIONS = new Set(['none', 'gzip', 'deflate']);
@@ -274,6 +282,31 @@ function checkPnpmWorkspace(projectDir: string): DoctorCheckResult {
   const workspacePath = path.join(projectDir, 'pnpm-workspace.yaml');
   const pkg = readJsonFile<PackageManifest>(path.join(projectDir, 'package.json'));
   const isEngineRepo = pkg?.name === 'brought';
+  const usesElectron = projectUsesElectron(projectDir);
+
+  if (!usesElectron) {
+    if (!existsSync(workspacePath)) {
+      return {
+        id: 'pnpm-workspace',
+        status: 'pass',
+        summary: 'Web-only project (Electron pnpm-workspace.yaml allowBuilds not required)',
+      };
+    }
+    const raw = readFileSync(workspacePath, 'utf8');
+    const hasHoisted = /^\s*nodeLinker\s*:\s*['"]?hoisted['"]?\s*(?:#.*)?$/m.test(raw);
+    return hasHoisted
+      ? {
+          id: 'pnpm-workspace',
+          status: 'pass',
+          summary: 'Web-only pnpm-workspace.yaml configures nodeLinker: hoisted',
+        }
+      : {
+          id: 'pnpm-workspace',
+          status: 'warn',
+          summary: 'Web-only pnpm-workspace.yaml omits nodeLinker: hoisted',
+          fix: 'Add `nodeLinker: hoisted` in pnpm-workspace.yaml for reliable pnpm 12 tooling resolution.',
+        };
+  }
 
   if (!existsSync(workspacePath)) {
     return {
@@ -623,8 +656,13 @@ function checkRitmoVersions(projectDir: string): DoctorCheckResult {
 
 function checkPixiCompatibility(projectDir: string): DoctorCheckResult {
   const ownRoot = resolveOwnBroughtRoot();
+  const projectPkg = readJsonFile<PackageManifest>(path.join(projectDir, 'package.json'));
+  const isEngineRepo = projectPkg?.name === 'brought';
   const pixiDir = resolvePackageDir(projectDir, 'pixi.js', [ownRoot]);
-  const pixi3dDir = resolvePackageDir(projectDir, '@pixi/3d', [ownRoot]);
+  const directPixi3dDir = resolvePackageDir(projectDir, '@pixi/3d', []);
+  const pixi3dDir = isEngineRepo
+    ? resolvePackageDir(projectDir, '@pixi/3d', [ownRoot])
+    : directPixi3dDir;
   const pixiSoundDir = resolvePackageDir(projectDir, '@pixi/sound', [ownRoot]);
   const legacyPixi3d = resolvePackageDir(projectDir, 'pixi3d', []);
 
@@ -634,6 +672,19 @@ function checkPixiCompatibility(projectDir: string): DoctorCheckResult {
       status: 'fail',
       summary: 'Legacy `pixi3d` package detected (incompatible with PixiJS v8)',
       fix: 'Remove `pixi3d` and use official `@pixi/3d` (`0.2.1+`) with `pixi.js` (`8.24.0+`).',
+    };
+  }
+
+  const importsRender3D =
+    !isEngineRepo && scanProjectSourceFiles(projectDir, RENDER3D_IMPORT_PATTERN, ['src']);
+  const declaresPixi3d = hasDeclaredDependency(projectPkg, '@pixi/3d');
+
+  if (importsRender3D && !declaresPixi3d && !directPixi3dDir) {
+    return {
+      id: 'pixi-compat',
+      status: 'fail',
+      summary: 'Project imports "brought/render3d" without optional peer dependency "@pixi/3d"',
+      fix: 'Install `@pixi/3d` (`pnpm add @pixi/3d`) to use `brought/render3d`, or switch to 2D-only `brought/render`.',
     };
   }
 
@@ -654,18 +705,29 @@ function checkPixiCompatibility(projectDir: string): DoctorCheckResult {
     ? (readJsonFile<PackageManifest>(path.join(pixiSoundDir, 'package.json'))?.version ?? '0.0.0')
     : null;
 
-  if (pixi3dVer && !isVersionAtLeast(pixiVer, '8.24.0')) {
+  if ((pixi3dVer || declaresPixi3d) && !isVersionAtLeast(pixiVer, '8.24.0')) {
     return {
       id: 'pixi-compat',
       status: 'fail',
-      summary: `pixi.js@${pixiVer} is too old for @pixi/3d@${pixi3dVer} (requires pixi.js >= 8.24.0)`,
+      summary: `pixi.js@${pixiVer} is too old for @pixi/3d${pixi3dVer ? `@${pixi3dVer}` : ''} (requires pixi.js >= 8.24.0)`,
       fix: 'Upgrade `pixi.js` to `8.24.0` or newer.',
+    };
+  }
+
+  if (importsRender3D && declaresPixi3d && !directPixi3dDir) {
+    return {
+      id: 'pixi-compat',
+      status: 'warn',
+      summary: `Project declares @pixi/3d for brought/render3d, but @pixi/3d is not yet installed in node_modules (pixi.js@${pixiVer})`,
+      fix: 'Run `pnpm install`.',
     };
   }
 
   const parts = [`pixi.js@${pixiVer}`];
   if (pixi3dVer) {
     parts.push(`@pixi/3d@${pixi3dVer}`);
+  } else {
+    parts.push('2D-only (no @pixi/3d)');
   }
   if (pixiSoundVer) {
     parts.push(`@pixi/sound@${pixiSoundVer}`);
@@ -1090,37 +1152,42 @@ function checkBroughtConfig(projectDir: string): DoctorCheckResult {
     }
   }
 
-  if (parsed.liveops !== undefined) {
-    if (!isRecord(parsed.liveops)) {
-      errors.push('"liveops" must be an object');
+  if (parsed.steam !== undefined) {
+    if (!isRecord(parsed.steam)) {
+      errors.push('"steam" must be an object');
     } else {
       if (
-        parsed.liveops.storageKey !== undefined &&
-        (typeof parsed.liveops.storageKey !== 'string' ||
-          parsed.liveops.storageKey.trim().length === 0)
+        parsed.steam.appId !== undefined &&
+        (typeof parsed.steam.appId !== 'number' ||
+          !Number.isSafeInteger(parsed.steam.appId) ||
+          parsed.steam.appId < 1)
       ) {
-        errors.push('"liveops.storageKey" must be a non-empty string');
+        errors.push('"steam.appId" must be a positive integer');
       }
-      if (
-        parsed.liveops.syncIntervalMs !== undefined &&
-        (typeof parsed.liveops.syncIntervalMs !== 'number' ||
-          !Number.isSafeInteger(parsed.liveops.syncIntervalMs) ||
-          parsed.liveops.syncIntervalMs < 1000)
-      ) {
-        errors.push('"liveops.syncIntervalMs" must be an integer >= 1000');
+      for (const boolKey of [
+        'enabled',
+        'restartAppIfNecessary',
+        'cloudSaves',
+        'steamIdScopedStorage',
+        'overlaySafe',
+      ] as const) {
+        const v = parsed.steam[boolKey];
+        if (v !== undefined && typeof v !== 'boolean') {
+          errors.push(`"steam.${boolKey}" must be a boolean`);
+        }
       }
     }
   }
 
-  // Check outDir drift across web.outDir, desktop.distWebDir, and electron-builder.yml.
+  // Check outDir drift across web.outDir, desktop.distWebDir (when desktop is configured), and electron-builder.yml.
   const webOutDir = normalizeOutDir(isRecord(parsed.web) ? parsed.web.outDir : undefined);
-  const desktopDistWebDir = normalizeOutDir(
-    isRecord(parsed.desktop) ? parsed.desktop.distWebDir : undefined,
-  );
-  if (webOutDir !== desktopDistWebDir) {
-    errors.push(
-      `outDir drift: web.outDir ("${webOutDir}") !== desktop.distWebDir ("${desktopDistWebDir}")`,
-    );
+  if (isRecord(parsed.desktop)) {
+    const desktopDistWebDir = normalizeOutDir(parsed.desktop.distWebDir);
+    if (webOutDir !== desktopDistWebDir) {
+      errors.push(
+        `outDir drift: web.outDir ("${webOutDir}") !== desktop.distWebDir ("${desktopDistWebDir}")`,
+      );
+    }
   }
 
   const builderPath = path.join(projectDir, 'electron-builder.yml');
@@ -1146,18 +1213,27 @@ function checkBroughtConfig(projectDir: string): DoctorCheckResult {
   return {
     id: 'brought-config',
     status: 'pass',
-    summary: `brought.config.json valid (outDir="${webOutDir}" synced across web, desktop, and electron-builder)`,
+    summary: isRecord(parsed.desktop)
+      ? `brought.config.json valid (outDir="${webOutDir}" synced across web, desktop, and electron-builder)`
+      : `brought.config.json valid (web-only outDir="${webOutDir}")`,
   };
 }
 
 function checkElectronReadiness(projectDir: string): DoctorCheckResult {
+  if (!projectUsesElectron(projectDir)) {
+    return {
+      id: 'electron',
+      status: 'pass',
+      summary: 'Web-only project (Electron not required)',
+    };
+  }
   const status = inspectElectronBinary(projectDir);
   if (!status.packageDir) {
     return {
       id: 'electron',
       status: 'warn',
       summary: 'Electron is not installed (Web-only mode)',
-      fix: 'Install Electron 45+ with `pnpm add -D electron electron-builder` for desktop builds.',
+      fix: 'Install Electron 45+ with `pnpm add -D electron electron-builder` for desktop/Steam builds.',
     };
   }
   if (!status.installed) {
@@ -1172,6 +1248,68 @@ function checkElectronReadiness(projectDir: string): DoctorCheckResult {
     id: 'electron',
     status: 'pass',
     summary: `Electron ${status.version ?? ''} binary ready (${status.executablePath})`,
+  };
+}
+
+function checkSteamReadiness(projectDir: string): DoctorCheckResult {
+  const cfg = readJsonFile<{
+    readonly steam?: {
+      readonly enabled?: unknown;
+      readonly appId?: unknown;
+    };
+  }>(path.join(projectDir, 'brought.config.json'));
+
+  if (!cfg?.steam || cfg.steam.enabled !== true) {
+    return {
+      id: 'steam',
+      status: 'pass',
+      summary: 'Steam integration disabled (optional; set steam.enabled: true in brought.config.json for Steamworks)',
+    };
+  }
+
+  const pkg = readJsonFile<PackageManifest>(path.join(projectDir, 'package.json'));
+  const electronStatus = inspectElectronBinary(projectDir, []);
+  if (!hasDeclaredDependency(pkg, 'electron') && !electronStatus.packageDir) {
+    return {
+      id: 'steam',
+      status: 'fail',
+      summary: 'steam.enabled is true in brought.config.json, but Electron is not configured in this project',
+      fix: 'Install Electron (`pnpm add -D electron electron-builder`) or set `steam.enabled: false` for web-only projects.',
+    };
+  }
+
+  const warnings: string[] = [];
+  const appId = cfg.steam.appId;
+  if (typeof appId !== 'number' || !Number.isSafeInteger(appId) || appId < 1) {
+    warnings.push('steam.appId is not set (use 480 for local Spacewar testing or your assigned Steam App ID)');
+  }
+  if (!existsSync(path.join(projectDir, 'electron-builder.yml'))) {
+    warnings.push('electron-builder.yml is missing (needed for unpacked SteamPipe depot builds via `brought build --steam`)');
+  }
+  const hasSteamworks =
+    hasDeclaredDependency(pkg, 'steamworks.js') ||
+    resolvePackageDir(projectDir, 'steamworks.js', []) !== null;
+  if (!hasSteamworks) {
+    warnings.push('optional peer "steamworks.js" is not declared/installed (Steamworks will run in no-op fallback)');
+  }
+  const hygiene = checkSteamDepotHygiene(projectDir);
+  if (!hygiene.ok) {
+    warnings.push(`steam_appid.txt present in build output (${hygiene.steamAppIdFiles.join(', ')})`);
+  }
+
+  if (warnings.length > 0) {
+    return {
+      id: 'steam',
+      status: 'warn',
+      summary: `Steam enabled with ${warnings.length} warning(s): ${warnings.join('; ')}`,
+      fix: 'Configure steam.appId, ensure electron-builder.yml + optional steamworks.js are present, and remove steam_appid.txt from release/ before SteamPipe upload.',
+    };
+  }
+
+  return {
+    id: 'steam',
+    status: 'pass',
+    summary: `Steam ready (appId=${String(appId)}, unpacked SteamPipe builds via \`brought build --steam\`)`,
   };
 }
 
@@ -1197,6 +1335,7 @@ export function runDoctor(
     checkOxlintConfig(resolved),
     checkBroughtConfig(resolved),
     checkElectronReadiness(resolved),
+    checkSteamReadiness(resolved),
   ];
 
   return {

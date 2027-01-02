@@ -4,10 +4,12 @@ import path from 'node:path';
 import type { Plugin } from 'vite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  BROUGHT_3D_DEDUPE_PACKAGES,
   BROUGHT_COOP_COEP_HEADERS,
   BROUGHT_DEDUPE_PACKAGES,
   broughtViteConfig,
   checkDracoSelfHosting,
+  detectProject3DUsage,
 } from '../../src/vite/index.js';
 
 const tempDirs: string[] = [];
@@ -26,7 +28,7 @@ afterEach(() => {
 });
 
 describe('broughtViteConfig', () => {
-  it('sets dist-web outDir, portable ./ base, full dedupe list, and fs.allow for project + engine', () => {
+  it('sets dist-web outDir, portable ./ base, lean 2D dedupe list (no wall/liveops/@pixi/3d), and fs.allow', () => {
     const projectDir = makeTempDir('brought-vite-');
     const config = broughtViteConfig({ root: projectDir, target: 'desktop' });
 
@@ -39,12 +41,19 @@ describe('broughtViteConfig', () => {
       expect(dedupe).toContain(pkg);
     }
     expect(dedupe).toContain('pixi.js');
-    expect(dedupe).toContain('@pixi/3d');
     expect(dedupe).toContain('@pixi/sound');
     expect(dedupe).toContain('@typeonce/ritmo');
     expect(dedupe).toContain('zod');
     expect(dedupe).toContain('brought');
-    expect(dedupe).toContain('brought/wall');
+    expect(dedupe).toContain('brought/render');
+    expect(dedupe).toContain('brought/render3d');
+    expect(dedupe).toContain('brought/steam');
+
+    // Removed subsystems and opt-in @pixi/3d must not be forced into 2D projects.
+    expect(dedupe).not.toContain('brought/wall');
+    expect(dedupe).not.toContain('brought/wall/sim');
+    expect(dedupe).not.toContain('brought/liveops');
+    expect(dedupe).not.toContain('@pixi/3d');
 
     const allow = config.server?.fs?.allow ?? [];
     const normalizedAllow = allow.map((entry) =>
@@ -61,6 +70,36 @@ describe('broughtViteConfig', () => {
 
     expect(normalizedAllow).toContain(expectedProject);
     expect(normalizedAllow).toContain(expectedEngine);
+  });
+
+  it('appends @pixi/3d to resolve.dedupe only when 3D is opted in or detected', () => {
+    const project2D = makeTempDir('brought-vite-2d-');
+    writeFileSync(
+      path.join(project2D, 'package.json'),
+      JSON.stringify({ name: 'pure-2d', dependencies: { brought: '0.2.2' } }),
+      'utf8',
+    );
+    expect(detectProject3DUsage(project2D)).toBe(false);
+    expect(broughtViteConfig({ root: project2D }).resolve?.dedupe).not.toContain('@pixi/3d');
+    expect(
+      broughtViteConfig({ root: project2D, enable3D: true }).resolve?.dedupe,
+    ).toEqual(expect.arrayContaining([...BROUGHT_3D_DEDUPE_PACKAGES]));
+
+    // Detecting via `brought/render3d` import in src/
+    const projectRender3D = makeTempDir('brought-vite-r3d-');
+    mkdirSync(path.join(projectRender3D, 'src', 'view'), { recursive: true });
+    writeFileSync(
+      path.join(projectRender3D, 'src', 'view', 'index.ts'),
+      "import { createBroughtRenderer3D } from 'brought/render3d';\nexport { createBroughtRenderer3D };\n",
+      'utf8',
+    );
+    expect(detectProject3DUsage(projectRender3D)).toBe(true);
+    expect(broughtViteConfig({ root: projectRender3D }).resolve?.dedupe).toContain('@pixi/3d');
+
+    // Explicit enable3D: false overrides auto-detection
+    expect(
+      broughtViteConfig({ root: projectRender3D, enable3D: false }).resolve?.dedupe,
+    ).not.toContain('@pixi/3d');
   });
 
   it('supports brought-dev source condition when useSourceExports is enabled', () => {
@@ -105,10 +144,11 @@ describe('broughtViteConfig', () => {
     expect(overridden.build?.outDir).toBe('custom-out');
   });
 
-  it('emits COOP/COEP headers in server.headers and preview.headers when crossOriginIsolated is true', () => {
-    const projectDir = makeTempDir('brought-vite-coop-');
+  it('supports crossOriginIsolated cleanly for both web and desktop targets with desktop.* backward compatibility', () => {
+    // 1. Backward compatibility with desktop.crossOriginIsolated
+    const desktopCoopDir = makeTempDir('brought-vite-coop-desktop-');
     writeFileSync(
-      path.join(projectDir, 'brought.config.json'),
+      path.join(desktopCoopDir, 'brought.config.json'),
       JSON.stringify({
         id: 'coop-game',
         name: 'COOP Game',
@@ -117,16 +157,49 @@ describe('broughtViteConfig', () => {
       'utf8',
     );
 
-    const fromConfig = broughtViteConfig({ root: projectDir });
-    expect(fromConfig.server?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
-    expect(fromConfig.preview?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+    const fromDesktopConfig = broughtViteConfig({ root: desktopCoopDir, target: 'web' });
+    expect(fromDesktopConfig.server?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+    expect(fromDesktopConfig.preview?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
 
     // Explicit false overrides brought.config.json.
-    const disabled = broughtViteConfig({ root: projectDir, crossOriginIsolated: false });
+    const disabled = broughtViteConfig({ root: desktopCoopDir, crossOriginIsolated: false });
     expect(disabled.server?.headers).toBeUndefined();
     expect(disabled.preview?.headers).toBeUndefined();
 
-    // Explicit true works even without brought.config.json.
+    // 2. Web-specific crossOriginIsolated without desktop block
+    const webCoopDir = makeTempDir('brought-vite-coop-web-');
+    writeFileSync(
+      path.join(webCoopDir, 'brought.config.json'),
+      JSON.stringify({
+        id: 'web-coop',
+        name: 'Web COOP',
+        web: { crossOriginIsolated: true },
+      }),
+      'utf8',
+    );
+    const fromWebConfig = broughtViteConfig({ root: webCoopDir, target: 'web' });
+    expect(fromWebConfig.server?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+    expect(fromWebConfig.preview?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+
+    // 3. Top-level crossOriginIsolated works for both web & desktop targets
+    const topCoopDir = makeTempDir('brought-vite-coop-top-');
+    writeFileSync(
+      path.join(topCoopDir, 'brought.config.json'),
+      JSON.stringify({
+        id: 'top-coop',
+        name: 'Top COOP',
+        crossOriginIsolated: true,
+      }),
+      'utf8',
+    );
+    expect(
+      broughtViteConfig({ root: topCoopDir, target: 'web' }).server?.headers,
+    ).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+    expect(
+      broughtViteConfig({ root: topCoopDir, target: 'desktop' }).preview?.headers,
+    ).toMatchObject(BROUGHT_COOP_COEP_HEADERS);
+
+    // 4. Explicit true works even without brought.config.json.
     const emptyDir = makeTempDir('brought-vite-coop-opt-');
     const enabledViaOpt = broughtViteConfig({ root: emptyDir, crossOriginIsolated: true });
     expect(enabledViaOpt.server?.headers).toMatchObject(BROUGHT_COOP_COEP_HEADERS);

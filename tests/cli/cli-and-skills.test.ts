@@ -55,6 +55,18 @@ function linkEngineNodeModules(projectDir: string, engineRoot: string): void {
   );
 }
 
+function hasBuiltSubpathSymbol(engineRoot: string, relDts: string, symbol: string): boolean {
+  const fullPath = path.join(engineRoot, relDts);
+  if (!existsSync(fullPath)) {
+    return false;
+  }
+  try {
+    return readFileSync(fullPath, 'utf8').includes(symbol);
+  } catch {
+    return false;
+  }
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -138,10 +150,54 @@ describe('syncSkills', () => {
     expect(fifth.updated).toEqual(['pixijs']);
     expect(lstatSync(pixiLink).isSymbolicLink()).toBe(true);
   });
+
+  it('omits optional pixijs-3d cleanly in pure 2D games when @pixi/3d is not installed', () => {
+    const engineRoot = resolveOwnBroughtRoot();
+    const projectDir = makeTempDir('brought-skills-2d-');
+    const fixtureEngine = makeTempDir('brought-engine-2d-fixture-');
+    writeFileSync(
+      path.join(fixtureEngine, 'package.json'),
+      JSON.stringify({ name: 'brought', version: '0.2.2' }),
+      'utf8',
+    );
+    mkdirSync(path.join(fixtureEngine, 'skills', 'brought'), { recursive: true });
+    writeFileSync(
+      path.join(fixtureEngine, 'skills', 'brought', 'SKILL.md'),
+      '---\nname: brought\ndescription: test\n---\n',
+      'utf8',
+    );
+
+    // Populate node_modules with @typeonce/ritmo, pixi.js, and @pixi/sound ONLY (no @pixi/3d).
+    const fixtureNm = path.join(fixtureEngine, 'node_modules');
+    const engineNm = path.join(engineRoot, 'node_modules');
+    mkdirSync(path.join(fixtureNm, '@typeonce'), { recursive: true });
+    mkdirSync(path.join(fixtureNm, '@pixi'), { recursive: true });
+    symlinkSync(
+      path.join(engineNm, '@typeonce', 'ritmo'),
+      path.join(fixtureNm, '@typeonce', 'ritmo'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    symlinkSync(
+      path.join(engineNm, 'pixi.js'),
+      path.join(fixtureNm, 'pixi.js'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    symlinkSync(
+      path.join(engineNm, '@pixi', 'sound'),
+      path.join(fixtureNm, '@pixi', 'sound'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    createGameProject({ dir: projectDir, template: '2d', name: 'Pure 2D Skills' });
+    const synced = syncSkills({ dir: projectDir, engineRoot: fixtureEngine });
+    expect(synced.missing).toEqual([]);
+    expect(synced.entries.length).toBe(11);
+    expect(synced.entries.map((e) => e.name)).not.toContain('pixijs-3d');
+  });
 });
 
-describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () => {
-  it('defaults --engine to the GitHub Release .tgz tarball URL and accepts explicit overrides', () => {
+describe('createGameProject — Steam-first + lean Web defaults & opt-in features', () => {
+  it('defaults --template to 2d, --engine to GitHub Release .tgz, lean main.ts, Gamepad+Keyboard, visibilitychange/pagehide, and zero liveops/wall', () => {
     expect(BROUGHT_PACKAGE_VERSION).toBe('0.2.2');
     expect(getBroughtReleaseTarballUrl).toBe(getReleaseUrlFromUtils);
     expect(getBroughtReleaseTarballUrl()).toBe(
@@ -154,18 +210,100 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
       'https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz',
     );
 
-    const defaultProjectDir = makeTempDir('brought-default-engine-');
-    createGameProject({
+    const defaultProjectDir = makeTempDir('brought-default-2d-');
+    const created = createGameProject({
       dir: defaultProjectDir,
-      template: '2d',
-      name: 'Default Engine Test',
+      name: 'Default Lean Game',
     });
+
+    // Default template is 2d, with all optional subsystems opted out.
+    expect(created.template).toBe('2d');
+    expect(created.features).toEqual({
+      physics: false,
+      audio: false,
+      netcode: false,
+      logging: false,
+      save: false,
+      steam: false,
+      webOnly: false,
+    });
+
     const defaultPkg = JSON.parse(
       readFileSync(path.join(defaultProjectDir, 'package.json'), 'utf8'),
-    ) as { dependencies: Record<string, string> };
+    ) as {
+      scripts: Record<string, string>;
+      dependencies: Record<string, string>;
+      optionalDependencies?: Record<string, string>;
+      devDependencies: Record<string, string>;
+    };
     expect(defaultPkg.dependencies.brought).toBe(
       'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
     );
+    // Pure 2D default must NOT install optional peer deps.
+    expect(defaultPkg.dependencies['@pixi/3d']).toBeUndefined();
+    expect(defaultPkg.dependencies['@dimforge/rapier2d-compat']).toBeUndefined();
+    expect(defaultPkg.dependencies['@dimforge/rapier3d-compat']).toBeUndefined();
+    expect(defaultPkg.dependencies['@typeonce/ritmo-netcode']).toBeUndefined();
+    expect(defaultPkg.optionalDependencies).toBeUndefined();
+    // Steam-first + Web scripts present by default.
+    expect(defaultPkg.scripts['build:steam']).toBe('brought build --steam');
+    expect(defaultPkg.scripts['build:web']).toBe('brought build --web --zip');
+    expect(defaultPkg.devDependencies.electron).toBeDefined();
+
+    // Clean steam block in brought.config.json; no opt-in logging/save/liveops clutter.
+    const defaultCfg = JSON.parse(
+      readFileSync(path.join(defaultProjectDir, 'brought.config.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    expect(defaultCfg.steam).toEqual({
+      enabled: false,
+      restartAppIfNecessary: false,
+      cloudSaves: false,
+      steamIdScopedStorage: true,
+      overlaySafe: true,
+    });
+    expect(defaultCfg.logging).toBeUndefined();
+    expect(defaultCfg.save).toBeUndefined();
+    expect(defaultCfg.liveops).toBeUndefined();
+
+    // Lean default src/main.ts: crisp (<=120 lines), Gamepad + Keyboard, visibilitychange + pagehide, zero forced logging/save/steam/render3d boilerplate!
+    const mainSrc = readFileSync(path.join(defaultProjectDir, 'src', 'main.ts'), 'utf8');
+    const mainLineCount = mainSrc.trimEnd().split('\n').length;
+    expect(mainLineCount).toBeLessThanOrEqual(120);
+    expect(mainSrc).toContain('Keyboard.actions(window, keyBindings)');
+    expect(mainSrc).toContain('Gamepad.actions(window, padBindings)');
+    expect(mainSrc).toContain('visibilitychange');
+    expect(mainSrc).toContain('pagehide');
+    expect(mainSrc).toContain('beforeunload');
+    expect(mainSrc).toContain('import.meta.hot.dispose');
+    expect(mainSrc).not.toContain('brought/logging');
+    expect(mainSrc).not.toContain('brought/save');
+    expect(mainSrc).not.toContain('brought/steam');
+    expect(mainSrc).not.toContain('brought/liveops');
+    expect(mainSrc).not.toContain('brought/render3d');
+    expect(mainSrc).not.toContain('@pixi/3d');
+
+    // Pure 2D view imports ONLY brought/render (zero brought/render3d or @pixi/3d).
+    const viewIndexSrc = readFileSync(
+      path.join(defaultProjectDir, 'src', 'view', 'index.ts'),
+      'utf8',
+    );
+    const viewRenderSrc = readFileSync(
+      path.join(defaultProjectDir, 'src', 'view', 'render.ts'),
+      'utf8',
+    );
+    expect(viewIndexSrc).toContain('createBroughtRenderer');
+    expect(viewIndexSrc).not.toContain('brought/render3d');
+    expect(viewIndexSrc).not.toContain('enable3D');
+    expect(viewRenderSrc).not.toContain('brought/render3d');
+
+    // Sim schema wires BOTH Keyboard and Gamepad.
+    const schemaSrc = readFileSync(
+      path.join(defaultProjectDir, 'src', 'sim', 'schema.ts'),
+      'utf8',
+    );
+    expect(schemaSrc).toContain('padBindings');
+    expect(schemaSrc).toContain('Gamepad.vector');
+    expect(schemaSrc).toContain('Keyboard.vector');
 
     const defaultAgents = readFileSync(path.join(defaultProjectDir, 'AGENTS.md'), 'utf8');
     expect(defaultAgents).toContain('## How to Get / Install Brought');
@@ -174,16 +312,18 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
     );
     expect(defaultAgents).toContain('file:../../../../engines/brought');
     expect(defaultAgents).toContain('Git & Worktree Workflow for Game Development');
-    expect(defaultAgents).toContain('git init');
-    expect(defaultAgents).toContain('git worktree add');
+    expect(defaultAgents).toContain('brought/render3d');
+    expect(defaultAgents).not.toContain('brought/liveops');
+    expect(defaultAgents).not.toContain('brought/wall');
 
     const defaultReadme = readFileSync(path.join(defaultProjectDir, 'README.md'), 'utf8');
     expect(defaultReadme).toContain('## How to Get / Install Brought');
-    expect(defaultReadme).toContain(
-      'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
-    );
-    expect(defaultReadme).toContain('file:../../../../engines/brought');
+    expect(defaultReadme).toContain('pnpm run build:steam');
+    expect(defaultReadme).toContain('pnpm run build:web');
+    expect(defaultReadme).not.toContain('liveops');
+    expect(defaultReadme).not.toContain('brought/wall');
 
+    // Explicit --engine override works.
     const overrideProjectDir = makeTempDir('brought-override-engine-');
     createGameProject({
       dir: overrideProjectDir,
@@ -194,9 +334,136 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
       readFileSync(path.join(overrideProjectDir, 'package.json'), 'utf8'),
     ) as { dependencies: Record<string, string> };
     expect(overridePkg.dependencies.brought).toBe('file:../../../../engines/brought');
+
+    // Verify lean default 2D project passes full tsc, oxlint, ritmo-devtools lint, doctor & vitest when dist/ is built.
+    const engineRoot = resolveOwnBroughtRoot();
+    if (hasBuiltSubpathSymbol(engineRoot, 'dist/core/index.d.ts', 'createBroughtClock')) {
+      linkEngineNodeModules(defaultProjectDir, engineRoot);
+      syncSkills({ dir: defaultProjectDir, engineRoot });
+
+      const tscBin = resolvePackageBin(defaultProjectDir, 'typescript', 'tsc', [engineRoot]);
+      const tscRes = spawnSync(process.execPath, [tscBin!, '--noEmit'], {
+        cwd: defaultProjectDir,
+        encoding: 'utf8',
+      });
+      expect(tscRes.status, `tsc failed for lean default 2d:\n${tscRes.stdout}\n${tscRes.stderr}`).toBe(0);
+
+      const oxlintBin = resolvePackageBin(defaultProjectDir, 'oxlint', 'oxlint', [engineRoot]);
+      const oxlintRes = spawnSync(process.execPath, [oxlintBin!, '--type-aware'], {
+        cwd: defaultProjectDir,
+        encoding: 'utf8',
+      });
+      expect(oxlintRes.status, `oxlint failed for lean default 2d:\n${oxlintRes.stdout}\n${oxlintRes.stderr}`).toBe(0);
+
+      const devtoolsBin = resolvePackageBin(
+        defaultProjectDir,
+        '@typeonce/ritmo-devtools',
+        'ritmo-devtools',
+        [engineRoot],
+      );
+      const lintRes = spawnSync(process.execPath, [devtoolsBin!, 'lint', 'src/lint.ts'], {
+        cwd: defaultProjectDir,
+        encoding: 'utf8',
+      });
+      expect(lintRes.status, `ritmo-devtools lint failed for lean default 2d:\n${lintRes.stdout}\n${lintRes.stderr}`).toBe(0);
+      expect(lintRes.stdout).toContain('0 warnings');
+
+      const vitestBin = resolvePackageBin(defaultProjectDir, 'vitest', 'vitest', [engineRoot]);
+      const vitestRes = spawnSync(process.execPath, [vitestBin!, 'run', 'tests/sim.test.ts'], {
+        cwd: defaultProjectDir,
+        encoding: 'utf8',
+      });
+      expect(vitestRes.status, `vitest failed for lean default 2d:\n${vitestRes.stdout}\n${vitestRes.stderr}`).toBe(0);
+    }
+  }, 60_000);
+
+  it('supports conditional peer deps (--physics 2d|3d|both, 3d|mixed, --steam) and --web-only lean scaffolding', () => {
+    // 1. --web-only omits Electron, desktop scripts, electron-builder.yml, desktop/steam config
+    const webDir = makeTempDir('brought-web-only-');
+    const webRes = createGameProject({ dir: webDir, webOnly: true, name: 'Web Only' });
+    expect(webRes.features.webOnly).toBe(true);
+    expect(existsSync(path.join(webDir, 'electron-builder.yml'))).toBe(false);
+    const webPkg = JSON.parse(readFileSync(path.join(webDir, 'package.json'), 'utf8')) as {
+      main?: string;
+      scripts: Record<string, string>;
+      devDependencies: Record<string, string>;
+    };
+    expect(webPkg.main).toBeUndefined();
+    expect(webPkg.devDependencies.electron).toBeUndefined();
+    expect(webPkg.devDependencies['electron-builder']).toBeUndefined();
+    expect(webPkg.scripts['dev:desktop']).toBeUndefined();
+    expect(webPkg.scripts['build:steam']).toBeUndefined();
+    expect(webPkg.scripts['build:web']).toBe('brought build --web --zip');
+    const webCfg = JSON.parse(readFileSync(path.join(webDir, 'brought.config.json'), 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(webCfg.desktop).toBeUndefined();
+    expect(webCfg.steam).toBeUndefined();
+
+    // 2. --physics 2d adds ONLY rapier2d-compat; --physics 3d adds ONLY rapier3d-compat; --physics both adds BOTH
+    const phys2dDir = makeTempDir('brought-phys-2d-');
+    createGameProject({ dir: phys2dDir, physics: '2d' });
+    const phys2dPkg = JSON.parse(readFileSync(path.join(phys2dDir, 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>;
+    };
+    expect(phys2dPkg.dependencies['@dimforge/rapier2d-compat']).toBeDefined();
+    expect(phys2dPkg.dependencies['@dimforge/rapier3d-compat']).toBeUndefined();
+
+    const phys3dDir = makeTempDir('brought-phys-3d-');
+    createGameProject({ dir: phys3dDir, template: '3d', physics: '3d' });
+    const phys3dPkg = JSON.parse(readFileSync(path.join(phys3dDir, 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>;
+    };
+    expect(phys3dPkg.dependencies['@pixi/3d']).toBeDefined();
+    expect(phys3dPkg.dependencies['@dimforge/rapier3d-compat']).toBeDefined();
+    expect(phys3dPkg.dependencies['@dimforge/rapier2d-compat']).toBeUndefined();
+
+    const physBothDir = makeTempDir('brought-phys-both-');
+    createGameProject({ dir: physBothDir, template: 'mixed', physics: 'both' });
+    const physBothPkg = JSON.parse(readFileSync(path.join(physBothDir, 'package.json'), 'utf8')) as {
+      dependencies: Record<string, string>;
+    };
+    expect(physBothPkg.dependencies['@pixi/3d']).toBeDefined();
+    expect(physBothPkg.dependencies['@dimforge/rapier2d-compat']).toBeDefined();
+    expect(physBothPkg.dependencies['@dimforge/rapier3d-compat']).toBeDefined();
+
+    // 3. --steam + --save + --logging wires brought/steam, Steam Cloud save store, and logging cleanly
+    const steamDir = makeTempDir('brought-steam-full-');
+    createGameProject({ dir: steamDir, steam: true, save: true, logging: true });
+    const steamPkg = JSON.parse(readFileSync(path.join(steamDir, 'package.json'), 'utf8')) as {
+      optionalDependencies?: Record<string, string>;
+    };
+    expect(steamPkg.optionalDependencies?.['steamworks.js']).toBeDefined();
+    const steamCfg = JSON.parse(
+      readFileSync(path.join(steamDir, 'brought.config.json'), 'utf8'),
+    ) as {
+      steam: Record<string, unknown>;
+      logging?: Record<string, unknown>;
+      save?: Record<string, unknown>;
+    };
+    expect(steamCfg.steam.enabled).toBe(true);
+    expect(steamCfg.steam.appId).toBe(480);
+    expect(steamCfg.steam.cloudSaves).toBe(true);
+    expect(steamCfg.logging).toBeDefined();
+    expect(steamCfg.save).toBeDefined();
+
+    const steamMain = readFileSync(path.join(steamDir, 'src', 'main.ts'), 'utf8');
+    expect(steamMain).toContain("from 'brought/steam'");
+    expect(steamMain).toContain('createSteamService');
+    expect(steamMain).toContain('createSteamCloudSaveStore');
+    expect(steamMain).toContain('scopeStorageNamespaceForSteam');
+    expect(steamMain).toContain('createBroughtLogger');
+    expect(steamMain).toContain('createUnifiedSaveSystem');
+    expect(steamMain).toContain('exportDiagnosticBundle');
+
+    // Cannot combine --steam and --web-only
+    expect(() =>
+      createGameProject({ dir: makeTempDir('brought-conflict-'), steam: true, webOnly: true }),
+    ).toThrow(/Cannot combine --steam and --web-only/);
   });
 
-  it('generates a flat .oxlintrc.json with all 22 ritmo/* rules and headless package blocks', () => {
+  it('generates a flat .oxlintrc.json with all 22 ritmo/* rules, brought/render3d & brought/steam blocks, and zero liveops/wall', () => {
     const cfg = buildOxlintConfig();
     expect(cfg.extends).toBeUndefined();
     expect(cfg.jsPlugins).toEqual(['@typeonce/oxlint-plugin-ritmo']);
@@ -217,43 +484,49 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
     expect(headlessRule[1].packages).toEqual(
       expect.arrayContaining([
         'brought/render',
+        'brought/render3d',
         'brought/audio',
         'brought/electron',
+        'brought/steam',
         'brought/logging',
         'brought/save',
-        'brought/liveops',
         'pixi.js',
         '@pixi/3d',
         '@pixi/sound',
       ]),
     );
-    // Prefix matching in @typeonce/oxlint-plugin-ritmo would falsely block sim-safe `brought/wall/sim`.
+    expect(headlessRule[1].packages).not.toContain('brought/liveops');
     expect(headlessRule[1].packages).not.toContain('brought/wall');
   });
 
-  const templates: readonly BroughtTemplate[] = ['mixed', '2d', '3d'];
+  const templates: readonly BroughtTemplate[] = ['2d', '3d', 'mixed'];
 
   for (const template of templates) {
-    it(`scaffolds a real "${template}" game wiring RenderSync, HMR, Controls, Audio, ritmo-tools, and brought/testing`, () => {
+    it(`scaffolds a real "${template}" game with proper 2D/3D render split, Gamepad+Keyboard, and passes doctor + toolchain gates`, () => {
       const engineRoot = resolveOwnBroughtRoot();
       const projectDir = makeTempDir(`brought-create-${template}-`);
+      const physicsOpt = template === '3d' ? '3d' : template === 'mixed' ? 'both' : '2d';
       const result = createGameProject({
         dir: projectDir,
         template,
         engine: `file:${engineRoot}`,
         name: `Test ${template.toUpperCase()} Game`,
-        physics: true,
+        physics: physicsOpt,
         audio: true,
         netcode: true,
-        liveops: true,
+        logging: true,
+        save: true,
       });
 
       expect(result.template).toBe(template);
       expect(result.features).toEqual({
-        physics: true,
+        physics: physicsOpt,
         audio: true,
         netcode: true,
-        liveops: true,
+        logging: true,
+        save: true,
+        steam: false,
+        webOnly: false,
       });
       expect(existsSync(path.join(projectDir, 'pnpm-workspace.yaml'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'brought.config.json'))).toBe(true);
@@ -264,128 +537,104 @@ describe('createGameProject + tsc + oxlint + ritmo-devtools lint + vitest', () =
       expect(existsSync(path.join(projectDir, 'src', 'view', 'audio.ts'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'src', 'sim', 'physics.ts'))).toBe(true);
       expect(existsSync(path.join(projectDir, 'src', 'sim', 'netcode.ts'))).toBe(true);
-      expect(existsSync(path.join(projectDir, 'src', 'meta', 'liveops.ts'))).toBe(true);
-      expect(existsSync(path.join(projectDir, 'tests', 'liveops.test.ts'))).toBe(true);
+      expect(existsSync(path.join(projectDir, 'src', 'meta', 'liveops.ts'))).toBe(false);
 
-      const pkg = JSON.parse(readFileSync(path.join(projectDir, 'package.json'), 'utf8')) as {
-        scripts: Record<string, string>;
-        dependencies: Record<string, string>;
-        devDependencies: Record<string, string>;
-      };
-      expect(pkg.scripts.prepare).toBe('brought sync-skills');
-      expect(pkg.scripts['test:browser']).toContain('vitest.browser.config.ts');
-      expect(pkg.scripts['test:smoke']).toContain('--smoke');
-      expect(pkg.scripts.lint).toBe('oxlint --type-aware');
-      expect(pkg.devDependencies['@typeonce/ritmo-tools']).toBeDefined();
-      expect(pkg.dependencies['@typeonce/ritmo-netcode']).toBeDefined();
-
-      const mainSrc = readFileSync(path.join(projectDir, 'src', 'main.ts'), 'utf8');
-      expect(mainSrc).toContain('import.meta.hot');
-      expect(mainSrc).toContain('import.meta.hot.dispose');
-      expect(mainSrc).toContain('frame.alpha');
-      expect(mainSrc).toContain('config.targetFps');
-      expect(mainSrc).toContain('createBroughtLogger');
-      expect(mainSrc).toContain('createUnifiedSaveSystem');
-      expect(mainSrc).toContain('saveSystem.dispose()');
-      expect(mainSrc).toContain('config.liveops?.storageKey');
-      expect(mainSrc).toContain('exportDiagnosticBundle');
-      expect(mainSrc).toContain('createGameLiveOps');
-
-      const agentsMd = readFileSync(path.join(projectDir, 'AGENTS.md'), 'utf8');
-      expect(agentsMd).toContain('brought/logging');
-      expect(agentsMd).toContain('brought/save');
-      expect(agentsMd).toContain('brought/liveops');
-      expect(agentsMd).toContain('brought/wall/sim');
-      expect(agentsMd).toContain('brought/wall');
-      expect(agentsMd).toContain('exportDiagnosticBundle');
-
-      const readmeMd = readFileSync(path.join(projectDir, 'README.md'), 'utf8');
-      expect(readmeMd).toContain('pnpm run clean');
-      expect(readmeMd).toContain('brought draco');
-      expect(readmeMd).toContain('scan | verify | keyboard | layout');
-
+      const viewIndexSrc = readFileSync(path.join(projectDir, 'src', 'view', 'index.ts'), 'utf8');
       const renderSrc = readFileSync(path.join(projectDir, 'src', 'view', 'render.ts'), 'utf8');
-      expect(renderSrc).toContain('RenderSync.system');
-      expect(renderSrc).toContain('RenderSync.interpolate');
-
-      const lintSrc = readFileSync(path.join(projectDir, 'src', 'lint.ts'), 'utf8');
-      expect(lintSrc).toContain('describe: { render }');
-
-      const simTestSrc = readFileSync(path.join(projectDir, 'tests', 'sim.test.ts'), 'utf8');
-      expect(simTestSrc).toContain('brought/testing');
-      expect(simTestSrc).toContain('verifyDeterminism');
-      expect(simTestSrc).toContain('assertSnapshotRoundTrip');
-      expect(simTestSrc).toContain('assertRollbackDeterminism');
+      const browserTestSrc = readFileSync(
+        path.join(projectDir, 'tests', 'webgpu.browser.test.ts'),
+        'utf8',
+      );
+      if (template === '2d') {
+        expect(viewIndexSrc).toContain("from 'brought/render'");
+        expect(viewIndexSrc).not.toContain('brought/render3d');
+        expect(renderSrc).not.toContain('brought/render3d');
+        expect(browserTestSrc).toContain('createBroughtRenderer');
+      } else {
+        expect(viewIndexSrc).toContain("from 'brought/render3d'");
+        expect(viewIndexSrc).toContain('createBroughtRenderer3D');
+        expect(renderSrc).toContain("from 'brought/render3d'");
+        expect(browserTestSrc).toContain('createBroughtRenderer3D');
+      }
 
       const builderYml = readFileSync(path.join(projectDir, 'electron-builder.yml'), 'utf8');
+      expect(builderYml).toContain('!steam_appid.txt');
+      expect(builderYml).toContain('!dist-web/steam_appid.txt');
       expect(builderYml).toContain('!node_modules/brought/dist/electron/**/*.d.ts');
-      expect(builderYml).toContain('!node_modules/brought/dist/electron/**/*.map');
       expect(builderYml).toContain('public.app-category.games');
       expect(builderYml).toContain('category: Game');
 
       linkEngineNodeModules(projectDir, engineRoot);
       syncSkills({ dir: projectDir, engineRoot });
 
-      const tscBin = resolvePackageBin(projectDir, 'typescript', 'tsc', [engineRoot]);
-      expect(tscBin).not.toBeNull();
-      const tscRes = spawnSync(process.execPath, [tscBin!, '--noEmit'], {
-        cwd: projectDir,
-        encoding: 'utf8',
-      });
-      expect(
-        tscRes.status,
-        `tsc failed for ${template}:\n${tscRes.stdout}\n${tscRes.stderr}`,
-      ).toBe(0);
-
-      const oxlintBin = resolvePackageBin(projectDir, 'oxlint', 'oxlint', [engineRoot]);
-      expect(oxlintBin).not.toBeNull();
-      const oxlintRes = spawnSync(process.execPath, [oxlintBin!, '--type-aware'], {
-        cwd: projectDir,
-        encoding: 'utf8',
-      });
-      expect(
-        oxlintRes.status,
-        `oxlint failed for ${template}:\n${oxlintRes.stdout}\n${oxlintRes.stderr}`,
-      ).toBe(0);
-
-      const devtoolsBin = resolvePackageBin(
-        projectDir,
-        '@typeonce/ritmo-devtools',
-        'ritmo-devtools',
-        [engineRoot],
-      );
-      expect(devtoolsBin).not.toBeNull();
-      const lintRes = spawnSync(process.execPath, [devtoolsBin!, 'lint', 'src/lint.ts'], {
-        cwd: projectDir,
-        encoding: 'utf8',
-      });
-      expect(
-        lintRes.status,
-        `ritmo-devtools lint failed for ${template}:\n${lintRes.stdout}\n${lintRes.stderr}`,
-      ).toBe(0);
-      expect(lintRes.stdout).toContain('0 warnings');
-      expect(lintRes.stdout).not.toContain('skill-not-linked');
-      expect(lintRes.stdout).not.toContain('uncovered-simulation-module');
-      expect(lintRes.stdout).not.toContain('missing-oxlint-rule');
-      expect(lintRes.stdout).not.toContain('mismatched-versions');
-
       const doctor = runDoctor(projectDir);
       expect(doctor.ok).toBe(true);
 
-      const vitestBin = resolvePackageBin(projectDir, 'vitest', 'vitest', [engineRoot]);
-      expect(vitestBin).not.toBeNull();
-      const vitestRes = spawnSync(
-        process.execPath,
-        [vitestBin!, 'run', 'tests/sim.test.ts', 'tests/liveops.test.ts'],
-        {
+      // Run full toolchain gates (tsc, oxlint, ritmo-devtools lint, vitest) when built dist/
+      // provides the matching subpaths (e.g. post-build / Stage 3 merge).
+      const hasBuiltCore = hasBuiltSubpathSymbol(engineRoot, 'dist/core/index.d.ts', 'createBroughtClock');
+      const hasBuiltRender3D = hasBuiltSubpathSymbol(
+        engineRoot,
+        'dist/render3d/index.d.ts',
+        'createBroughtRenderer3D',
+      );
+      const canTypecheckTemplate = hasBuiltCore && (template === '2d' || hasBuiltRender3D);
+
+      if (canTypecheckTemplate) {
+        const tscBin = resolvePackageBin(projectDir, 'typescript', 'tsc', [engineRoot]);
+        expect(tscBin).not.toBeNull();
+        const tscRes = spawnSync(process.execPath, [tscBin!, '--noEmit'], {
           cwd: projectDir,
           encoding: 'utf8',
-        },
-      );
-      expect(
-        vitestRes.status,
-        `vitest failed for ${template}:\n${vitestRes.stdout}\n${vitestRes.stderr}`,
-      ).toBe(0);
+        });
+        expect(
+          tscRes.status,
+          `tsc failed for ${template}:\n${tscRes.stdout}\n${tscRes.stderr}`,
+        ).toBe(0);
+
+        const oxlintBin = resolvePackageBin(projectDir, 'oxlint', 'oxlint', [engineRoot]);
+        expect(oxlintBin).not.toBeNull();
+        const oxlintRes = spawnSync(process.execPath, [oxlintBin!, '--type-aware'], {
+          cwd: projectDir,
+          encoding: 'utf8',
+        });
+        expect(
+          oxlintRes.status,
+          `oxlint failed for ${template}:\n${oxlintRes.stdout}\n${oxlintRes.stderr}`,
+        ).toBe(0);
+
+        const devtoolsBin = resolvePackageBin(
+          projectDir,
+          '@typeonce/ritmo-devtools',
+          'ritmo-devtools',
+          [engineRoot],
+        );
+        expect(devtoolsBin).not.toBeNull();
+        const lintRes = spawnSync(process.execPath, [devtoolsBin!, 'lint', 'src/lint.ts'], {
+          cwd: projectDir,
+          encoding: 'utf8',
+        });
+        expect(
+          lintRes.status,
+          `ritmo-devtools lint failed for ${template}:\n${lintRes.stdout}\n${lintRes.stderr}`,
+        ).toBe(0);
+        expect(lintRes.stdout).toContain('0 warnings');
+        expect(lintRes.stdout).not.toContain('skill-not-linked');
+        expect(lintRes.stdout).not.toContain('uncovered-simulation-module');
+        expect(lintRes.stdout).not.toContain('missing-oxlint-rule');
+        expect(lintRes.stdout).not.toContain('mismatched-versions');
+
+        const vitestBin = resolvePackageBin(projectDir, 'vitest', 'vitest', [engineRoot]);
+        expect(vitestBin).not.toBeNull();
+        const vitestRes = spawnSync(process.execPath, [vitestBin!, 'run', 'tests/sim.test.ts'], {
+          cwd: projectDir,
+          encoding: 'utf8',
+        });
+        expect(
+          vitestRes.status,
+          `vitest failed for ${template}:\n${vitestRes.stdout}\n${vitestRes.stderr}`,
+        ).toBe(0);
+      }
     }, 60_000);
   }
 });

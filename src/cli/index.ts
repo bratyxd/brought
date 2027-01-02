@@ -11,7 +11,11 @@ import {
   type BuildPublishPolicy,
 } from './build.js';
 import { runCleanCommand } from './clean.js';
-import { runCreateCommand, type BroughtTemplate } from './create.js';
+import {
+  runCreateCommand,
+  type BroughtPhysicsOption,
+  type BroughtTemplate,
+} from './create.js';
 import { runDevCommand } from './dev.js';
 import { runDevtoolsPassthroughCommand, type RitmoDevtoolsSubcommand } from './devtools.js';
 import { runDoctorCommand } from './doctor.js';
@@ -20,13 +24,13 @@ import { runPreviewCommand } from './preview.js';
 import { runSyncSkillsCommand } from './sync-skills.js';
 import { getBroughtPinnedVersions } from './utils.js';
 
-const USAGE = `brought — Deterministic 2D/3D ECS game engine CLI
+const USAGE = `brought — Steam-first, Web-ready deterministic 2D/3D ECS game engine CLI
 
 Usage:
-  brought create <dir> [--template mixed|2d|3d] [--engine <spec>] [--name <title>] [--physics] [--audio] [--netcode] [--liveops] [--force]
+  brought create <dir> [--template 2d|3d|mixed] [--engine <spec>] [--name <title>] [--physics [2d|3d|both]] [--audio] [--netcode] [--logging] [--save] [--steam] [--web-only] [--force]
   brought sync-skills [--dir <dir>] [--force]
   brought dev [--desktop] [--port <port>] [--host <host>] [--devtools] [--smoke <ms>] [--source] [--dir <dir>]
-  brought build [--desktop] [--unpack] [--platform <win|mac|linux>] [--arch <x64|arm64|ia32|universal>] [--publish <policy>] [--zip] [--base <path>] [--sourcemap] [--dir <dir>]
+  brought build [--web] [--steam] [--desktop] [--unpack] [--platform <win|mac|linux>] [--arch <x64|arm64|ia32|universal>] [--publish <policy>] [--zip] [--base <path>] [--sourcemap] [--dir <dir>]
   brought preview [--port <port>] [--host <host>] [--coop] [--base <subpath>] [--out-dir <dir>] [--dir <dir>]
   brought clean [--dry-run] [--dir <dir>]
   brought draco [--check] [--from <dir>] [--out <dir>] [--force] [--dir <dir>]
@@ -42,22 +46,25 @@ Usage:
 const COMMAND_HELP: Readonly<Record<string, string>> = {
   create: `Usage: brought create <dir> [options]
 
-Scaffold a new Brought ECS game project.
+Scaffold a new Brought ECS game project (lean 2D default, Steam + Web ready).
 
 Options:
-  --template <mixed|2d|3d>  Starter template (default: mixed)
+  --template <2d|3d|mixed>  Starter template (default: 2d — zero @pixi/3d unless 3d/mixed)
   --engine <spec>           Brought dependency specifier (default: GitHub Release .tgz URL)
   --name <title>            Human-readable game title
-  --physics                 Include Rapier -compat physics starter module & test
+  --physics [2d|3d|both]    Include Rapier -compat physics starter & optional peer dep
   --audio                   Include procedural + @pixi/sound audio bundle helper
   --netcode                 Include @typeonce/ritmo-netcode rollback starter & syncTest
-  --liveops                 Include OOP LiveOps meta starter (src/meta/liveops.ts & tests/liveops.test.ts)
+  --logging                 Opt-in structured logging & diagnostic bundle wiring (brought/logging)
+  --save                    Opt-in 3-lane crash-safe save wiring (brought/save)
+  --steam                   Enable Steamworks SDK config, brought/steam wiring & optional steamworks.js
+  --web-only                Lean Web-only project (omits Electron devDeps, desktop scripts, electron-builder.yml)
   --force                   Overwrite existing files in target directory
   -h, --help                Show this help text
 `,
   'sync-skills': `Usage: brought sync-skills [dir] [options]
 
-Link all 12 official Ritmo, PixiJS/@pixi/3d/@pixi/sound, and Brought skills into .agents/skills/.
+Link official Ritmo, PixiJS (@pixi/3d when installed), @pixi/sound, and Brought skills into .agents/skills/.
 
 Options:
   --dir <dir>               Target project directory (default: cwd)
@@ -80,9 +87,11 @@ Options:
 `,
   build: `Usage: brought build [options]
 
-Build production static Web bundle (and optionally itch.io ZIP and Electron desktop app).
+Build lean static Web bundle (and optionally itch.io ZIP, SteamPipe unpacked depot, or Electron desktop app).
 
 Options:
+  --web                     Explicit Web-only bundle build (pair with --zip for itch.io)
+  --steam                   Build lean Vite web bundle + unpacked SteamPipe Electron depot (--dir) + steam_appid.txt check
   --desktop                 Package desktop app via electron-builder
   --unpack                  Pass --dir to electron-builder (fast unpacked output)
   --platform <p[,p...]>     Target platform(s): win, mac, linux
@@ -122,17 +131,18 @@ Options:
 Install or verify self-hosted Draco 1.5.7 decoders in public/draco/.
 
 Options:
-  --check                   Verify decoders exist and are valid (CI check; exits 1 if missing)
+  --check                   Verify decoders exist for 3D/Draco projects (skips pure 2D games; exits 1 if missing in 3D)
   --from <dir>              Copy decoders offline from a local directory
   --out <dir>               Destination directory (default: public/draco)
-  --force                   Reinstall even if valid decoders already exist
+  --force                   Reinstall existing decoders or enforce --check even in 2D projects
   --dir <dir>               Target project directory (default: cwd)
   -h, --help                Show this help text
 `,
   doctor: `Usage: brought doctor [dir] [options]
 
 Validate Node, pnpm >= 12, TypeScript, Zod >= 4, Rapier -compat, locked Ritmo versions,
-oxlint + oxlint-tsgolint, flat .oxlintrc.json, skill links, brought.config.json, and Electron.
+PixiJS/@pixi/3d peer parity, oxlint + oxlint-tsgolint, flat .oxlintrc.json, skill links,
+brought.config.json, and Electron/Steam readiness (web-only projects pass cleanly).
 
 Options:
   --dir <dir>               Target project directory (default: cwd)
@@ -160,6 +170,7 @@ Passthrough wrapper for \`ritmo-devtools layout\`: audits responsive layout over
 export interface CommandFlagSpec {
   readonly booleanFlags: ReadonlySet<string>;
   readonly valueFlags: ReadonlySet<string>;
+  readonly optionalValueFlags?: Readonly<Record<string, readonly string[]>>;
 }
 
 export type StrictParseResult =
@@ -176,8 +187,11 @@ export type StrictParseResult =
 
 const COMMAND_FLAG_SPECS: Readonly<Record<string, CommandFlagSpec>> = {
   create: {
-    booleanFlags: new Set(['force', 'physics', 'audio', 'netcode', 'liveops']),
+    booleanFlags: new Set(['force', 'audio', 'netcode', 'logging', 'save', 'steam', 'web-only']),
     valueFlags: new Set(['template', 'engine', 'name']),
+    optionalValueFlags: {
+      physics: ['2d', '3d', 'both'],
+    },
   },
   'sync-skills': {
     booleanFlags: new Set(['force']),
@@ -188,7 +202,7 @@ const COMMAND_FLAG_SPECS: Readonly<Record<string, CommandFlagSpec>> = {
     valueFlags: new Set(['dir', 'port', 'host', 'smoke']),
   },
   build: {
-    booleanFlags: new Set(['desktop', 'unpack', 'zip', 'sourcemap']),
+    booleanFlags: new Set(['web', 'desktop', 'steam', 'unpack', 'zip', 'sourcemap']),
     valueFlags: new Set(['dir', 'platform', 'arch', 'publish', 'zip-out', 'base']),
   },
   preview: {
@@ -276,6 +290,37 @@ export function parseCommandArgs(
           };
         }
         flags.set(key, true);
+        continue;
+      }
+
+      const allowedOptional = spec.optionalValueFlags?.[key];
+      if (allowedOptional !== undefined) {
+        if (inlineValue !== undefined) {
+          if (inlineValue.length === 0 || !allowedOptional.includes(inlineValue)) {
+            return {
+              ok: false,
+              error: `Invalid --${key} value "${inlineValue}". Expected one of: ${allowedOptional.join(', ')}.`,
+            };
+          }
+          flags.set(key, inlineValue);
+        } else {
+          const next = argv[i + 1];
+          if (next !== undefined && !next.startsWith('-')) {
+            if (allowedOptional.includes(next)) {
+              flags.set(key, next);
+              i += 1;
+            } else if (positionals.length > 0) {
+              return {
+                ok: false,
+                error: `Invalid --${key} value "${next}". Expected one of: ${allowedOptional.join(', ')}.`,
+              };
+            } else {
+              flags.set(key, true);
+            }
+          } else {
+            flags.set(key, true);
+          }
+        }
         continue;
       }
 
@@ -394,10 +439,25 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           );
           return 2;
         }
-        const rawTemplate = getStringFlag(flags, 'template') ?? 'mixed';
+        const rawTemplate = getStringFlag(flags, 'template') ?? '2d';
         if (rawTemplate !== 'mixed' && rawTemplate !== '2d' && rawTemplate !== '3d') {
           console.error(
-            `[brought] Invalid --template "${rawTemplate}". Expected one of: mixed, 2d, 3d.`,
+            `[brought] Invalid --template "${rawTemplate}". Expected one of: 2d, 3d, mixed.`,
+          );
+          return 2;
+        }
+        const rawPhysics = flags.get('physics');
+        let physics: boolean | Exclude<BroughtPhysicsOption, false> | undefined;
+        if (rawPhysics === true) {
+          physics = true;
+        } else if (rawPhysics === '2d' || rawPhysics === '3d' || rawPhysics === 'both') {
+          physics = rawPhysics;
+        }
+        const steam = getBoolFlag(flags, 'steam');
+        const webOnly = getBoolFlag(flags, 'web-only');
+        if (steam && webOnly) {
+          console.error(
+            '[brought] Cannot combine --steam and --web-only: Steam builds require the Electron desktop shell.',
           );
           return 2;
         }
@@ -407,10 +467,13 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           engine: getStringFlag(flags, 'engine'),
           name: getStringFlag(flags, 'name'),
           force: getBoolFlag(flags, 'force'),
-          physics: getBoolFlag(flags, 'physics'),
+          physics,
           audio: getBoolFlag(flags, 'audio'),
           netcode: getBoolFlag(flags, 'netcode'),
-          liveops: getBoolFlag(flags, 'liveops'),
+          logging: getBoolFlag(flags, 'logging'),
+          save: getBoolFlag(flags, 'save'),
+          steam,
+          webOnly,
         });
       }
 
@@ -475,13 +538,25 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           return 2;
         }
 
+        const web = getBoolFlag(flags, 'web');
+        const desktop = getBoolFlag(flags, 'desktop');
+        const steam = getBoolFlag(flags, 'steam');
+        if (web && (desktop || steam)) {
+          console.error(
+            '[brought] Cannot combine --web with --desktop or --steam. Run separate builds for web and desktop/Steam targets.',
+          );
+          return 2;
+        }
+
         const zipOut = getStringFlag(flags, 'zip-out');
         const zip: boolean | string | undefined =
           zipOut !== undefined ? zipOut : getBoolFlag(flags, 'zip') ? true : undefined;
 
         return runBuildCommand({
           dir: getStringFlag(flags, 'dir') ?? process.cwd(),
-          desktop: getBoolFlag(flags, 'desktop'),
+          web,
+          desktop,
+          steam,
           unpack: getBoolFlag(flags, 'unpack'),
           platform: platform ?? undefined,
           arch: arch ?? undefined,

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -331,6 +331,10 @@ export function getBroughtPinnedVersions(): {
   readonly brought: string;
   readonly ritmo: string;
   readonly ritmoTools: string;
+  readonly pixi3d: string;
+  readonly rapier2d: string;
+  readonly rapier3d: string;
+  readonly steamworks: string;
   readonly typescript: string;
   readonly typesWeb: string;
   readonly typesNode: string;
@@ -348,12 +352,21 @@ export function getBroughtPinnedVersions(): {
   const pkg = readJsonFile<PackageManifest>(path.join(ownRoot, 'package.json'));
   const deps = pkg?.dependencies ?? {};
   const devDeps = pkg?.devDependencies ?? {};
+  const peerDeps = pkg?.peerDependencies ?? {};
   const ritmo = deps['@typeonce/ritmo'] ?? '0.30.0';
+  const rawSteamworks = peerDeps['steamworks.js'] ?? '>=0.3.0';
+  const steamworks = rawSteamworks.startsWith('>=')
+    ? `^${rawSteamworks.slice(2).trim()}`
+    : rawSteamworks;
 
   return {
     brought: pkg?.version ?? '0.2.2',
     ritmo,
     ritmoTools: devDeps['@typeonce/ritmo-tools'] ?? ritmo,
+    pixi3d: devDeps['@pixi/3d'] ?? '0.2.1',
+    rapier2d: devDeps['@dimforge/rapier2d-compat'] ?? '0.21.0',
+    rapier3d: devDeps['@dimforge/rapier3d-compat'] ?? '0.21.0',
+    steamworks,
     typescript: devDeps.typescript ?? '7.1.2',
     typesWeb: devDeps['@types/web'] ?? '0.0.369',
     typesNode: devDeps['@types/node'] ?? '24.19.5',
@@ -367,6 +380,133 @@ export function getBroughtPinnedVersions(): {
     oxlintTsgolint: devDeps['oxlint-tsgolint'] ?? '7.1.2000',
     zod: deps.zod ?? '4.6.7',
   };
+}
+
+/**
+ * Checks whether `depName` is listed in any dependency section of `pkg`.
+ */
+export function hasDeclaredDependency(
+  pkg: PackageManifest | null,
+  depName: string,
+): boolean {
+  if (!pkg) {
+    return false;
+  }
+  for (const group of [
+    pkg.dependencies,
+    pkg.devDependencies,
+    pkg.optionalDependencies,
+    pkg.peerDependencies,
+  ]) {
+    if (group && Object.prototype.hasOwnProperty.call(group, depName)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const SOURCE_SCAN_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs']);
+const IGNORED_PROJECT_DIRS = new Set(['node_modules', '.git', 'dist', 'dist-web', 'release']);
+
+/**
+ * Scans project source directories (defaults to `['src']`) for files matching `pattern`.
+ */
+export function scanProjectSourceFiles(
+  projectDir: string,
+  pattern: RegExp,
+  subdirs: readonly string[] = ['src'],
+): boolean {
+  const resolvedRoot = path.resolve(projectDir);
+
+  const scanDir = (dir: string, depth: number): boolean => {
+    if (depth > 8 || !existsSync(dir)) {
+      return false;
+    }
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+
+    for (const entry of entries) {
+      if (IGNORED_PROJECT_DIRS.has(entry.name)) {
+        continue;
+      }
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (scanDir(fullPath, depth + 1)) {
+          return true;
+        }
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!SOURCE_SCAN_EXTENSIONS.has(ext)) {
+        continue;
+      }
+      try {
+        const text = readFileSync(fullPath, 'utf8');
+        if (pattern.test(text)) {
+          return true;
+        }
+      } catch {
+        // Ignore unreadable file.
+      }
+    }
+    return false;
+  };
+
+  for (const subdir of subdirs) {
+    if (scanDir(path.resolve(resolvedRoot, subdir), 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const RENDER3D_IMPORT_PATTERN =
+  /(?:from\s+['"]brought\/render3d['"]|import\s*\(\s*['"]brought\/render3d['"]\s*\)|import\s+['"]brought\/render3d['"]|from\s+['"]@pixi\/3d(?:\/extras)?['"]|import\s+['"]@pixi\/3d(?:\/extras)?['"])/;
+
+/**
+ * Returns `true` when the project imports `brought/render3d` / `@pixi/3d` in `src/`
+ * or declares `@pixi/3d` in its `package.json` (excluding the `brought` engine repo itself).
+ */
+export function projectUsesRender3D(projectDir: string): boolean {
+  const resolved = path.resolve(projectDir);
+  const pkg = readJsonFile<PackageManifest>(path.join(resolved, 'package.json'));
+  if (pkg?.name !== 'brought' && hasDeclaredDependency(pkg, '@pixi/3d')) {
+    return true;
+  }
+  return scanProjectSourceFiles(resolved, RENDER3D_IMPORT_PATTERN, ['src']);
+}
+
+/**
+ * Returns `true` when the project uses Electron desktop/Steam packaging rather than
+ * being a pure Web-only game.
+ */
+export function projectUsesElectron(projectDir: string): boolean {
+  const resolved = path.resolve(projectDir);
+  const pkg = readJsonFile<PackageManifest>(path.join(resolved, 'package.json'));
+  if (pkg?.name === 'brought') {
+    return true;
+  }
+  if (hasDeclaredDependency(pkg, 'electron') || hasDeclaredDependency(pkg, 'electron-builder')) {
+    return true;
+  }
+  if (existsSync(path.join(resolved, 'electron-builder.yml'))) {
+    return true;
+  }
+  const cfg = readJsonFile<{
+    readonly desktop?: unknown;
+    readonly steam?: { readonly enabled?: unknown };
+  }>(path.join(resolved, 'brought.config.json'));
+  if (cfg && (cfg.desktop !== undefined || cfg.steam?.enabled === true)) {
+    return true;
+  }
+  return false;
 }
 
 /**

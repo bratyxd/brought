@@ -2,6 +2,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -9,6 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { projectUsesRender3D, scanProjectSourceFiles } from './utils.js';
 
 /**
  * Draco decoder version matching `@pixi/3d`'s `dracoDecoderUrls`.
@@ -34,6 +36,73 @@ export const DRACO_DECODER_URLS: Readonly<Record<DracoFileName, string>> = {
 };
 
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d] as const;
+const DRACO_GLTF_MARKER = Buffer.from('KHR_draco_mesh_compression', 'ascii');
+const DRACO_CODE_PATTERN = /\b(?:dracoDecoderPath|setDracoDecoderPath)\b/;
+const IGNORED_SCAN_DIRS = new Set(['node_modules', '.git', 'dist', 'dist-web', 'release']);
+
+function hasDracoCompressedModels(projectDir: string): boolean {
+  const dirs = [
+    path.resolve(projectDir, 'public'),
+    path.resolve(projectDir, 'src'),
+  ];
+
+  const scanDir = (dir: string, depth: number): boolean => {
+    if (depth > 8 || !existsSync(dir)) {
+      return false;
+    }
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+    for (const entry of entries) {
+      if (IGNORED_SCAN_DIRS.has(entry.name)) {
+        continue;
+      }
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (scanDir(fullPath, depth + 1)) {
+          return true;
+        }
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      const ext = path.extname(entry.name).toLowerCase();
+      if (ext === '.glb' || ext === '.gltf') {
+        try {
+          if (readFileSync(fullPath).includes(DRACO_GLTF_MARKER)) {
+            return true;
+          }
+        } catch {
+          // Ignore unreadable model file.
+        }
+      }
+    }
+    return false;
+  };
+
+  return dirs.some((dir) => scanDir(dir, 0));
+}
+
+/**
+ * Returns `true` when the project uses 3D rendering (`brought/render3d` / `@pixi/3d`),
+ * references `dracoDecoderPath` / `setDracoDecoderPath`, or contains Draco-compressed
+ * `.glb`/`.gltf` assets. Pure 2D games return `false` so `brought draco --check` does
+ * not nag or fail them unnecessarily.
+ */
+export function detectProjectDracoRequired(projectDir: string): boolean {
+  const resolved = path.resolve(projectDir);
+  if (projectUsesRender3D(resolved)) {
+    return true;
+  }
+  if (scanProjectSourceFiles(resolved, DRACO_CODE_PATTERN, ['src'])) {
+    return true;
+  }
+  return hasDracoCompressedModels(resolved);
+}
 
 export interface DracoCheckResult {
   readonly ok: boolean;
@@ -60,7 +129,8 @@ export interface InstallDracoOptions {
 
 export interface InstallDracoResult {
   readonly ok: boolean;
-  readonly mode: 'check' | 'copy' | 'download' | 'already-installed';
+  readonly mode: 'check' | 'copy' | 'download' | 'already-installed' | 'not-required';
+  readonly required?: boolean;
   readonly targetDir: string;
   readonly files: readonly string[];
   readonly missing: readonly string[];
@@ -146,9 +216,50 @@ export async function installDracoDecoders(
 
   if (options.check) {
     const checked = checkDracoDecoders(targetDir);
+    if (checked.invalid.length > 0) {
+      return {
+        ok: false,
+        mode: 'check',
+        required: true,
+        targetDir,
+        files: checked.present,
+        missing: checked.missing,
+        invalid: checked.invalid,
+      };
+    }
+
+    const required = detectProjectDracoRequired(projectDir);
+    if (checked.ok) {
+      return {
+        ok: true,
+        mode: 'check',
+        required,
+        targetDir,
+        files: checked.present,
+        missing: [],
+        invalid: [],
+      };
+    }
+
+    const hasProjectManifest =
+      existsSync(path.join(projectDir, 'package.json')) ||
+      existsSync(path.join(projectDir, 'src'));
+    if (hasProjectManifest && !required && !options.force) {
+      return {
+        ok: true,
+        mode: 'not-required',
+        required: false,
+        targetDir,
+        files: [],
+        missing: [],
+        invalid: [],
+      };
+    }
+
     return {
-      ok: checked.ok,
+      ok: false,
       mode: 'check',
+      required: true,
       targetDir,
       files: checked.present,
       missing: checked.missing,
@@ -243,6 +354,12 @@ export async function installDracoDecoders(
 
 export async function runDracoCommand(options: InstallDracoOptions = {}): Promise<number> {
   const result = await installDracoDecoders(options);
+  if (result.mode === 'not-required') {
+    console.log(
+      `[brought] Skipping Draco ${DRACO_VERSION} check: no 3D (brought/render3d) or Draco assets detected.`,
+    );
+    return 0;
+  }
   if (result.mode === 'check') {
     if (result.ok) {
       console.log(

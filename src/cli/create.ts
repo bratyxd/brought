@@ -11,12 +11,16 @@ import {
 
 export { BROUGHT_PACKAGE_VERSION, getBroughtReleaseTarballUrl } from './utils.js';
 
-export type BroughtTemplate = 'mixed' | '2d' | '3d';
+export type BroughtTemplate = '2d' | '3d' | 'mixed';
+export type BroughtPhysicsOption = false | '2d' | '3d' | 'both';
 
 export interface CreateGameOptions {
   /** Target directory to scaffold the new game into. */
   readonly dir: string;
-  /** Project template: `'mixed'` (2D + 3D), `'2d'`, or `'3d'`. Defaults to `'mixed'`. */
+  /**
+   * Project template: `'2d'` (default — lean 2D with zero `@pixi/3d`), `'3d'`, or
+   * `'mixed'` (2D + 3D via opt-in `brought/render3d`). Defaults to `'2d'`.
+   */
   readonly template?: BroughtTemplate;
   /**
    * Dependency specifier for `brought`. Defaults to the GitHub Release `.tgz` tarball URL
@@ -28,14 +32,23 @@ export interface CreateGameOptions {
   readonly name?: string;
   /** Overwrite existing files if target directory already exists. Defaults to `false`. */
   readonly force?: boolean;
-  /** Include starter Rapier `-compat` physics module (`brought/physics2d` or `brought/physics3d`). */
-  readonly physics?: boolean;
+  /**
+   * Include starter Rapier `-compat` physics module (`'2d' | '3d' | 'both'`, or `true`
+   * to match the selected template) and only the matching optional peer dependency.
+   */
+  readonly physics?: boolean | '2d' | '3d' | 'both';
   /** Include starter procedural + `@pixi/sound` audio helper module (`src/view/audio.ts`). */
   readonly audio?: boolean;
   /** Include starter `@typeonce/ritmo-netcode` rollback setup & `assertRollbackDeterminism` test. */
   readonly netcode?: boolean;
-  /** Include starter OOP LiveOps meta layer (`src/meta/liveops.ts`) & `FakeLiveOpsClock` test. */
-  readonly liveops?: boolean;
+  /** Opt-in unified structured logging & diagnostic bundle wiring (`brought/logging`). */
+  readonly logging?: boolean;
+  /** Opt-in 3-lane crash-safe save wiring (`brought/save`). */
+  readonly save?: boolean;
+  /** Opt-in Steamworks SDK wiring (`brought/steam`, enabled `steam` config, optional `steamworks.js`). */
+  readonly steam?: boolean;
+  /** Lean Web-only project (omits Electron devDependencies, desktop scripts, and `electron-builder.yml`). */
+  readonly webOnly?: boolean;
 }
 
 export interface CreateGameResult {
@@ -44,10 +57,13 @@ export interface CreateGameResult {
   readonly title: string;
   readonly template: BroughtTemplate;
   readonly features: {
-    readonly physics: boolean;
+    readonly physics: BroughtPhysicsOption;
     readonly audio: boolean;
     readonly netcode: boolean;
-    readonly liveops: boolean;
+    readonly logging: boolean;
+    readonly save: boolean;
+    readonly steam: boolean;
+    readonly webOnly: boolean;
   };
   readonly files: readonly string[];
 }
@@ -58,10 +74,23 @@ export interface CreateGameResult {
  * `save-schema-unpinned` on the very first run!
  */
 export const TEMPLATE_SAVE_FINGERPRINTS: Readonly<Record<BroughtTemplate, string>> = {
-  mixed: '7beae17a81be2178',
   '2d': '76c94b182c4c7df5',
   '3d': 'b54381e9f572d03c',
+  mixed: '7beae17a81be2178',
 };
+
+function resolvePhysicsOption(
+  physics: CreateGameOptions['physics'],
+  template: BroughtTemplate,
+): BroughtPhysicsOption {
+  if (!physics) {
+    return false;
+  }
+  if (physics === true) {
+    return template === '3d' ? '3d' : template === 'mixed' ? 'both' : '2d';
+  }
+  return physics;
+}
 
 /**
  * All 22 `@typeonce/oxlint-plugin-ritmo` rules split by scope (matching `ruleScopes` in
@@ -95,17 +124,14 @@ export function buildOxlintConfig(): Record<string, unknown> {
           'ritmo/keep-simulation-headless': [
             'error',
             {
-              // Note: `"brought/wall"` is intentionally omitted here because
-              // `@typeonce/oxlint-plugin-ritmo` matches `packages` entries by subpath prefix
-              // (`entry + "/"`), which would falsely block sim-safe `"brought/wall/sim"`.
-              // Host wall drivers (`brought/wall`) remain strictly forbidden in `src/sim/`.
               packages: [
                 'brought/render',
+                'brought/render3d',
                 'brought/audio',
                 'brought/electron',
+                'brought/steam',
                 'brought/logging',
                 'brought/save',
-                'brought/liveops',
                 'pixi.js',
                 '@pixi/3d',
                 '@pixi/sound',
@@ -129,16 +155,71 @@ export function buildOxlintConfig(): Record<string, unknown> {
 function buildPackageJson(
   slug: string,
   title: string,
+  template: BroughtTemplate,
   engineSpec: string | undefined,
-  netcode: boolean,
+  features: CreateGameResult['features'],
 ): Record<string, unknown> {
   const v = getBroughtPinnedVersions();
+  const has3D = template === '3d' || template === 'mixed';
+  const hasRapier2D = features.physics === '2d' || features.physics === 'both';
+  const hasRapier3D = features.physics === '3d' || features.physics === 'both';
+
   const dependencies: Record<string, string> = {
+    ...(hasRapier2D ? { '@dimforge/rapier2d-compat': v.rapier2d } : {}),
+    ...(hasRapier3D ? { '@dimforge/rapier3d-compat': v.rapier3d } : {}),
+    ...(has3D ? { '@pixi/3d': v.pixi3d } : {}),
     '@typeonce/ritmo': v.ritmo,
     '@typeonce/ritmo-browser': v.ritmo,
-    ...(netcode ? { '@typeonce/ritmo-netcode': v.ritmo } : {}),
+    ...(features.netcode ? { '@typeonce/ritmo-netcode': v.ritmo } : {}),
     brought: engineSpec ?? getBroughtReleaseTarballUrl(v.brought),
     zod: v.zod,
+  };
+
+  const scripts: Record<string, string> = {
+    prepare: 'brought sync-skills',
+    dev: 'brought dev',
+    ...(features.webOnly ? {} : { 'dev:desktop': 'brought dev --desktop' }),
+    preview: 'brought preview',
+    clean: 'brought clean',
+    build: 'brought build',
+    'build:web': 'brought build --web --zip',
+    ...(features.webOnly
+      ? {}
+      : {
+          'build:steam': 'brought build --steam',
+          'build:desktop': 'brought build --desktop',
+          'build:desktop:unpack': 'brought build --desktop --unpack',
+        }),
+    'sync-skills': 'brought sync-skills',
+    doctor: 'brought doctor',
+    typecheck: 'tsc --noEmit',
+    lint: 'oxlint --type-aware',
+    'lint:ritmo': 'ritmo-devtools lint src/lint.ts',
+    test: 'vitest run',
+    'test:browser': 'vitest run --config vitest.browser.config.ts',
+    ...(features.webOnly ? {} : { 'test:smoke': 'brought dev --desktop --smoke 3000' }),
+    check: 'pnpm run typecheck && pnpm run lint && pnpm run lint:ritmo && pnpm run test',
+  };
+
+  const devDependencies: Record<string, string> = {
+    '@typeonce/oxlint-plugin-ritmo': v.ritmo,
+    '@typeonce/ritmo-devtools': v.ritmo,
+    '@typeonce/ritmo-tools': v.ritmoTools,
+    '@types/node': v.typesNode,
+    '@types/web': v.typesWeb,
+    '@vitest/browser-playwright': v.vitestBrowserPlaywright,
+    ...(features.webOnly
+      ? {}
+      : {
+          electron: v.electron,
+          'electron-builder': v.electronBuilder,
+        }),
+    oxlint: v.oxlint,
+    'oxlint-tsgolint': v.oxlintTsgolint,
+    playwright: v.playwright,
+    typescript: v.typescript,
+    vite: v.vite,
+    vitest: v.vitest,
   };
 
   return {
@@ -147,46 +228,20 @@ function buildPackageJson(
     description: `${title} — deterministic ECS game powered by Brought`,
     private: true,
     type: 'module',
-    main: 'node_modules/brought/dist/electron/main.js',
+    ...(features.webOnly ? {} : { main: 'node_modules/brought/dist/electron/main.js' }),
     engines: {
       node: '>=22.19.0',
     },
-    scripts: {
-      prepare: 'brought sync-skills',
-      dev: 'brought dev',
-      'dev:desktop': 'brought dev --desktop',
-      preview: 'brought preview',
-      clean: 'brought clean',
-      build: 'brought build',
-      'build:desktop': 'brought build --desktop',
-      'build:desktop:unpack': 'brought build --desktop --unpack',
-      'sync-skills': 'brought sync-skills',
-      doctor: 'brought doctor',
-      typecheck: 'tsc --noEmit',
-      lint: 'oxlint --type-aware',
-      'lint:ritmo': 'ritmo-devtools lint src/lint.ts',
-      test: 'vitest run',
-      'test:browser': 'vitest run --config vitest.browser.config.ts',
-      'test:smoke': 'brought dev --desktop --smoke 3000',
-      check: 'pnpm run typecheck && pnpm run lint && pnpm run lint:ritmo && pnpm run test',
-    },
+    scripts,
     dependencies,
-    devDependencies: {
-      '@typeonce/oxlint-plugin-ritmo': v.ritmo,
-      '@typeonce/ritmo-devtools': v.ritmo,
-      '@typeonce/ritmo-tools': v.ritmoTools,
-      '@types/node': v.typesNode,
-      '@types/web': v.typesWeb,
-      '@vitest/browser-playwright': v.vitestBrowserPlaywright,
-      electron: v.electron,
-      'electron-builder': v.electronBuilder,
-      oxlint: v.oxlint,
-      'oxlint-tsgolint': v.oxlintTsgolint,
-      playwright: v.playwright,
-      typescript: v.typescript,
-      vite: v.vite,
-      vitest: v.vitest,
-    },
+    ...(features.steam
+      ? {
+          optionalDependencies: {
+            'steamworks.js': v.steamworks,
+          },
+        }
+      : {}),
+    devDependencies,
   };
 }
 
@@ -219,7 +274,7 @@ function buildTsConfig(): Record<string, unknown> {
 function buildBroughtConfig(
   slug: string,
   title: string,
-  liveops: boolean,
+  features: CreateGameResult['features'],
 ): Record<string, unknown> {
   return {
     $schema: './node_modules/brought/brought.config.schema.json',
@@ -236,48 +291,60 @@ function buildBroughtConfig(
       backgroundColor: '#0b1020',
       powerPreference: 'high-performance',
     },
-    desktop: {
-      title,
-      appId: `com.brought.${slug}`,
-      windowMode: 'borderless',
-      width: 1280,
-      height: 720,
-      minWidth: 640,
-      minHeight: 360,
-      resizable: true,
-      backgroundColor: '#0b1020',
-      toggleFullscreenKey: 'F11',
-      crossOriginIsolated: false,
-      webgpuRequiredOnDesktop: false,
-      webgpuUnsafe: false,
-      scheme: 'brought',
-      distWebDir: 'dist-web',
-      backgroundThrottling: true,
-      allowedPermissions: ['fullscreen', 'pointerLock'],
-      persistWindowState: true,
-      singleInstance: true,
-    },
+    ...(features.webOnly
+      ? {}
+      : {
+          desktop: {
+            title,
+            appId: `com.brought.${slug}`,
+            windowMode: 'borderless',
+            width: 1280,
+            height: 720,
+            minWidth: 640,
+            minHeight: 360,
+            resizable: true,
+            backgroundColor: '#0b1020',
+            toggleFullscreenKey: 'F11',
+            crossOriginIsolated: false,
+            webgpuRequiredOnDesktop: false,
+            webgpuUnsafe: false,
+            scheme: 'brought',
+            distWebDir: 'dist-web',
+            backgroundThrottling: true,
+            allowedPermissions: ['fullscreen', 'pointerLock'],
+            persistWindowState: true,
+            singleInstance: true,
+          },
+          steam: {
+            enabled: features.steam,
+            ...(features.steam ? { appId: 480 } : {}),
+            restartAppIfNecessary: false,
+            cloudSaves: features.steam && features.save,
+            steamIdScopedStorage: true,
+            overlaySafe: true,
+          },
+        }),
     web: {
       base: './',
       outDir: 'dist-web',
     },
-    logging: {
-      level: 'info',
-      maxEntries: 2000,
-      maxFileLines: 10000,
-      crashLogMaxLines: 2000,
-      redact: true,
-    },
-    save: {
-      namespace: slug,
-      defaultCompression: 'gzip',
-      backupOnWrite: true,
-    },
-    ...(liveops
+    ...(features.logging
       ? {
-          liveops: {
-            enabled: true,
-            storageKey: 'liveops-profile',
+          logging: {
+            level: 'info',
+            maxEntries: 2000,
+            maxFileLines: 10000,
+            crashLogMaxLines: 2000,
+            redact: true,
+          },
+        }
+      : {}),
+    ...(features.save
+      ? {
+          save: {
+            namespace: slug,
+            defaultCompression: 'gzip',
+            backupOnWrite: true,
           },
         }
       : {}),
@@ -295,6 +362,8 @@ files:
   - dist-web/**/*
   - brought.config.json
   - package.json
+  - "!steam_appid.txt"
+  - "!dist-web/steam_appid.txt"
   - "!src/**/*"
   - "!tests/**/*"
   - "!.agents/**/*"
@@ -337,6 +406,7 @@ function buildSimSchema(template: BroughtTemplate): string {
     'Controls',
     'createBroughtClock',
     'Descriptor',
+    'Gamepad',
     'InputCapture',
     'Keyboard',
     'Schema',
@@ -401,8 +471,7 @@ function buildSimSchema(template: BroughtTemplate): string {
     componentKeys.push('Renderable3D', 'Orbit3D');
   }
 
-  const bindSpread =
-    bindArgs.length > 0 ? `${bindArgs.join(', ')}, ` : '';
+  const bindSpread = bindArgs.length > 0 ? `${bindArgs.join(', ')}, ` : '';
 
   return `import {
   ${coreImports.sort().join(',\n  ')},
@@ -425,8 +494,20 @@ export const keyBindings = {
   pulse: [' '],
 } as const;
 
+export const padBindings = {
+  move: Gamepad.vector({
+    stick: 'left',
+    up: ['dpadUp'],
+    down: ['dpadDown'],
+    left: ['dpadLeft'],
+    right: ['dpadRight'],
+  }),
+  pulse: ['south'],
+} as const;
+
 export function makeControls(devices: {
   readonly keyboard: Keyboard.Actions<typeof keyBindings>;
+  readonly gamepad: Gamepad.Actions<typeof padBindings>;
 }) {
   return Actions.merge(devices);
 }
@@ -434,6 +515,7 @@ export function makeControls(devices: {
 export function createIdleControlsSnapshot() {
   return Actions.idle({
     keyboard: Keyboard.idle(keyBindings),
+    gamepad: Gamepad.idle(padBindings),
   });
 }
 
@@ -918,33 +1000,41 @@ export type GameSimulation = ReturnType<typeof createSimulation>;
 `;
 }
 
-function buildOptionalSimPhysics(template: BroughtTemplate): string {
-  const is3D = template === '3d';
-  if (is3D) {
-    return `import { initPhysics3D } from 'brought/physics3d';
+function buildOptionalSimPhysics(physics: Exclude<BroughtPhysicsOption, false>): string {
+  const has2D = physics === '2d' || physics === 'both';
+  const has3D = physics === '3d' || physics === 'both';
+  const parts: string[] = [];
 
-export async function createStarterPhysicsWorld3D(targetFps: number = 60) {
-  const RAPIER = await initPhysics3D();
-  const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
-  world.timestep = 1 / targetFps;
-  const body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(0, 4, 0));
-  world.createCollider(RAPIER.ColliderDesc.cuboid(0.5, 0.5, 0.5), body);
-  return { RAPIER, world, body };
-}
-`;
+  if (has2D) {
+    parts.push(`import { initPhysics2D } from 'brought/physics2d';`);
+  }
+  if (has3D) {
+    parts.push(`import { initPhysics3D } from 'brought/physics3d';`);
   }
 
-  return `import { initPhysics2D } from 'brought/physics2d';
-
-export async function createStarterPhysicsWorld2D(targetFps: number = 60) {
+  const bodies: string[] = [];
+  if (has2D) {
+    bodies.push(`export async function createStarterPhysicsWorld2D(targetFps: number = 60) {
   const RAPIER = await initPhysics2D();
   const world = new RAPIER.World({ x: 0, y: 9.81 });
   world.timestep = 1 / targetFps;
   const body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(0, -4));
   world.createCollider(RAPIER.ColliderDesc.cuboid(0.5, 0.5), body);
   return { RAPIER, world, body };
-}
-`;
+}`);
+  }
+  if (has3D) {
+    bodies.push(`export async function createStarterPhysicsWorld3D(targetFps: number = 60) {
+  const RAPIER = await initPhysics3D();
+  const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+  world.timestep = 1 / targetFps;
+  const body = world.createRigidBody(RAPIER.RigidBodyDesc.dynamic().setTranslation(0, 4, 0));
+  world.createCollider(RAPIER.ColliderDesc.cuboid(0.5, 0.5, 0.5), body);
+  return { RAPIER, world, body };
+}`);
+  }
+
+  return `${parts.join('\n')}\n\n${bodies.join('\n\n')}\n`;
 }
 
 function buildOptionalSimNetcode(): string {
@@ -1034,13 +1124,13 @@ function buildViewRender(template: BroughtTemplate): string {
   const has2D = template === '2d' || template === 'mixed';
   const has3D = template === '3d' || template === 'mixed';
 
-  const renderImports: string[] = ['RenderSync', 'type NodeRegistry'];
+  const render2DImports: string[] = ['RenderSync', 'type NodeRegistry'];
   if (has2D) {
-    renderImports.push('PIXI');
+    render2DImports.push('PIXI');
   }
-  if (has3D) {
-    renderImports.push('PIXI3D', 'applyTransform3D', 'blendTransform3D');
-  }
+  const render3DImports: string[] = has3D
+    ? ['applyTransform3D', 'blendTransform3D', 'PIXI3D']
+    : [];
 
   const simImports: string[] = ['Audio', 'SfxEvent', 'type BoundGame'];
   if (has2D) {
@@ -1155,10 +1245,15 @@ function buildViewRender(template: BroughtTemplate): string {
   );`);
   scheduleSystems.push('PlayAudioEvents');
 
+  const render3DImportBlock =
+    render3DImports.length > 0
+      ? `\nimport {\n  ${render3DImports.sort().join(',\n  ')},\n} from 'brought/render3d';`
+      : '';
+
   return `import { Descriptor } from 'brought/core';
 import {
-  ${renderImports.sort().join(',\n  ')},
-} from 'brought/render';
+  ${render2DImports.sort().join(',\n  ')},
+} from 'brought/render';${render3DImportBlock}
 import {
   ${simImports.sort().join(',\n  ')},
 } from '../sim/schema.ts';
@@ -1218,13 +1313,17 @@ function buildViewIndex(template: BroughtTemplate, title: string): string {
   const has2D = template === '2d' || template === 'mixed';
   const has3D = template === '3d' || template === 'mixed';
 
-  const renderImports: string[] = ['createBroughtRenderer', 'PIXI'];
+  const render2DImports: string[] = ['PIXI'];
+  if (!has3D) {
+    render2DImports.push('createBroughtRenderer');
+  }
   if (has2D) {
-    renderImports.push('PixiNodeRegistry');
+    render2DImports.push('PixiNodeRegistry');
   }
-  if (has3D) {
-    renderImports.push('PIXI3D', 'Pixi3DNodeRegistry');
-  }
+
+  const render3DImports: string[] = has3D
+    ? ['createBroughtRenderer3D', 'PIXI3D', 'Pixi3DNodeRegistry']
+    : [];
 
   const registrySetup: string[] = [];
   const exposedFields: string[] = ['renderClock'];
@@ -1243,27 +1342,20 @@ function buildViewIndex(template: BroughtTemplate, title: string): string {
     clearCalls.push(`      nodes3D.clear();`);
   }
 
-  return `import type { BroughtGameConfig } from 'brought/core';
-import {
-  ${renderImports.sort().join(',\n  ')},
-} from 'brought/render';
+  const render3DImportBlock =
+    render3DImports.length > 0
+      ? `\nimport {\n  ${render3DImports.sort().join(',\n  ')},\n} from 'brought/render3d';`
+      : '';
 
-export { createRenderSchedule, RenderClock${has2D ? ', Nodes2D' : ''}${has3D ? ', Nodes3D' : ''} } from './render.ts';
-
-export async function createGameView(
-  container: HTMLElement,
-  config: BroughtGameConfig,
-) {
-  const renderer = await createBroughtRenderer({
+  const rendererInitBlock = has3D
+    ? `  const renderer = await createBroughtRenderer3D({
     ...config.renderer,
     mount: container,
     resizeTo: container,
-    enable3D: ${has3D ? 'true' : 'false'},
+    enable3D: true,
   });
 
-  ${
-    has3D
-      ? `if (renderer.view3d && renderer.world3d) {
+  if (renderer.view3d && renderer.world3d) {
     renderer.view3d.camera.position.set(0, 3.2, 6.5);
     renderer.view3d.camera.lookAt({ x: 0, y: 0.5, z: 0 });
 
@@ -1275,8 +1367,24 @@ export async function createGameView(
     const ambient = new PIXI3D.AmbientLight({ color: 0x6b8cff, intensity: 0.7 });
     renderer.world3d.addChild(ambient);
   }`
-      : ''
-  }
+    : `  const renderer = await createBroughtRenderer({
+    ...config.renderer,
+    mount: container,
+    resizeTo: container,
+  });`;
+
+  return `import type { BroughtGameConfig } from 'brought/core';
+import {
+  ${render2DImports.sort().join(',\n  ')},
+} from 'brought/render';${render3DImportBlock}
+
+export { createRenderSchedule, RenderClock${has2D ? ', Nodes2D' : ''}${has3D ? ', Nodes3D' : ''} } from './render.ts';
+
+export async function createGameView(
+  container: HTMLElement,
+  config: BroughtGameConfig,
+) {
+${rendererInitBlock}
 
   const renderClock = { alpha: 0 };
 ${registrySetup.join('\n')}
@@ -1324,11 +1432,12 @@ function buildLintEntry(): string {
   createNoopAudioService,
   Debug,
   defineGameConfig,
+  Gamepad,
   HostClock,
   Keyboard,
   type BroughtGameConfig,
 } from 'brought/core';
-import { createSimulation, keyBindings, makeControls } from './sim/index.ts';
+import { createSimulation, keyBindings, makeControls, padBindings } from './sim/index.ts';
 
 export const lintTarget = async () => {
   const configMod = (await import('../brought.config.json', {
@@ -1340,6 +1449,7 @@ export const lintTarget = async () => {
     targetFps: config.targetFps,
     controls: makeControls({
       keyboard: Keyboard.scripted(keyBindings, []),
+      gamepad: Gamepad.scripted(padBindings, []),
     }),
     audio: createNoopAudioService(),
     debug: Debug.enable({ hostClock: HostClock.test() }),
@@ -1357,150 +1467,62 @@ export const lintTarget = async () => {
 `;
 }
 
-function buildOptionalMetaLiveOps(): string {
-  return `import { z } from 'brought/core';
-import {
-  createLiveOpsHub,
-  type LiveOpsClock,
-  type LiveOpsHub,
-  type LiveOpsLoggerLike,
-  type LiveOpsPersistenceInput,
-} from 'brought/liveops';
-
-export const gameRemoteConfigSchema = z.object({
-  xpMultiplier: z.number().min(0.5).max(10),
-  dailyBonusCoins: z.int().min(0),
-});
-
-export type GameRemoteConfig = z.infer<typeof gameRemoteConfigSchema>;
-
-export interface CreateGameLiveOpsOptions {
-  readonly persistence?: LiveOpsPersistenceInput;
-  readonly persistenceSlotId?: string;
-  readonly logger?: LiveOpsLoggerLike;
-  readonly clock?: LiveOpsClock;
-}
-
-/**
- * Traditional OOP LiveOps & Meta layer sitting ABOVE deterministic \`src/sim/\`.
- *
- * Cross the simulation boundary ONLY via \`hub.simBridge.prepareRun()\` (frozen plain
- * \`RunLaunchContext\` in) and \`hub.simBridge.commitRunOutcome()\` (pure \`RunOutcome\`
- * read via a Ritmo \`Game.Inspector\` out).
- */
-export function createGameLiveOps(
-  options: CreateGameLiveOpsOptions = {},
-): LiveOpsHub<GameRemoteConfig> {
-  return createLiveOpsHub<GameRemoteConfig>({
-    clock: options.clock,
-    logger: options.logger,
-    persistence: options.persistence,
-    persistenceSlotId: options.persistenceSlotId ?? 'liveops-profile',
-    profile: {
-      displayName: 'Player',
-    },
-    economy: {
-      currencies: [{ id: 'coins', name: 'Coins', initialBalance: 0 }],
-    },
-    inventory: {
-      catalog: [
-        {
-          id: 'starter-charm',
-          name: 'Starter Charm',
-          category: 'trinket',
-          stackable: false,
-          maxStack: 1,
-          equipSlot: 'trinket',
-        },
-      ],
-    },
-    remoteConfig: {
-      schema: gameRemoteConfigSchema,
-      defaults: {
-        xpMultiplier: 1,
-        dailyBonusCoins: 50,
-      },
-    },
-  });
-}
-`;
-}
-
-function buildOptionalLiveOpsTest(): string {
-  return `import { FakeLiveOpsClock } from 'brought/liveops';
-import { createMemoryBackupStore, createUnifiedSaveSystem } from 'brought/save';
-import { describe, expect, it } from 'vitest';
-import { createGameLiveOps } from '../src/meta/liveops.ts';
-
-describe('LiveOps meta layer (src/meta/liveops.ts)', () => {
-  it('prepares a frozen RunLaunchContext, commits RunOutcome idempotently, and persists via brought/save', async () => {
-    const clock = new FakeLiveOpsClock('2027-01-01T00:00:00.000Z');
-    const saveSystem = createUnifiedSaveSystem({
-      store: createMemoryBackupStore(),
-    });
-    const hub = createGameLiveOps({ clock, persistence: saveSystem });
-
-    const launch = hub.simBridge.prepareRun({ runId: 'run-001', seed: 42 });
-    expect(Object.isFrozen(launch)).toBe(true);
-    expect(launch.configValues.xpMultiplier).toBe(1);
-
-    const receipt = await hub.simBridge.commitRunOutcome({
-      runId: launch.runId,
-      completed: true,
-      durationTicks: 180,
-      score: 1200,
-      xpEarned: 50,
-      currencyDeltas: { coins: 75 },
-      itemGrants: [{ itemId: 'starter-charm', quantity: 1 }],
-    });
-    expect(receipt.alreadyCommitted).toBe(false);
-    expect(hub.economy.getBalance('coins')).toBe(75);
-    expect(hub.inventory.getCount('starter-charm')).toBe(1);
-
-    // Duplicate commit with the same runId is idempotent.
-    const duplicate = await hub.simBridge.commitRunOutcome({
-      runId: launch.runId,
-      completed: true,
-      durationTicks: 180,
-      score: 1200,
-      xpEarned: 50,
-      currencyDeltas: { coins: 75 },
-    });
-    expect(duplicate.alreadyCommitted).toBe(true);
-    expect(hub.economy.getBalance('coins')).toBe(75);
-
-    // Reloading into a fresh hub restores persisted LiveOps state cleanly.
-    const reloaded = createGameLiveOps({ clock, persistence: saveSystem });
-    const loaded = await reloaded.load();
-    expect(loaded.loaded).toBe(true);
-    expect(reloaded.economy.getBalance('coins')).toBe(75);
-
-    hub.dispose();
-    reloaded.dispose();
-  });
-});
-`;
-}
-
 function buildMainEntry(
   template: BroughtTemplate,
-  hasAudioModule: boolean,
-  hasLiveOps: boolean,
+  features: CreateGameResult['features'],
 ): string {
   const has2D = template === '2d' || template === 'mixed';
   const has3D = template === '3d' || template === 'mixed';
 
-  const audioImport = hasAudioModule
+  const coreValueImports = [
+    'BrowserHostClock',
+    'BrowserTickSource',
+    'Debug',
+    'defineGameConfig',
+    'FixedLoop',
+    'Gamepad',
+    'Inspector',
+    'Keyboard',
+    'Result',
+    ...(features.logging ? ['Snapshot'] : []),
+  ];
+
+  const audioImport = features.audio
     ? `import { createGameAudio } from './view/audio.ts';`
     : `import { createBroughtAudioService } from 'brought/audio';`;
 
-  const audioInit = hasAudioModule
+  const optionalImports: string[] = [];
+  if (features.logging) {
+    optionalImports.push(`import {
+  createBroughtLogger,
+  createConsoleSink,
+  createDesktopIpcSink,
+  exportDiagnosticBundle,
+  formatDiagnosticSummaryText,
+  installGlobalErrorCapture,
+  saveDiagnosticBundleToDesktop,
+} from 'brought/logging';`);
+  }
+  if (features.save) {
+    optionalImports.push(
+      `import { createAutoSaveStore, createUnifiedSaveSystem } from 'brought/save';`,
+    );
+  }
+  if (features.steam) {
+    const steamSymbols = ['createSteamService'];
+    if (features.save) {
+      steamSymbols.push('createSteamCloudSaveStore', 'scopeStorageNamespaceForSteam');
+    }
+    optionalImports.push(
+      `import { ${steamSymbols.sort().join(', ')} } from 'brought/steam';`,
+    );
+  }
+
+  const audioInit = features.audio
     ? `  const audioBundle = createGameAudio();\n  const audio = audioBundle.service;`
     : `  const audio = createBroughtAudioService();`;
 
-  const audioDispose = hasAudioModule
-    ? `    audioBundle.dispose();`
-    : `    audio.dispose();`;
+  const audioDispose = features.audio ? `    audioBundle.dispose();` : `    audio.dispose();`;
 
   const viewImports = ['createGameView', 'createRenderSchedule', 'RenderClock'];
   const viewServices = [`Game.Runtime.service(RenderClock, view.renderClock)`];
@@ -1513,54 +1535,9 @@ function buildMainEntry(
     viewServices.push(`Game.Runtime.service(Nodes3D, view.nodes3D)`);
   }
 
-  return `import {
-  BrowserHostClock,
-  BrowserTickSource,
-  Debug,
-  defineGameConfig,
-  FixedLoop,
-  Inspector,
-  Keyboard,
-  Snapshot,
-  type BroughtGameConfig,
-} from 'brought/core';
-${audioImport}
-import {
-  createBroughtLogger,
-  createConsoleSink,
-  createDesktopIpcSink,
-  exportDiagnosticBundle,
-  formatDiagnosticSummaryText,
-  installGlobalErrorCapture,
-  saveDiagnosticBundleToDesktop,
-} from 'brought/logging';
-import { createAutoSaveStore, createUnifiedSaveSystem } from 'brought/save';
-${hasLiveOps ? `import { createGameLiveOps } from './meta/liveops.ts';\n` : ''}import gameConfigJson from '../brought.config.json';
-import {
-  Audio,
-  bindGame,
-  ControlsInput,
-  createGameClock,
-  createGameSystems,
-  createInitialResources,
-  createSaveMigrations,
-  keyBindings,
-  makeControls,
-} from './sim/index.ts';
-import { ${viewImports.sort().join(', ')} } from './view/index.ts';
-
-let activeCleanup: (() => void) | null = null;
-
-async function bootstrap(): Promise<void> {
-  const container = document.getElementById('app');
-  if (!container) {
-    throw new Error('Missing #app root element');
-  }
-
-  const config = defineGameConfig(gameConfigJson as unknown as BroughtGameConfig);
-
-  // 1. Unified structured logger + global error capture + 3-lane crash-safe save system.
-  const logger = createBroughtLogger({
+  const optionalSetupBlocks: string[] = [];
+  if (features.logging) {
+    optionalSetupBlocks.push(`  const logger = createBroughtLogger({
     level: import.meta.env.DEV ? 'debug' : (config.logging?.level ?? 'info'),
     category: config.id,
     maxEntries: config.logging?.maxEntries ?? 2000,
@@ -1570,71 +1547,55 @@ async function bootstrap(): Promise<void> {
       createDesktopIpcSink(),
     ],
   });
-  const uninstallGlobalErrors = installGlobalErrorCapture(logger);
+  const uninstallGlobalErrors = installGlobalErrorCapture(logger);`);
+  }
 
-  const saveStore = createAutoSaveStore({
+  if (features.steam) {
+    optionalSetupBlocks.push(`  const steam = createSteamService();
+  const steamUser = await steam.getUserInfo();
+  if (steamUser) {
+    void steam.setRichPresence('status', 'Playing');
+  }`);
+  }
+
+  if (features.save) {
+    if (features.steam) {
+      optionalSetupBlocks.push(`  const localSaveStore = createAutoSaveStore({
+    namespace: scopeStorageNamespaceForSteam(
+      config.save?.namespace ?? config.id,
+      steamUser?.steamId,
+    ),
+  });
+  const saveStore = createSteamCloudSaveStore({ fallback: localSaveStore });
+  const saveSystem = createUnifiedSaveSystem({
+    store: saveStore,${features.logging ? "\n    logger: logger.child('save')," : ''}
+    defaultCompression: config.save?.defaultCompression ?? 'gzip',
+    createBackupByDefault: config.save?.backupOnWrite ?? true,
+  });`);
+    } else {
+      optionalSetupBlocks.push(`  const saveStore = createAutoSaveStore({
     namespace: config.save?.namespace ?? config.id,
   });
   const saveSystem = createUnifiedSaveSystem({
-    store: saveStore,
-    logger: logger.child('save'),
+    store: saveStore,${features.logging ? "\n    logger: logger.child('save')," : ''}
     defaultCompression: config.save?.defaultCompression ?? 'gzip',
     createBackupByDefault: config.save?.backupOnWrite ?? true,
-  });
-${
-  hasLiveOps
+  });`);
+    }
+  }
+
+  const onRuntimeFail = (msg: string): string =>
+    features.logging
+      ? `    logger.fatal(${JSON.stringify(msg)});\n    throw new Error(${JSON.stringify(msg)});`
+      : `    throw new Error(${JSON.stringify(msg)});`;
+
+  const bootDiagnosticsBlock = features.logging
     ? `
-  const liveops = createGameLiveOps({
-    persistence: saveSystem,
-    persistenceSlotId: config.liveops?.storageKey,
-    logger: logger.child('liveops'),
-  });
-  await liveops.load();
-`
-    : ''
-}
-  const clock = createGameClock(config.targetFps);
-  const Game = bindGame(clock);
-  const { setup, update, InspectViewState } = createGameSystems(Game, clock);
-  const renderSchedule = createRenderSchedule(Game);
-
-  const view = await createGameView(container, config);
-${audioInit}
-  const controls = makeControls({
-    keyboard: Keyboard.actions(window, keyBindings),
-  });
-
-  const made = Game.Runtime.make({
-    services: Game.Runtime.services(
-      Game.Runtime.service(ControlsInput, controls),
-      Game.Runtime.service(Audio, audio),
-      ${viewServices.join(',\n      ')},
-    ),
-    resources: createInitialResources(clock),
-    saves: createSaveMigrations(),
-    debug: import.meta.env.DEV
-      ? Debug.enable({ hostClock: BrowserHostClock.make(window) })
-      : undefined,
-  });
-  if (!made.ok) {
-    logger.fatal('Failed to create Brought ECS runtime');
-    throw new Error('Failed to create Brought ECS runtime');
-  }
-  const runtime = made.value;
-
-  const initialized = runtime.tick(setup);
-  if (!initialized.ok) {
-    logger.fatal('Failed to run setup schedule');
-    throw new Error('Failed to run setup schedule');
-  }
-
   logger.info('Game booted', {
     backend: view.backend,
-    targetFps: config.targetFps,
-    saveBackend: saveStore.backend,
+    targetFps: config.targetFps,${features.save ? '\n    saveBackend: saveStore.backend,' : ''}${features.steam ? '\n    steamAvailable: steamUser !== null,\n    isSteamDeck: steamUser?.isSteamDeck ?? false,' : ''}
   });
 
-  // Wire into in-game "Report Bug / Copy Diagnostics" UI for troubleshooting player feedback.
   const exportPlayerFeedbackBundle = async (userNote?: string) => {
     const state = Inspector.run(runtime, InspectViewState);
     const checksum = Snapshot.checksum(runtime);
@@ -1651,9 +1612,7 @@ ${audioInit}
         tickStep: state.ticks,
         hz: config.targetFps,
         worldChecksum: checksum.ok ? checksum.value : undefined,
-      },
-      saves: await saveSystem.getDiagnosticSummary(),
-      ${hasLiveOps ? 'liveops: liveops.getDiagnosticSummary(),' : ''}
+      },${features.save ? '\n      saves: await saveSystem.getDiagnosticSummary(),' : ''}
       userNote,
     });
     const summaryText = formatDiagnosticSummaryText(bundle);
@@ -1667,56 +1626,129 @@ ${audioInit}
     globalThis as {
       __broughtExportDiagnostics?: typeof exportPlayerFeedbackBundle;
     }
-  ).__broughtExportDiagnostics = exportPlayerFeedbackBundle;
+  ).__broughtExportDiagnostics = exportPlayerFeedbackBundle;`
+    : '';
 
+  const logErrorExpr = (msg: string, expr: string): string =>
+    features.logging
+      ? `logger.error(${JSON.stringify(msg)}, { error: String(${expr}) });`
+      : `console.error(${JSON.stringify(msg)}, ${expr});`;
+
+  const flushOnHide = features.logging ? '\n    void logger.flush();' : '';
+  const cleanupTail: string[] = [];
+  if (features.save) {
+    cleanupTail.push('    void saveSystem.dispose();');
+  }
+  if (features.logging) {
+    cleanupTail.push('    uninstallGlobalErrors();', '    void logger.dispose();');
+  }
+
+  return `import { ${coreValueImports.sort().join(', ')}, type BroughtGameConfig } from 'brought/core';
+${audioImport}${optionalImports.length > 0 ? `\n${optionalImports.join('\n')}` : ''}
+import gameConfigJson from '../brought.config.json';
+import {
+  Audio, bindGame, ControlsInput, createGameClock, createGameSystems,
+  createInitialResources, createSaveMigrations, keyBindings, makeControls, padBindings,
+} from './sim/index.ts';
+import { ${viewImports.sort().join(', ')} } from './view/index.ts';
+
+let activeCleanup: (() => void) | null = null;
+
+async function bootstrap(): Promise<void> {
+  const container = document.getElementById('app');
+  if (!container) throw new Error('Missing #app root element');
+
+  const config = defineGameConfig(gameConfigJson as unknown as BroughtGameConfig);
+${optionalSetupBlocks.length > 0 ? `\n${optionalSetupBlocks.join('\n\n')}\n` : ''}
+  const clock = createGameClock(config.targetFps);
+  const Game = bindGame(clock);
+  const { setup, update, InspectViewState } = createGameSystems(Game, clock);
+  const renderSchedule = createRenderSchedule(Game);
+
+  const view = await createGameView(container, config);
+${audioInit}
+  const controls = makeControls({
+    keyboard: Keyboard.actions(window, keyBindings),
+    gamepad: Gamepad.actions(window, padBindings),
+  });
+
+  const made = Game.Runtime.make({
+    services: Game.Runtime.services(
+      Game.Runtime.service(ControlsInput, controls),
+      Game.Runtime.service(Audio, audio),
+      ${viewServices.join(',\n      ')},
+    ),
+    resources: createInitialResources(clock),
+    saves: createSaveMigrations(),
+    debug: import.meta.env.DEV ? Debug.enable({ hostClock: BrowserHostClock.make(window) }) : undefined,
+  });
+  if (!made.ok) {
+${onRuntimeFail('Failed to create Brought ECS runtime')}
+  }
+  const runtime = made.value;
+
+  const initialized = runtime.tick(setup);
+  if (!initialized.ok) {
+${onRuntimeFail('Failed to run setup schedule')}
+  }
+${bootDiagnosticsBlock}
   const renderFrame = (alpha: number): void => {
     view.prepareFrame(alpha);
     const rendered = runtime.tick(renderSchedule);
-    if (!rendered.ok) {
-      logger.error('Render schedule failed', { error: String(rendered.error) });
-    }
-    const state = Inspector.run(runtime, InspectViewState);
-    view.present(state.ticks);
+    if (!rendered.ok) ${logErrorExpr('Render schedule failed', 'rendered.error')}
+    view.present(Inspector.run(runtime, InspectViewState).ticks);
   };
-
   renderFrame(0);
 
+  let paused = document.visibilityState === 'hidden';
   const started = FixedLoop.start({
     source: BrowserTickSource.make(window),
     step: clock.step,
     maxFrameSeconds: 0.25,
     maxStepsPerFrame: 5,
-    update: () => runtime.tick(update),
-    render: (frame) => {
-      renderFrame(frame.alpha);
-    },
+    update: () => (paused ? Result.success(undefined) : runtime.tick(update)),
+    render: (frame) => renderFrame(frame.alpha),
     onFailure: (failure) => {
-      logger.error('Simulation tick failed', { error: String(failure) });
+      ${logErrorExpr('Simulation tick failed', 'failure')}
     },
   });
   if (!started.ok) {
-    logger.fatal('Failed to start Brought fixed-step loop');
-    throw new Error('Failed to start Brought fixed-step loop');
+${onRuntimeFail('Failed to start Brought fixed-step loop')}
   }
   const loop = started.value;
 
+  // Pause & reset accumulator cleanly on Steam Alt-Tab/Overlay, Electron hide, or Web tab switch.
+  const pauseLoop = (): void => {
+    paused = true;
+    audio.pauseAll();
+    loop.reset();${flushOnHide}
+  };
+  const onVisibilityChange = (): void => {
+    if (document.visibilityState === 'hidden') {
+      pauseLoop();
+    } else {
+      paused = false;
+      audio.resumeAll();
+      loop.reset();
+    }
+  };
+
   let disposed = false;
   const cleanup = (): void => {
-    if (disposed) {
-      return;
-    }
+    if (disposed) return;
     disposed = true;
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('pagehide', pauseLoop);
     window.removeEventListener('beforeunload', cleanup);
     loop.stop();
     controls.dispose();
 ${audioDispose}
-    view.dispose();
-    ${hasLiveOps ? 'liveops.dispose();\n    ' : ''}void saveSystem.dispose();
-    uninstallGlobalErrors();
-    void logger.dispose();
+    view.dispose();${cleanupTail.length > 0 ? `\n${cleanupTail.join('\n')}` : ''}
   };
 
   activeCleanup = cleanup;
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('pagehide', pauseLoop);
   window.addEventListener('beforeunload', cleanup);
 }
 
@@ -1733,7 +1765,7 @@ void bootstrap();
 
 function buildSimTest(
   template: BroughtTemplate,
-  features: { readonly physics: boolean; readonly netcode: boolean },
+  features: CreateGameResult['features'],
 ): string {
   const has2D = template === '2d' || template === 'mixed';
   const has3D = template === '3d' || template === 'mixed';
@@ -1751,22 +1783,11 @@ function buildSimTest(
   const extraImports: string[] = [];
   const extraTests: string[] = [];
 
-  if (features.physics) {
-    if (template === '3d') {
-      extraImports.push(`import { createStarterPhysicsWorld3D } from '../src/sim/physics.ts';`);
-      extraTests.push(`
-  it('steps headless Rapier 3D-compat physics deterministically', async () => {
-    const { world, body } = await createStarterPhysicsWorld3D(60);
-    const startY = body.translation().y;
-    for (let i = 0; i < 30; i++) {
-      world.step();
-    }
-    expect(body.translation().y).toBeLessThan(startY);
-    world.free();
-  });`);
-    } else {
-      extraImports.push(`import { createStarterPhysicsWorld2D } from '../src/sim/physics.ts';`);
-      extraTests.push(`
+  if (features.physics === '2d' || features.physics === 'both') {
+    extraImports.push(
+      `import { createStarterPhysicsWorld2D${features.physics === 'both' ? ', createStarterPhysicsWorld3D' : ''} } from '../src/sim/physics.ts';`,
+    );
+    extraTests.push(`
   it('steps headless Rapier 2D-compat physics deterministically', async () => {
     const { world, body } = await createStarterPhysicsWorld2D(60);
     const startY = body.translation().y;
@@ -1776,7 +1797,21 @@ function buildSimTest(
     expect(body.translation().y).toBeGreaterThan(startY);
     world.free();
   });`);
+  } else if (features.physics === '3d') {
+    extraImports.push(`import { createStarterPhysicsWorld3D } from '../src/sim/physics.ts';`);
+  }
+
+  if (features.physics === '3d' || features.physics === 'both') {
+    extraTests.push(`
+  it('steps headless Rapier 3D-compat physics deterministically', async () => {
+    const { world, body } = await createStarterPhysicsWorld3D(60);
+    const startY = body.translation().y;
+    for (let i = 0; i < 30; i++) {
+      world.step();
     }
+    expect(body.translation().y).toBeLessThan(startY);
+    world.free();
+  });`);
   }
 
   if (features.netcode) {
@@ -1801,6 +1836,7 @@ function buildSimTest(
   return `import {
   createNoopAudioService,
   Debug,
+  Gamepad,
   HostClock,
   Inspector,
   Keyboard,
@@ -1809,17 +1845,19 @@ import {
   ${testingImports.sort().join(',\n  ')},
 } from 'brought/testing';
 import { describe, expect, it } from 'vitest';
-import { createSimulation, keyBindings, makeControls } from '../src/sim/index.ts';
+import { createSimulation, keyBindings, makeControls, padBindings } from '../src/sim/index.ts';
 ${extraImports.join('\n')}
 
 function makeHeadlessSim(
-  timeline: Parameters<typeof Keyboard.scripted<typeof keyBindings>>[1] = [],
+  keyTimeline: Parameters<typeof Keyboard.scripted<typeof keyBindings>>[1] = [],
+  padTimeline: Parameters<typeof Gamepad.scripted<typeof padBindings>>[1] = [],
   targetFps: number = 60,
 ) {
   const sim = createSimulation({
     targetFps,
     controls: makeControls({
-      keyboard: Keyboard.scripted(keyBindings, timeline),
+      keyboard: Keyboard.scripted(keyBindings, keyTimeline),
+      gamepad: Gamepad.scripted(padBindings, padTimeline),
     }),
     audio: createNoopAudioService(),
     debug: Debug.enable({ hostClock: HostClock.test() }),
@@ -1830,7 +1868,7 @@ function makeHeadlessSim(
 }
 
 describe('simulation determinism and snapshot round-trip', () => {
-  it('produces identical checksums across independent headless runs with scripted controls', () => {
+  it('produces identical checksums across independent headless runs with scripted keyboard and gamepad controls', () => {
     const timeline = [
       { frame: 5, press: ['move.right', 'pulse'] as const },
       { frame: 20, release: ['move.right', 'pulse'] as const },
@@ -1855,6 +1893,14 @@ describe('simulation determinism and snapshot round-trip', () => {
     expect(view.offset.x).toBeGreaterThan(0);
     ${has2D ? 'expect(view.actors2D.length).toBe(1);' : ''}
     ${has3D ? 'expect(view.actors3D.length).toBe(1);' : ''}
+
+    // Verify Gamepad left stick + south button drives the same simulation deterministically.
+    const padSim = makeHeadlessSim([], [
+      { frame: 5, left: { x: 1, y: 0 }, press: ['south'] },
+      { frame: 20, left: { x: 0, y: 0 }, release: ['south'] },
+    ]);
+    expect(stepFixedTicks(padSim.runtime, padSim.update, 40).ok).toBe(true);
+    expect(Inspector.run(padSim.runtime, padSim.InspectViewState).offset.x).toBeGreaterThan(0);
   });
 
   it('saves and restores cleanly through JSON and verifies determinism report shape', () => {
@@ -1901,11 +1947,42 @@ export default defineConfig({
 
 function buildBrowserWebGpuTest(template: BroughtTemplate): string {
   const has3D = template === '3d' || template === 'mixed';
+  if (has3D) {
+    return `import { createBroughtRenderer3D } from 'brought/render3d';
+import { describe, expect, it } from 'vitest';
+
+describe('WebGPU-first 3D browser renderer smoke test', () => {
+  it('initializes a hardware-accelerated 3D renderer backend and mounts a canvas', async () => {
+    const container = document.createElement('div');
+    container.style.width = '800px';
+    container.style.height = '600px';
+    document.body.appendChild(container);
+
+    const renderer = await createBroughtRenderer3D({
+      mount: container,
+      resizeTo: container,
+      enable3D: true,
+    });
+
+    try {
+      expect(['webgpu', 'webgl']).toContain(renderer.backend);
+      expect(renderer.app.renderer.name).toBe(renderer.backend);
+      expect(container.querySelectorAll('canvas').length).toBeGreaterThan(0);
+      renderer.renderFrame();
+    } finally {
+      renderer.dispose();
+      container.remove();
+    }
+  });
+});
+`;
+  }
+
   return `import { createBroughtRenderer } from 'brought/render';
 import { describe, expect, it } from 'vitest';
 
-describe('WebGPU-first browser renderer smoke test', () => {
-  it('initializes a hardware-accelerated renderer backend and mounts a canvas', async () => {
+describe('WebGPU-first 2D browser renderer smoke test', () => {
+  it('initializes a hardware-accelerated 2D renderer backend and mounts a canvas', async () => {
     const container = document.createElement('div');
     container.style.width = '800px';
     container.style.height = '600px';
@@ -1914,7 +1991,6 @@ describe('WebGPU-first browser renderer smoke test', () => {
     const renderer = await createBroughtRenderer({
       mount: container,
       resizeTo: container,
-      enable3D: ${has3D ? 'true' : 'false'},
     });
 
     try {
@@ -1962,12 +2038,34 @@ function buildIndexHtml(title: string): string {
 function buildReadme(
   title: string,
   template: BroughtTemplate,
-  hasLiveOps: boolean,
+  features: CreateGameResult['features'],
 ): string {
   const defaultTarballUrl = getBroughtReleaseTarballUrl(BROUGHT_PACKAGE_VERSION);
+  const has3D = template === '3d' || template === 'mixed';
+  const stackLabel = has3D
+    ? `\`@typeonce/ritmo\` + \`pixi.js\` v8 + opt-in \`@pixi/3d\` (\`brought/render3d\`) + Vite 8${features.webOnly ? '' : ' + Electron 45'}`
+    : `\`@typeonce/ritmo\` + \`pixi.js\` v8 (\`brought/render\`, zero \`@pixi/3d\`) + Vite 8${features.webOnly ? '' : ' + Electron 45'}`;
+
+  const optInLines: string[] = [];
+  if (features.steam) {
+    optInLines.push(
+      '- **Steam Integration (`brought/steam`)**: Configured in `brought.config.json` (`steam.enabled: true`) with optional `steamworks.js` peer dependency, Steam Deck / Overlay-safe Electron setup, and `pnpm run build:steam` for unpacked SteamPipe depots (gracefully falls back to no-ops on Web/non-Steam launches).',
+    );
+  }
+  if (features.logging) {
+    optInLines.push(
+      '- **Structured Logging & Diagnostics (`brought/logging`, opt-in)**: Wired in `src/main.ts` with `createBroughtLogger`, `installGlobalErrorCapture`, desktop rotating logs, and privacy-redacted `exportDiagnosticBundle`.',
+    );
+  }
+  if (features.save) {
+    optInLines.push(
+      `- **Crash-Safe Saving (\`brought/save\`, opt-in)**: Wired in \`src/main.ts\` with ${features.steam ? '`createSteamCloudSaveStore` + `scopeStorageNamespaceForSteam` + ' : ''}\`createAutoSaveStore\` + \`createUnifiedSaveSystem\` (CRC32/gzip/chunked + \`.bak\` recovery).`,
+    );
+  }
+
   return `# ${title}
 
-Deterministic ${template === 'mixed' ? '2D + 3D' : template.toUpperCase()} ECS game built with **Brought** (\`@typeonce/ritmo\` + \`pixi.js\` v8 + \`@pixi/3d\` WebGPU-first + Vite 8 + Electron 45).
+Deterministic ${template === 'mixed' ? '2D + 3D' : template.toUpperCase()} ECS game built with **Brought** (${stackLabel}).
 
 ## How to Get / Install Brought
 
@@ -1978,13 +2076,11 @@ Deterministic ${template === 'mixed' ? '2D + 3D' : template.toUpperCase()} ECS g
    Check the latest published release tag anytime via \`gh release view --repo bratyxd/brought --json tagName\` or [github.com/bratyxd/brought/releases](https://github.com/bratyxd/brought/releases).
 2. **Local Engine Development Override Only**: Pass \`--engine "file:../../../../engines/brought"\` (or add a temporary \`pnpm.overrides\` entry) **only** when actively modifying the Brought engine itself, then switch back to the pinned GitHub Release tarball URL once tagged.
 
-## Architecture & Core Systems
+## Architecture
 
-- **\`src/sim/\`**: 100% headless deterministic Ritmo ECS simulation (\`createBroughtClock\` driven by \`brought.config.json\` \`targetFps\`, \`createTransform2DFragment\` / \`createTransform3DFragment\`, \`Controls\` / \`InputCapture\`, event-driven \`AudioService\`, \`SimLogEventSchema\`, and optional Rapier \`-compat\` physics — zero PixiJS, DOM, GPU, logging-sink, save-I/O, or LiveOps imports).
-- **\`src/view/\`**: WebGPU-first PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\` presentation using \`RenderSync.system\`, \`RenderSync.interpolate\`, \`PixiNodeRegistry\` / \`Pixi3DNodeRegistry\`, and \`FixedLoop\` \`alpha\` interpolation with Vite HMR teardown.
-- **Unified Logging & Player-Feedback Diagnostics (\`brought/logging\`)**: \`src/main.ts\` wires \`createBroughtLogger\`, \`installGlobalErrorCapture\`, desktop rotating file logs (\`userData/logs/engine.log\`), and privacy-redacted \`exportDiagnosticBundle\` for troubleshooting player bug reports.
-- **Unified 3-Lane Saving (\`brought/save\`)**: \`src/main.ts\` wires \`createAutoSaveStore\` + \`createUnifiedSaveSystem\` (Raw JSON settings, CRC32+gzip envelopes, and BSAV chunked saves with atomic \`.bak\` corruption recovery — never use raw \`localStorage\` for game saves).
-${hasLiveOps ? '- **OOP LiveOps / Meta Layer (`src/meta/liveops.ts`, `brought/liveops`)**: Profile, inventory, safe-integer economy, live events, quests, and remote config sitting above `src/sim/`, crossing the boundary exclusively via `LiveOpsSimBridge` (`prepareRun` / `commitRunOutcome`).\n' : ''}- **\`tests/\` (Headless Regression Tests)**: Because \`src/sim/\` and \`src/view/\` are strictly split, AI agents and developers **can and should write or update headless Vitest tests** under \`tests/\` (using \`brought/testing\`: \`verifyDeterminism\`, \`assertSnapshotRoundTrip\`, \`stepFixedTicks\`, scripted inputs, and \`FakeLiveOpsClock\`) whenever adding/changing mechanics, fixing bugs, or refactoring — catching regressions immediately via \`pnpm run check\`.
+- **\`src/sim/\`**: 100% headless deterministic Ritmo ECS simulation (\`createBroughtClock\` driven by \`brought.config.json\` \`targetFps\`, unified **Keyboard + Gamepad** \`Controls\` / \`InputCapture\`, event-driven \`AudioService\`, and optional Rapier \`-compat\` physics — zero PixiJS, DOM, GPU, Steam, logging-sink, or save-I/O imports).
+- **\`src/view/\`**: WebGPU-first PixiJS v8 presentation (${has3D ? '2D via `brought/render` + opt-in 3D via `brought/render3d`' : 'pure 2D via `brought/render` with zero `@pixi/3d`'}) using \`RenderSync.system\`, \`RenderSync.interpolate\`, \`FixedLoop\` \`alpha\` interpolation, \`visibilitychange\`/\`pagehide\` pause handling, and Vite HMR teardown.
+${optInLines.length > 0 ? `${optInLines.join('\n')}\n` : ''}- **\`tests/\` (Headless Regression Tests)**: Write or update fast Node Vitest tests under \`tests/\` (using \`brought/testing\`: \`verifyDeterminism\`, \`assertSnapshotRoundTrip\`, \`stepFixedTicks\`, and scripted Keyboard + Gamepad inputs) whenever changing mechanics or fixing bugs.
 
 ## Quickstart
 
@@ -1997,18 +2093,15 @@ pnpm run check
 ## Scripts
 
 - \`pnpm run dev\` — Start Vite 8 web dev server (WebGPU-first, WebGL2 fallback)
-- \`pnpm run dev:desktop\` — Launch Electron 45 desktop shell (borderless fullscreen by default, \`F11\` toggles 1280×720 windowed mode)
-- \`pnpm run preview\` — Preview \`dist-web/\` locally (supports \`--coop\` and \`--base /subpath/\`)
+${features.webOnly ? '' : '- `pnpm run dev:desktop` — Launch Electron 45 desktop shell (borderless fullscreen by default, `F11` toggles 1280×720 windowed mode)\n'}- \`pnpm run preview\` — Preview \`dist-web/\` locally (supports \`--coop\` and \`--base /subpath/\`)
 - \`pnpm run clean\` — Remove build and replay artifacts (\`dist-web/\`, \`release/\`, \`.replays/\`; supports \`--dry-run\`)
-- \`pnpm run build\` — Build standalone Web bundle to \`dist-web/\` (add \`--zip\` for itch.io)
-- \`pnpm run build:desktop\` — Build Web bundle + package desktop app with \`electron-builder\`
-- \`pnpm run build:desktop:unpack\` — Build unpacked desktop directory (\`--dir\`) for fast local smoke verification
-- \`pnpm run test:browser\` — Run Vitest + Playwright WebGPU/WebGL browser smoke tests
-- \`pnpm run test:smoke\` — Launch Electron desktop smoke harness (\`BROUGHT_SMOKE_MS=3000\`)
-- \`pnpm run sync-skills\` — Link official Ritmo, PixiJS / \`@pixi/3d\` / \`@pixi/sound\`, and Brought skills into \`.agents/skills/\`
-- \`pnpm run doctor\` — Validate Node, pnpm >= 12, TypeScript, locked Ritmo versions, skill links, \`.oxlintrc.json\`, and Electron readiness
+- \`pnpm run build\` — Build lean static Web bundle to \`dist-web/\`
+- \`pnpm run build:web\` — Build Web bundle + itch.io-ready ZIP in \`release/\`
+${features.webOnly ? '' : '- `pnpm run build:steam` — Build lean Vite web bundle + unpacked SteamPipe-ready Electron depot folder (`--dir`) with `steam_appid.txt` hygiene check\n- `pnpm run build:desktop` — Build Web bundle + package desktop installer with `electron-builder`\n- `pnpm run build:desktop:unpack` — Build unpacked desktop directory (`--dir`) for fast local smoke verification\n- `pnpm run test:smoke` — Launch Electron desktop smoke harness (`BROUGHT_SMOKE_MS=3000`)\n'}- \`pnpm run test:browser\` — Run Vitest + Playwright WebGPU/WebGL browser smoke tests
+- \`pnpm run sync-skills\` — Link official Ritmo, PixiJS, and Brought skills into \`.agents/skills/\`
+- \`pnpm run doctor\` — Validate Node, pnpm >= 12, TypeScript, locked Ritmo versions, skill links, \`.oxlintrc.json\`, and target readiness
 - \`pnpm run check\` — Run \`tsc --noEmit\`, \`oxlint --type-aware\`, \`ritmo-devtools lint src/lint.ts\`, and \`vitest run\`
-- Additional CLI tools: \`pnpm exec brought draco [--check]\` (self-host/verify Draco 1.5.7 decoders in \`public/draco/\`) and \`pnpm exec brought scan | verify | keyboard | layout\` (\`@typeonce/ritmo-devtools\` determinism scan, cross-engine replay verification, keyboard a11y, and responsive layout audits)
+- Additional CLI tools: ${has3D ? '`pnpm exec brought draco [--check]` (self-host/verify Draco 1.5.7 decoders in `public/draco/`) and ' : ''}\`pnpm exec brought scan | verify | keyboard | layout\` (\`@typeonce/ritmo-devtools\` audits)
 
 ## AI Agents
 
@@ -2016,14 +2109,19 @@ Read [\`AGENTS.md\`](./AGENTS.md) before modifying any code.
 `;
 }
 
-function buildAgentsMd(title: string, hasLiveOps: boolean): string {
+function buildAgentsMd(
+  title: string,
+  template: BroughtTemplate,
+  features: CreateGameResult['features'],
+): string {
   const defaultTarballUrl = getBroughtReleaseTarballUrl(BROUGHT_PACKAGE_VERSION);
+  const has3D = template === '3d' || template === 'mixed';
   return `# ${title} — AI Agent Guide
 
-> **MANDATORY RULE FOR ALL AI AGENTS**: Before designing or implementing any game feature, mechanic, rendering effect, save flow, LiveOps feature, or audio change, you MUST read and follow the official linked agent skills in \`.agents/skills/\` (auto-linked via \`pnpm run sync-skills\`):
+> **MANDATORY RULE FOR ALL AI AGENTS**: Before designing or implementing any game feature, mechanic, rendering effect, or audio change, read and follow the official linked agent skills in \`.agents/skills/\` (auto-linked via \`pnpm run sync-skills\`):
 > 1. **Brought Engine**: \`.agents/skills/brought/SKILL.md\` and \`node_modules/brought/AGENTS.md\`
 > 2. **Ritmo ECS**: \`node_modules/@typeonce/ritmo/SETUP.md\` and \`.agents/skills/ritmo/SKILL.md\` (plus sibling \`ritmo-*\` skills)
-> 3. **PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\`**: \`.agents/skills/pixijs/SKILL.md\`, \`.agents/skills/pixijs-3d/SKILL.md\`, and \`.agents/skills/pixijs-sound/SKILL.md\`
+> 3. **PixiJS v8${has3D ? ' / `@pixi/3d`' : ''} / \`@pixi/sound\`**: \`.agents/skills/pixijs/SKILL.md\`${has3D ? ', `.agents/skills/pixijs-3d/SKILL.md`,' : ''} and \`.agents/skills/pixijs-sound/SKILL.md\`
 
 ## How to Get / Install Brought
 
@@ -2036,26 +2134,26 @@ function buildAgentsMd(title: string, hasLiveOps: boolean): string {
 
 ## Non-Negotiable Architecture Rules
 
-1. **Strict 3-Layer Split (\`src/meta/\` -> \`src/sim/\` <- \`src/view/\`)**
+1. **Strict 2-Layer Split (\`src/sim/\` <- \`src/view/\`)**
    - Put ALL deterministic gameplay state, components, resources, events, and fixed-step systems inside \`src/sim/\`.
-   - \`src/sim/\` MUST remain 100% headless (NEVER import \`brought/render\`, \`brought/audio\`, \`brought/electron\`, \`brought/logging\`, \`brought/save\`, \`brought/liveops\`, \`brought/wall\` host drivers, \`pixi.js\`, \`@pixi/3d\`, \`@pixi/sound\`, or DOM/storage globals). For interactive-wall games, import only sim-safe \`brought/wall/sim\` inside \`src/sim/\` and attach live \`brought/wall\` drivers strictly in host/view code (note: \`"brought/wall"\` is intentionally omitted from \`ritmo/keep-simulation-headless\` \`packages\` because oxlint matches entries by subpath prefix and would falsely block \`brought/wall/sim\`).
+   - \`src/sim/\` MUST remain 100% headless (NEVER import \`brought/render\`, \`brought/render3d\`, \`brought/audio\`, \`brought/electron\`, \`brought/steam\`, \`brought/logging\`, \`brought/save\`, \`pixi.js\`, \`@pixi/3d\`, \`@pixi/sound\`, or DOM/storage globals).
    - Use Ritmo \`Clock\` (never \`Date.now\` or float \`dt\` timers), \`Ops\` + unified \`brought/core\` math (\`Vec2\`/\`Vec3\`/\`Quat\`/\`Box2\`/\`Box3\`, never \`Math.sin\`/\`cos\`/\`**\`), \`Random\` (never \`Math.random\`), and Zod 4 schemas.
-   - Put ALL PixiJS v8 / \`@pixi/3d\` / \`@pixi/sound\` code strictly inside \`src/view/\`.
-   - Put OOP meta-progression, inventory, economy, live events, and remote config strictly inside \`src/meta/\` using \`brought/liveops\`, crossing into \`src/sim/\` ONLY via \`LiveOpsSimBridge\` (\`prepareRun\` / \`commitRunOutcome\`).
+   - Put ALL PixiJS v8${has3D ? ' / `@pixi/3d`' : ''} / \`@pixi/sound\` / Steam / host code strictly inside \`src/view/\` and \`src/main.ts\`.
 
-2. **Unified Logging, Saving & Diagnostic Bundles (MANDATORY)**
-   - **Logging (\`brought/logging\`)**: Always use \`createBroughtLogger\` (never raw \`console.log\` spam in hot loops). Log meaningful lifecycle/error milestones with structured data and wire \`exportDiagnosticBundle\` into in-game bug-report/support UI so player feedback includes privacy-redacted logs, renderer/GPU info, save stats, and simulation checksums. Emit sim-side milestones ONLY as \`SimLogEvent\` (\`SimLogEventSchema\` from \`brought/core\`) and drain in host/view via \`drainSimLogEvents\`.
-   - **Saving (\`brought/save\`)**: Always persist settings, profiles, and snapshots via \`createAutoSaveStore\` + \`createUnifiedSaveSystem\` / \`createGameSaveCoordinator\` (3-lane Raw / CRC32+gzip Envelope / BSAV Chunked with atomic \`.bak\` corruption recovery). **NEVER** write game saves directly to raw \`localStorage\`.
-   - **LiveOps (\`brought/liveops\`)**: ${hasLiveOps ? 'Extend `src/meta/liveops.ts` (`LiveOpsHub`) and test time-bounded events/quests deterministically with `FakeLiveOpsClock`.' : 'When adding profile/inventory/economy/events/quests/remote-config features, add `src/meta/liveops.ts` using `brought/liveops` (`LiveOpsHub` + `LiveOpsSimBridge` + `FakeLiveOpsClock`).'}
+2. **Lean 2D Default & Opt-In Subsystems**
+   - **2D vs 3D**: Import pure 2D WebGPU/WebGL2 rendering from \`brought/render\` (\`createBroughtRenderer\` — zero \`@pixi/3d\`). Import 3D rendering only via \`brought/render3d\` (\`createBroughtRenderer3D\` + optional peer \`@pixi/3d\`).
+   - **Optional Peer Dependencies**: Install \`@pixi/3d\`, \`@dimforge/rapier2d-compat\`, \`@dimforge/rapier3d-compat\`, or \`steamworks.js\` only when this game uses them.
+   - **Opt-In Logging & Saving**: Add \`brought/logging\` (\`createBroughtLogger\` + \`exportDiagnosticBundle\`) and \`brought/save\` (\`createAutoSaveStore\` + \`createUnifiedSaveSystem\`, or \`createSteamCloudSaveStore\` for Steam Cloud) when the game needs persistent saves or crash logs — never write game saves directly to raw \`localStorage\`.
+   - **Steam & Web Parity**: Support both **Gamepad and Keyboard** controls, pause cleanly on \`visibilitychange\` / \`pagehide\`, and ship unpacked SteamPipe depots via \`brought build --steam\`${features.webOnly ? ' (when desktop is enabled)' : ''} and itch.io bundles via \`brought build --web --zip\`.
 
 3. **Headless Simulation Regression Tests (Write on Every Mechanic, Refactor & Bug Fix)**
-   - Because \`src/sim/\` and \`src/view/\` are strictly split with zero browser or GPU dependencies, **always write or update headless Vitest tests under \`tests/\`** whenever adding/changing mechanics, refactoring simulation systems, or fixing bugs.
-   - Use \`brought/testing\` (\`verifyDeterminism\`, \`assertSnapshotRoundTrip\`, \`stepFixedTicks\`, \`createRecordingAudioService\`, \`createMemorySaveStore\`, \`createNoopLogger\`) with scripted inputs to catch regressions immediately in Node without needing a browser or GPU.
+   - Always write or update headless Vitest tests under \`tests/\` whenever adding/changing mechanics, refactoring simulation systems, or fixing bugs.
+   - Use \`brought/testing\` (\`verifyDeterminism\`, \`assertSnapshotRoundTrip\`, \`stepFixedTicks\`, \`createRecordingAudioService\`, \`createMemorySaveStore\`, \`createNoopLogger\`) with scripted Keyboard + Gamepad inputs to catch regressions immediately in Node without a browser or GPU.
 
 4. **WebGPU Top Priority & Desktop Defaults**
    - WebGPU is top priority everywhere (\`preference: ['webgpu', 'webgl']\`, never \`'canvas'\`).
-   - Electron desktop always enables WebGPU out of the box with secure \`brought://\` serving, borderless fullscreen by default (\`F11\` toggles 1280×720 windowed mode), and VSync on by default.
-   - Mount 3D nodes under \`renderer.world3d\` (never clear/hide \`view3d.root\`), mount 2D HUD under \`renderer.hudLayer\` after \`view3d\`, use \`BitmapText\` for per-frame counters, and pass \`autoUpdate: false\` on animated Pixi/\`@pixi/3d\` actors.
+   - Electron desktop enables WebGPU out of the box with secure \`brought://\` serving, borderless fullscreen by default (\`F11\` toggles 1280×720 windowed mode), and VSync on by default.
+   - ${has3D ? 'Mount 3D nodes under `renderer.world3d` (never clear/hide `view3d.root`), mount 2D HUD under `renderer.hudLayer` after `view3d`,' : 'Mount 2D world nodes under `renderer.world2d` and HUD under `renderer.hudLayer`,'} use \`BitmapText\` for per-frame counters, and pass \`autoUpdate: false\` on animated actors.
 
 5. **Verification Gate (Run After Every Change)**
    \`\`\`sh
@@ -2083,14 +2181,26 @@ function writeProjectFile(root: string, relPath: string, content: string, writte
  */
 export function createGameProject(options: CreateGameOptions): CreateGameResult {
   const projectDir = path.resolve(options.dir);
-  const template: BroughtTemplate = options.template ?? 'mixed';
+  const template: BroughtTemplate = options.template ?? '2d';
   const slug = toSlug(options.name ?? path.basename(projectDir));
   const title = options.name?.trim() || toTitle(slug);
-  const features = {
-    physics: options.physics === true,
+  const steam = options.steam === true;
+  const webOnly = options.webOnly === true;
+
+  if (steam && webOnly) {
+    throw new Error(
+      'Cannot combine --steam and --web-only: Steam builds require the Electron desktop shell.',
+    );
+  }
+
+  const features: CreateGameResult['features'] = {
+    physics: resolvePhysicsOption(options.physics, template),
     audio: options.audio === true,
     netcode: options.netcode === true,
-    liveops: options.liveops === true,
+    logging: options.logging === true,
+    save: options.save === true,
+    steam,
+    webOnly,
   };
 
   if (existsSync(path.join(projectDir, 'package.json')) && !options.force) {
@@ -2105,13 +2215,15 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
   writeProjectFile(
     projectDir,
     'package.json',
-    `${JSON.stringify(buildPackageJson(slug, title, options.engine, features.netcode), null, 2)}\n`,
+    `${JSON.stringify(buildPackageJson(slug, title, template, options.engine, features), null, 2)}\n`,
     files,
   );
   writeProjectFile(
     projectDir,
     'pnpm-workspace.yaml',
-    `allowBuilds:\n  electron: true\n  electron-winstaller: true\nnodeLinker: hoisted\n`,
+    features.webOnly
+      ? `nodeLinker: hoisted\n`
+      : `allowBuilds:\n  electron: true\n  electron-winstaller: true\nnodeLinker: hoisted\n`,
     files,
   );
   writeProjectFile(
@@ -2129,7 +2241,7 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
   writeProjectFile(
     projectDir,
     'brought.config.json',
-    `${JSON.stringify(buildBroughtConfig(slug, title, features.liveops), null, 2)}\n`,
+    `${JSON.stringify(buildBroughtConfig(slug, title, features), null, 2)}\n`,
     files,
   );
   writeProjectFile(
@@ -2150,24 +2262,31 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
     buildVitestBrowserConfig(),
     files,
   );
-  writeProjectFile(
-    projectDir,
-    'electron-builder.yml',
-    buildElectronBuilderYml(slug, title),
-    files,
-  );
+  if (!features.webOnly) {
+    writeProjectFile(
+      projectDir,
+      'electron-builder.yml',
+      buildElectronBuilderYml(slug, title),
+      files,
+    );
+  }
   writeProjectFile(projectDir, 'index.html', buildIndexHtml(title), files);
   writeProjectFile(
     projectDir,
     '.gitignore',
-    `node_modules\ndist-web\nrelease\n.agents/skills/\n.replays/\n*.tsbuildinfo\n`,
+    `node_modules\ndist-web\nrelease\n.agents/skills/\n.replays/\nsteam_appid.txt\n*.tsbuildinfo\n`,
     files,
   );
   writeProjectFile(projectDir, 'src/sim/schema.ts', buildSimSchema(template), files);
   writeProjectFile(projectDir, 'src/sim/systems.ts', buildSimSystems(template), files);
   writeProjectFile(projectDir, 'src/sim/index.ts', buildSimIndex(template), files);
-  if (features.physics) {
-    writeProjectFile(projectDir, 'src/sim/physics.ts', buildOptionalSimPhysics(template), files);
+  if (features.physics !== false) {
+    writeProjectFile(
+      projectDir,
+      'src/sim/physics.ts',
+      buildOptionalSimPhysics(features.physics),
+      files,
+    );
   }
   if (features.netcode) {
     writeProjectFile(projectDir, 'src/sim/netcode.ts', buildOptionalSimNetcode(), files);
@@ -2176,18 +2295,9 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
   if (features.audio) {
     writeProjectFile(projectDir, 'src/view/audio.ts', buildOptionalViewAudio(), files);
   }
-  if (features.liveops) {
-    writeProjectFile(projectDir, 'src/meta/liveops.ts', buildOptionalMetaLiveOps(), files);
-    writeProjectFile(projectDir, 'tests/liveops.test.ts', buildOptionalLiveOpsTest(), files);
-  }
   writeProjectFile(projectDir, 'src/view/index.ts', buildViewIndex(template, title), files);
   writeProjectFile(projectDir, 'src/lint.ts', buildLintEntry(), files);
-  writeProjectFile(
-    projectDir,
-    'src/main.ts',
-    buildMainEntry(template, features.audio, features.liveops),
-    files,
-  );
+  writeProjectFile(projectDir, 'src/main.ts', buildMainEntry(template, features), files);
   writeProjectFile(projectDir, 'tests/sim.test.ts', buildSimTest(template, features), files);
   writeProjectFile(
     projectDir,
@@ -2195,8 +2305,8 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
     buildBrowserWebGpuTest(template),
     files,
   );
-  writeProjectFile(projectDir, 'README.md', buildReadme(title, template, features.liveops), files);
-  writeProjectFile(projectDir, 'AGENTS.md', buildAgentsMd(title, features.liveops), files);
+  writeProjectFile(projectDir, 'README.md', buildReadme(title, template, features), files);
+  writeProjectFile(projectDir, 'AGENTS.md', buildAgentsMd(title, template, features), files);
 
   return {
     projectDir,
@@ -2225,6 +2335,10 @@ export function runCreateCommand(options: CreateGameOptions): number {
   console.log('  pnpm run sync-skills');
   console.log('  pnpm run check');
   console.log('  pnpm run dev            # Web (WebGPU-first, WebGL2 fallback)');
-  console.log('  pnpm run dev:desktop    # Electron 45 (WebGPU + Borderless Fullscreen, F11 toggle)');
+  if (!result.features.webOnly) {
+    console.log('  pnpm run dev:desktop    # Electron 45 (WebGPU + Borderless Fullscreen, F11 toggle)');
+    console.log('  pnpm run build:steam    # Unpacked SteamPipe-ready Electron depot');
+  }
+  console.log('  pnpm run build:web      # Lean static Web bundle + itch.io ZIP');
   return 0;
 }

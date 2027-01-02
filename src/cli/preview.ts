@@ -128,14 +128,20 @@ function resolvePreviewDefaults(projectDir: string): {
   readonly crossOriginIsolated: boolean;
 } {
   const cfg = readJsonFile<{
-    readonly web?: { readonly outDir?: unknown };
+    readonly crossOriginIsolated?: unknown;
+    readonly web?: { readonly outDir?: unknown; readonly crossOriginIsolated?: unknown };
     readonly desktop?: { readonly crossOriginIsolated?: unknown };
   }>(path.join(projectDir, 'brought.config.json'));
   const outDir =
     typeof cfg?.web?.outDir === 'string' && cfg.web.outDir.trim().length > 0
       ? cfg.web.outDir.trim()
       : 'dist-web';
-  const crossOriginIsolated = cfg?.desktop?.crossOriginIsolated === true;
+  const crossOriginIsolated =
+    typeof cfg?.web?.crossOriginIsolated === 'boolean'
+      ? cfg.web.crossOriginIsolated
+      : typeof cfg?.crossOriginIsolated === 'boolean'
+        ? cfg.crossOriginIsolated
+        : cfg?.desktop?.crossOriginIsolated === true;
   return { outDir, crossOriginIsolated };
 }
 
