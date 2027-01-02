@@ -10,6 +10,7 @@
 export * from './types';
 export * from './format';
 export * from './redact';
+export * from './worker';
 export * from './logger';
 export * from './sim-bridge';
 export * from './diagnostics';

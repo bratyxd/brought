@@ -771,8 +771,10 @@ function normalizeCloudPrefix(rawPrefix: string | undefined): string {
   if (cleaned.length === 0) {
     return '';
   }
+  if (rawPrefix.endsWith('/')) {
+    return `${cleaned}/`;
+  }
   const hasTrailingSep =
-    rawPrefix.endsWith('/') ||
     rawPrefix.endsWith('_') ||
     rawPrefix.endsWith('-') ||
     rawPrefix.endsWith('.');
@@ -1021,8 +1023,12 @@ export function createSteamCloudSaveStore(
     if (bridge === null) {
       return getFallback().readBytes(key);
     }
-    const raw = await readRaw(key);
-    return raw === null ? null : decodeCloudStringToBytes(raw);
+    try {
+      const raw = await bridge.cloudReadFile(toCloudKey(key));
+      return raw === null ? null : decodeCloudStringToBytes(raw);
+    } catch {
+      return null;
+    }
   };
 
   const readBackupBytes = async (key: string): Promise<Uint8Array | null> => {
@@ -1030,8 +1036,12 @@ export function createSteamCloudSaveStore(
     if (bridge === null) {
       return getFallback().readBackupBytes(key);
     }
-    const raw = await readBackup(key);
-    return raw === null ? null : decodeCloudStringToBytes(raw);
+    try {
+      const raw = await bridge.cloudReadFile(toCloudKey(getBackupSaveKey(key)));
+      return raw === null ? null : decodeCloudStringToBytes(raw);
+    } catch {
+      return null;
+    }
   };
 
   const writeBytesRaw = async (
@@ -1043,6 +1053,9 @@ export function createSteamCloudSaveStore(
       await getFallback().writeBytesRaw(key, data);
       return;
     }
+    // Steam Cloud IPC is UTF-8 string-based (`BSAV_B64:`), whereas write-through
+    // passes raw `Uint8Array` bytes directly to binary-capable local fallbacks
+    // (Electron `writeBytes`, IndexedDB, Memory) with zero redundant Base64 encoding.
     const encoded = encodeBytesAsCloudString(data);
     const wrote = await writeCloudString(bridge, toCloudKey(key), encoded);
     if (writeThroughLocal) {
@@ -1080,6 +1093,7 @@ export function createSteamCloudSaveStore(
     const encoded = encodeBytesAsCloudString(data);
     const wrote = await writeCloudString(bridge, primaryCloudKey, encoded);
     if (writeThroughLocal) {
+      // Mirror raw binary bytes directly to local fallback (zero double Base64 on Electron/IDB).
       await getFallback().writeBytesWithBackup(key, data, createBackup);
     } else if (!wrote) {
       throw new Error(`Steam Cloud binary write failed for '${key}'.`);

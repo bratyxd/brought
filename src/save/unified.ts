@@ -15,14 +15,14 @@ import {
   SaveChunkReader,
   SaveChunkWriter,
   SaveCodecError,
-  decodeBsavContainer,
-  encodeBsavContainer,
   type SaveCompression,
 } from './codec';
 import { sanitizeSaveKey } from './paths';
-
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder('utf-8', { fatal: true });
+import {
+  createWorkerSaveCodec,
+  type SaveWorkerClient,
+  type SaveWorkerOptions,
+} from './worker';
 
 /**
  * Brought's 3-lane save decision matrix (Bring Engine parity):
@@ -131,6 +131,14 @@ export interface UnifiedSaveSystemOptions {
   readonly createBackupByDefault?: boolean;
   /** Optional clock override returning epoch ms (defaults to `Date.now`). */
   readonly now?: () => number;
+  /**
+   * Offload heavy save JSON serialization/parsing, CRC32, compression/decompression,
+   * and `BSAV` container framing onto an inline background Web Worker when supported.
+   * Defaults to `true` (falls back transparently to main-thread `codec.ts` in Node/Vitest
+   * or strict-CSP environments). Pass `false` to disable, or pass {@link SaveWorkerOptions}
+   * / an existing {@link SaveWorkerClient}.
+   */
+  readonly worker?: boolean | SaveWorkerOptions | SaveWorkerClient;
 }
 
 export interface SaveRawOptions<T> {
@@ -176,6 +184,8 @@ export interface SaveChunkedOptions {
 export interface UnifiedSaveSystem {
   readonly backend: SaveStorageBackend;
   readonly isHeadless: boolean;
+  /** `true` when heavy save serialization/compression/CRC32 runs on an inline background Web Worker. */
+  readonly isUsingWorker: boolean;
   readonly store: BackupSaveStore;
 
   /** Lane A: Save human-editable JSON (`settings.json`) with optional Zod validation and `.bak` backup. */
@@ -284,6 +294,18 @@ function isSaveSlotEnvelopeShape(
   );
 }
 
+function isSaveWorkerClient(value: unknown): value is SaveWorkerClient {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'encodeBsav' in value &&
+    'decodeBsav' in value &&
+    'encodeBsavJson' in value &&
+    'decodeBsavJson' in value &&
+    'dispose' in value
+  );
+}
+
 /**
  * Creates a crash-safe 3-lane {@link UnifiedSaveSystem} built directly on top of
  * {@link SaveStorageService} / {@link BackupSaveStore}.
@@ -301,6 +323,15 @@ export function createUnifiedSaveSystem(
   );
   const createBackupByDefault = options.createBackupByDefault ?? true;
   const now = options.now ?? (() => Date.now());
+
+  const ownsWorkerCodec = !isSaveWorkerClient(options.worker);
+  const workerCodec: SaveWorkerClient = isSaveWorkerClient(options.worker)
+    ? options.worker
+    : options.worker === false
+      ? createWorkerSaveCodec({ enabled: false })
+      : typeof options.worker === 'object' && options.worker !== null
+        ? createWorkerSaveCodec(options.worker)
+        : createWorkerSaveCodec({ enabled: true });
 
   const slotQueues = new Map<string, Promise<unknown>>();
   const corruptSlots = new Set<string>();
@@ -568,13 +599,22 @@ export function createUnifiedSaveSystem(
         validated = parsed.data;
       }
 
-      let json: string;
+      let encodedJson: { readonly json: string; readonly byteLength: number };
       try {
-        json =
-          opts.pretty === false
-            ? JSON.stringify(validated)
-            : JSON.stringify(validated, null, 2);
+        encodedJson = await workerCodec.encodeJson(validated, {
+          pretty: opts.pretty,
+          maxSaveBytes,
+        });
       } catch (err) {
+        if (err instanceof SaveCodecError && err.code === 'size_limit') {
+          return {
+            ok: false,
+            key: safeKey,
+            lane: 'raw',
+            error: 'size_limit',
+            message: `Raw save '${safeKey}' exceeds maxSaveBytes (${maxSaveBytes}): ${err.message}`,
+          };
+        }
         return {
           ok: false,
           key: safeKey,
@@ -584,21 +624,10 @@ export function createUnifiedSaveSystem(
         };
       }
 
-      const bytes = textEncoder.encode(json);
-      if (bytes.byteLength > maxSaveBytes) {
-        return {
-          ok: false,
-          key: safeKey,
-          lane: 'raw',
-          error: 'size_limit',
-          message: `Raw save '${safeKey}' (${bytes.byteLength} bytes) exceeds maxSaveBytes (${maxSaveBytes}).`,
-        };
-      }
-
       try {
         await store.writeWithBackup(
           safeKey,
-          json,
+          encodedJson.json,
           opts.createBackup ?? createBackupByDefault,
         );
         totalSavesCompleted += 1;
@@ -607,7 +636,7 @@ export function createUnifiedSaveSystem(
           ok: true,
           key: safeKey,
           lane: 'raw',
-          bytesWritten: bytes.byteLength,
+          bytesWritten: encodedJson.byteLength,
           savedAt: new Date(now()).toISOString(),
         };
       } catch (err) {
@@ -639,18 +668,18 @@ export function createUnifiedSaveSystem(
         () => store.readRaw(safeKey),
         () => store.readBackup(safeKey),
         async (rawText) => {
-          const byteLen = textEncoder.encode(rawText).byteLength;
-          if (byteLen > maxSaveBytes) {
-            return {
-              ok: false,
-              error: 'size_limit',
-              message: `Raw save '${safeKey}' exceeded maxSaveBytes (${maxSaveBytes}).`,
-            };
-          }
           let parsedJson: unknown;
           try {
-            parsedJson = JSON.parse(rawText);
+            const decoded = await workerCodec.decodeJson(rawText, { maxSaveBytes });
+            parsedJson = decoded.value;
           } catch (err) {
+            if (err instanceof SaveCodecError && err.code === 'size_limit') {
+              return {
+                ok: false,
+                error: 'size_limit',
+                message: `Raw save '${safeKey}' exceeded maxSaveBytes (${maxSaveBytes}).`,
+              };
+            }
             return {
               ok: false,
               error: 'corrupted',
@@ -718,24 +747,9 @@ export function createUnifiedSaveSystem(
         snapshot: validatedSnapshot,
       };
 
-      let payloadBytes: Uint8Array;
-      try {
-        payloadBytes = textEncoder.encode(JSON.stringify(envelope));
-      } catch (err) {
-        return {
-          ok: false,
-          key: safeKey,
-          lane: 'envelope',
-          error: 'validation_failed',
-          message: err instanceof Error ? err.message : String(err),
-        };
-      }
-
       const requestedCompression = opts.compression ?? defaultCompression;
       try {
-        const encoded = await encodeBsavContainer({
-          payload: payloadBytes,
-          payloadKind: 'json',
+        const encoded = await workerCodec.encodeBsavJson(envelope, {
           compression: requestedCompression,
           fallbackToNoneOnUnsupported: true,
           schemaVersion,
@@ -783,6 +797,18 @@ export function createUnifiedSaveSystem(
             message: err.message,
           };
         }
+        if (
+          err instanceof Error &&
+          (err as { readonly code?: unknown }).code === 'validation_failed'
+        ) {
+          return {
+            ok: false,
+            key: safeKey,
+            lane: 'envelope',
+            error: 'validation_failed',
+            message: err.message,
+          };
+        }
         const msg = err instanceof Error ? err.message : String(err);
         logger?.error(`SaveSystem failed writing envelope slot '${safeKey}'`, {
           key: safeKey,
@@ -811,18 +837,18 @@ export function createUnifiedSaveSystem(
         () => store.readBytes(safeKey),
         () => store.readBackupBytes(safeKey),
         async (rawBytes) => {
-          let jsonText: string;
+          let parsed: unknown;
           let containerSchemaVersion: number | undefined;
           let containerSavedAt: string | undefined;
           let containerCrcHex: string | undefined;
 
           if (isBsavHeaderBytes(rawBytes)) {
             try {
-              const decoded = await decodeBsavContainer(rawBytes, {
+              const decoded = await workerCodec.decodeBsavJson(rawBytes, {
                 maxSaveBytes,
-                expectedKind: 'json',
+                transferInput: true,
               });
-              jsonText = textDecoder.decode(decoded.payload);
+              parsed = decoded.value;
               containerSchemaVersion = decoded.schemaVersion;
               containerSavedAt = new Date(decoded.savedAtMs).toISOString();
               containerCrcHex = decoded.crc32Hex;
@@ -843,33 +869,27 @@ export function createUnifiedSaveSystem(
             }
           } else {
             // Interop fallback: accept plain JSON SaveSlotEnvelope written by legacy SaveStorageService
-            if (rawBytes.byteLength > maxSaveBytes) {
-              return {
-                ok: false,
-                error: 'size_limit',
-                message: `Envelope '${safeKey}' exceeds maxSaveBytes (${maxSaveBytes}).`,
-              };
-            }
             try {
-              jsonText = textDecoder.decode(rawBytes);
-            } catch {
+              const decoded = await workerCodec.decodeUtf8Json(rawBytes, {
+                maxSaveBytes,
+                transferInput: true,
+              });
+              parsed = decoded.value;
+            } catch (err) {
+              if (err instanceof SaveCodecError) {
+                return {
+                  ok: false,
+                  error:
+                    err.code === 'size_limit' ? 'size_limit' : 'corrupted',
+                  message: err.message,
+                };
+              }
               return {
                 ok: false,
                 error: 'corrupted',
-                message: `Corrupted binary bytes in envelope '${safeKey}'.`,
+                message: err instanceof Error ? err.message : String(err),
               };
             }
-          }
-
-          let parsed: unknown;
-          try {
-            parsed = JSON.parse(jsonText);
-          } catch (err) {
-            return {
-              ok: false,
-              error: 'corrupted',
-              message: `Corrupt JSON in envelope '${safeKey}': ${err instanceof Error ? err.message : String(err)}`,
-            };
           }
 
           if (!isSaveSlotEnvelopeShape(parsed)) {
@@ -944,15 +964,18 @@ export function createUnifiedSaveSystem(
     const safeKey = sanitizeSaveKey(key);
     return enqueueForSlot(safeKey, async () => {
       let chunkBytes: Uint8Array;
+      let ownsChunkBytes = false;
       try {
         if (payload instanceof Uint8Array) {
           chunkBytes = payload;
         } else if (payload instanceof SaveChunkWriter) {
           chunkBytes = payload.toUint8Array();
+          ownsChunkBytes = true;
         } else {
           const writer = new SaveChunkWriter();
           payload(writer);
           chunkBytes = writer.toUint8Array();
+          ownsChunkBytes = true;
         }
       } catch (err) {
         return {
@@ -970,7 +993,7 @@ export function createUnifiedSaveSystem(
 
       const requestedCompression = opts.compression ?? defaultCompression;
       try {
-        const encoded = await encodeBsavContainer({
+        const encoded = await workerCodec.encodeBsav({
           payload: chunkBytes,
           payloadKind: 'chunked',
           compression: requestedCompression,
@@ -978,6 +1001,7 @@ export function createUnifiedSaveSystem(
           schemaVersion,
           savedAtMs,
           maxSaveBytes,
+          transferInput: ownsChunkBytes,
         });
 
         if (encoded.compressionFallback) {
@@ -1046,9 +1070,10 @@ export function createUnifiedSaveSystem(
         () => store.readBackupBytes(safeKey),
         async (rawBytes) => {
           try {
-            const decoded = await decodeBsavContainer(rawBytes, {
+            const decoded = await workerCodec.decodeBsav(rawBytes, {
               maxSaveBytes,
               expectedKind: 'chunked',
+              transferInput: true,
             });
             const reader = SaveChunkReader.from(decoded.payload);
             if (!reader.validateAll()) {
@@ -1117,19 +1142,22 @@ export function createUnifiedSaveSystem(
     bytes: Uint8Array,
   ): Promise<SaveSlotMeta | null> => {
     try {
-      let jsonText: string;
+      let parsed: unknown;
       let fallbackCrc: string | undefined;
       if (isBsavHeaderBytes(bytes)) {
-        const decoded = await decodeBsavContainer(bytes, {
+        const decoded = await workerCodec.decodeBsavJson(bytes, {
           maxSaveBytes,
-          expectedKind: 'json',
+          transferInput: true,
         });
-        jsonText = textDecoder.decode(decoded.payload);
+        parsed = decoded.value;
         fallbackCrc = decoded.crc32Hex;
       } else {
-        jsonText = textDecoder.decode(bytes);
+        const decoded = await workerCodec.decodeUtf8Json(bytes, {
+          maxSaveBytes,
+          transferInput: true,
+        });
+        parsed = decoded.value;
       }
-      const parsed = JSON.parse(jsonText) as unknown;
       if (isSaveSlotEnvelopeShape(parsed)) {
         return {
           ...parsed.meta,
@@ -1192,12 +1220,18 @@ export function createUnifiedSaveSystem(
 
   const dispose = async (): Promise<void> => {
     await flush();
+    if (ownsWorkerCodec) {
+      workerCodec.dispose();
+    }
     store.dispose?.();
   };
 
   return {
     backend: store.backend,
     isHeadless: store.isHeadless,
+    get isUsingWorker(): boolean {
+      return workerCodec.isUsingWorker;
+    },
     store,
     saveRaw,
     loadRaw,

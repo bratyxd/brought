@@ -1,5 +1,4 @@
-import { formatLogLine, safeStringifyLogData, sanitizeSingleLine } from './format';
-import { redactDiagnosticData, redactString } from './redact';
+import { safeStringifyLogData, sanitizeSingleLine } from './format';
 import {
   LOG_LEVEL_SEVERITY,
   type ActiveLogLevel,
@@ -16,6 +15,14 @@ import {
   type LogStats,
   type RedactOptions,
 } from './types';
+import {
+  createWorkerLogFormatter,
+  formatAndRedactLogEntrySync,
+  isLogWorkerFormatter,
+  type LogWorkerFormatter,
+  type WorkerLogFormatOptions,
+  type WorkerLogInput,
+} from './worker';
 
 const DEFAULT_MAX_ENTRIES = 2000;
 const DEFAULT_MAX_LINE_BYTES = 4096;
@@ -31,6 +38,12 @@ interface RootLoggerState {
   readonly redactOptions: RedactOptions | null;
   readonly now: () => number;
   readonly onSinkError?: (error: unknown, sink: LogSink) => void;
+  readonly workerFormatter: LogWorkerFormatter | null;
+  readonly ownsWorkerFormatter: boolean;
+  readonly pendingWorkerEntries: WorkerLogInput[];
+  workerFlushScheduled: boolean;
+  inFlightWorkerCount: number;
+  inFlightWorkerChain: Promise<void>;
   readonly sinks: Set<LogSink>;
   readonly buffer: Array<LogRecord | undefined>;
   head: number;
@@ -150,21 +163,134 @@ function getStatsSnapshot(state: RootLoggerState): LogStats {
   };
 }
 
-async function flushSinks(state: RootLoggerState): Promise<void> {
-  const sinks = [...state.sinks];
-  await Promise.all(
-    sinks.map(async (sink) => {
-      if (typeof sink.flush !== 'function') {
-        return;
+function getFormatOptions(state: RootLoggerState): WorkerLogFormatOptions {
+  return {
+    maxLineBytes: state.maxLineBytes,
+    useUtc: state.useUtc,
+    padLevel: state.padLevel,
+    redactOptions: state.redactOptions,
+  };
+}
+
+function deliverFormattedRecord(
+  state: RootLoggerState,
+  record: LogRecord,
+): void {
+  pushRingBuffer(state, record);
+
+  const prevInEmit = state.inEmit;
+  state.inEmit = true;
+  try {
+    for (const sink of state.sinks) {
+      if (sink.minLevel !== undefined && !passesLevel(record.level, sink.minLevel)) {
+        continue;
       }
       try {
-        await sink.flush();
+        sink.write(record);
       } catch (err) {
         state.sinkErrors += 1;
         state.onSinkError?.(err, sink);
       }
-    }),
-  );
+    }
+  } finally {
+    state.inEmit = prevInEmit;
+  }
+}
+
+function drainPendingWorkerEntriesSync(state: RootLoggerState): void {
+  if (state.pendingWorkerEntries.length === 0) {
+    return;
+  }
+  const batch = state.pendingWorkerEntries.splice(0, state.pendingWorkerEntries.length);
+  state.workerFlushScheduled = false;
+  const formatOpts = getFormatOptions(state);
+  for (const item of batch) {
+    deliverFormattedRecord(state, formatAndRedactLogEntrySync(item, formatOpts));
+  }
+}
+
+function dispatchWorkerBatch(state: RootLoggerState): Promise<void> {
+  state.workerFlushScheduled = false;
+  if (state.pendingWorkerEntries.length === 0) {
+    return state.inFlightWorkerChain;
+  }
+
+  const batch = state.pendingWorkerEntries.splice(0, state.pendingWorkerEntries.length);
+  const formatOpts = getFormatOptions(state);
+  const formatter = state.workerFormatter;
+
+  if (formatter === null || !formatter.isUsingWorker) {
+    for (const item of batch) {
+      deliverFormattedRecord(state, formatAndRedactLogEntrySync(item, formatOpts));
+    }
+    return state.inFlightWorkerChain;
+  }
+
+  state.inFlightWorkerCount += 1;
+  const next = state.inFlightWorkerChain.then(async () => {
+    try {
+      let records: readonly LogRecord[];
+      try {
+        records = await formatter.formatAndRedactBatch(batch, formatOpts);
+      } catch {
+        records = batch.map((item) => formatAndRedactLogEntrySync(item, formatOpts));
+      }
+      for (const rec of records) {
+        deliverFormattedRecord(state, rec);
+      }
+    } finally {
+      state.inFlightWorkerCount -= 1;
+    }
+  });
+  state.inFlightWorkerChain = next.catch(() => {});
+  return next;
+}
+
+function scheduleWorkerBatch(state: RootLoggerState): void {
+  if (state.workerFlushScheduled) {
+    return;
+  }
+  state.workerFlushScheduled = true;
+  queueMicrotask(() => {
+    if (state.workerFlushScheduled) {
+      void dispatchWorkerBatch(state);
+    }
+  });
+}
+
+async function flushWorkerQueue(state: RootLoggerState): Promise<void> {
+  while (state.pendingWorkerEntries.length > 0) {
+    await dispatchWorkerBatch(state);
+  }
+  await state.inFlightWorkerChain;
+}
+
+function flushSinks(state: RootLoggerState): Promise<void> {
+  const runSinkFlushes = (): Promise<void> => {
+    const sinks = [...state.sinks];
+    return Promise.all(
+      sinks.map((sink) => {
+        if (typeof sink.flush !== 'function') {
+          return Promise.resolve();
+        }
+        try {
+          return Promise.resolve(sink.flush()).catch((err) => {
+            state.sinkErrors += 1;
+            state.onSinkError?.(err, sink);
+          });
+        } catch (err) {
+          state.sinkErrors += 1;
+          state.onSinkError?.(err, sink);
+          return Promise.resolve();
+        }
+      }),
+    ).then(() => undefined);
+  };
+
+  if (state.pendingWorkerEntries.length === 0 && state.inFlightWorkerCount === 0) {
+    return runSinkFlushes();
+  }
+  return flushWorkerQueue(state).then(runSinkFlushes);
 }
 
 async function disposeRoot(state: RootLoggerState): Promise<void> {
@@ -172,6 +298,8 @@ async function disposeRoot(state: RootLoggerState): Promise<void> {
     return;
   }
   state.disposed = true;
+  // Drain every queued and in-flight worker log before flushing/disposing sinks so zero logs drop!
+  await flushWorkerQueue(state);
   await flushSinks(state);
   const sinks = [...state.sinks];
   await Promise.all(
@@ -188,6 +316,9 @@ async function disposeRoot(state: RootLoggerState): Promise<void> {
     }),
   );
   state.sinks.clear();
+  if (state.ownsWorkerFormatter) {
+    state.workerFormatter?.dispose();
+  }
 }
 
 function resolveLogData(
@@ -239,65 +370,37 @@ function emitRecord(
     const timestampMs = state.now();
     const safeMs = Number.isFinite(timestampMs) ? timestampMs : 0;
     const timestampIso = new Date(safeMs).toISOString();
-
-    let resolvedMessage = sanitizeSingleLine(message);
-    let resolvedData = resolveLogData(defaultContext, dataInput);
-
-    if (state.redactOptions !== null) {
-      resolvedMessage = sanitizeSingleLine(
-        redactString(resolvedMessage, state.redactOptions),
-      );
-      if (resolvedData !== undefined) {
-        const redacted = redactDiagnosticData(resolvedData, state.redactOptions);
-        if (
-          typeof redacted === 'object' &&
-          redacted !== null &&
-          !Array.isArray(redacted)
-        ) {
-          resolvedData = redacted as LogData;
-        }
-      }
-    }
-
-    const formatted = formatLogLine({
-      timestampMs: safeMs,
-      level,
-      category,
-      message: resolvedMessage,
-      data: resolvedData,
-      maxLineBytes: state.maxLineBytes,
-      useUtc: state.useUtc,
-      padLevel: state.padLevel,
-    });
-
-    const record: LogRecord = {
+    const resolvedData = resolveLogData(defaultContext, dataInput);
+    const rawInput: WorkerLogInput = {
       seq: state.nextSeq++,
       timestampMs: safeMs,
       timestampIso,
       level,
       category,
-      message: resolvedMessage,
+      message,
       ...(resolvedData !== undefined ? { data: resolvedData } : {}),
-      formatted,
     };
 
     state.totalLogged += 1;
     incrementLevelCounter(state, level);
-    pushRingBuffer(state, record);
-
-    for (const sink of state.sinks) {
-      if (sink.minLevel !== undefined && !passesLevel(level, sink.minLevel)) {
-        continue;
-      }
-      try {
-        sink.write(record);
-      } catch (err) {
-        state.sinkErrors += 1;
-        state.onSinkError?.(err, sink);
-      }
-    }
-
     shouldAutoFlush = state.autoFlushLevels.has(level);
+
+    // Offload non-urgent logs onto the background Web Worker when active;
+    // keep error/fatal (autoFlushLevels) synchronous so crash logs survive abrupt exit.
+    if (
+      !shouldAutoFlush &&
+      state.workerFormatter !== null &&
+      state.workerFormatter.isUsingWorker
+    ) {
+      state.pendingWorkerEntries.push(rawInput);
+      scheduleWorkerBatch(state);
+    } else {
+      if (shouldAutoFlush && state.pendingWorkerEntries.length > 0) {
+        drainPendingWorkerEntriesSync(state);
+      }
+      const record = formatAndRedactLogEntrySync(rawInput, getFormatOptions(state));
+      deliverFormattedRecord(state, record);
+    }
   } finally {
     state.inEmit = false;
   }
@@ -317,6 +420,9 @@ function createScopedLogger(
   const logger: BroughtLogger = {
     category,
     isNoop: false,
+    get isUsingWorker(): boolean {
+      return state.workerFormatter?.isUsingWorker === true;
+    },
     getLevel(): LogLevel {
       return state.level;
     },
@@ -439,6 +545,19 @@ export function createBroughtLogger(
         ? options.redact
         : null;
 
+  let workerFormatter: LogWorkerFormatter | null = null;
+  let ownsWorkerFormatter = false;
+  if (isLogWorkerFormatter(options.worker)) {
+    workerFormatter = options.worker;
+    ownsWorkerFormatter = false;
+  } else if (options.worker === true) {
+    workerFormatter = createWorkerLogFormatter({ enabled: true });
+    ownsWorkerFormatter = true;
+  } else if (typeof options.worker === 'object' && options.worker !== null) {
+    workerFormatter = createWorkerLogFormatter(options.worker);
+    ownsWorkerFormatter = true;
+  }
+
   const state: RootLoggerState = {
     level: options.level ?? 'info',
     maxEntries,
@@ -453,6 +572,12 @@ export function createBroughtLogger(
     ...(options.onSinkError !== undefined
       ? { onSinkError: options.onSinkError }
       : {}),
+    workerFormatter,
+    ownsWorkerFormatter,
+    pendingWorkerEntries: [],
+    workerFlushScheduled: false,
+    inFlightWorkerCount: 0,
+    inFlightWorkerChain: Promise.resolve(),
     sinks: new Set(options.sinks ?? []),
     buffer: Array.from<LogRecord | undefined>({ length: maxEntries }),
     head: 0,
@@ -618,16 +743,21 @@ export function createDesktopIpcSink(
   const queue: BroughtDesktopLogEntry[] = [];
   let timer: ReturnType<typeof setInterval> | null = null;
   let flushing: Promise<void> | null = null;
+  let pendingDiskFlush = false;
+  let hasUnflushedAppends = false;
 
   const getBridge = (): BroughtDesktopBridgeWithLogs | null =>
     options.desktopBridge !== undefined
       ? options.desktopBridge
       : resolveGlobalDesktopBridgeWithLogs();
 
-  const flushBatch = async (): Promise<void> => {
+  const flushBatch = async (forceDiskFlush: boolean): Promise<void> => {
+    if (forceDiskFlush) {
+      pendingDiskFlush = true;
+    }
     if (flushing !== null) {
       await flushing;
-      if (queue.length === 0) {
+      if (queue.length === 0 && !pendingDiskFlush) {
         return;
       }
     }
@@ -637,14 +767,21 @@ export function createDesktopIpcSink(
       const logs = bridge?.logs;
       if (logs === undefined || typeof logs.append !== 'function') {
         queue.length = 0;
+        pendingDiskFlush = false;
+        hasUnflushedAppends = false;
         return;
       }
       while (queue.length > 0) {
         const batch = queue.splice(0, batchSize);
         await logs.append(batch);
+        hasUnflushedAppends = true;
       }
-      if (typeof logs.flush === 'function') {
-        await logs.flush();
+      if (pendingDiskFlush) {
+        pendingDiskFlush = false;
+        hasUnflushedAppends = false;
+        if (typeof logs.flush === 'function') {
+          await logs.flush();
+        }
       }
     };
 
@@ -659,7 +796,7 @@ export function createDesktopIpcSink(
   if (flushIntervalMs > 0 && typeof globalThis.setInterval === 'function') {
     timer = globalThis.setInterval(() => {
       if (queue.length > 0) {
-        void flushBatch().catch(() => {});
+        void flushBatch(false).catch(() => {});
       }
     }, flushIntervalMs);
     if (
@@ -683,31 +820,36 @@ export function createDesktopIpcSink(
       if (queue.length >= maxQueueSize) {
         queue.shift();
       }
+      // Omit redundant `data` over IPC when `formatted` is already built so nested
+      // metadata objects are not structured-cloned twice across the Electron IPC boundary.
+      const hasFormatted =
+        typeof record.formatted === 'string' && record.formatted.length > 0;
       queue.push({
         timestampMs: record.timestampMs,
         level: record.level,
         category: record.category,
         message: record.message,
         formatted: record.formatted,
-        ...(record.data !== undefined ? { data: record.data } : {}),
+        ...(!hasFormatted && record.data !== undefined ? { data: record.data } : {}),
       });
-      if (
-        queue.length >= batchSize ||
-        record.level === 'error' ||
-        record.level === 'fatal'
-      ) {
-        void flushBatch().catch(() => {});
+      const isUrgent = record.level === 'error' || record.level === 'fatal';
+      if (isUrgent) {
+        void flushBatch(true).catch(() => {});
+      } else if (queue.length >= batchSize) {
+        void flushBatch(false).catch(() => {});
       }
     },
     flush(): Promise<void> {
-      return flushBatch();
+      return flushBatch(true);
     },
     async dispose(): Promise<void> {
       if (timer !== null) {
         globalThis.clearInterval(timer);
         timer = null;
       }
-      await flushBatch();
+      if (queue.length > 0 || hasUnflushedAppends || flushing !== null) {
+        await flushBatch(true);
+      }
     },
   };
 }

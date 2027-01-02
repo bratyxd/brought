@@ -1216,7 +1216,10 @@ export function createBroughtDesktopApp(
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageRead);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageReadWithMeta);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageReadBackup);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageReadBytes);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageReadBackupBytes);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageWrite);
+    ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageWriteBytes);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageRemove);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageList);
     ipcMain.removeHandler(BROUGHT_IPC_CHANNELS.storageRevealDir);
@@ -1303,6 +1306,22 @@ export function createBroughtDesktopApp(
       return getStorageManager().readBackup(key);
     });
 
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.storageReadBytes, async (event, key: unknown) => {
+      ensureSender(event.sender);
+      if (typeof key !== 'string') {
+        throw new Error('Storage key must be a string.');
+      }
+      return getStorageManager().readBytes(key);
+    });
+
+    ipcMain.handle(BROUGHT_IPC_CHANNELS.storageReadBackupBytes, async (event, key: unknown) => {
+      ensureSender(event.sender);
+      if (typeof key !== 'string') {
+        throw new Error('Storage key must be a string.');
+      }
+      return getStorageManager().readBackupBytes(key);
+    });
+
     ipcMain.handle(BROUGHT_IPC_CHANNELS.storageWrite, async (event, key: unknown, data: unknown) => {
       ensureSender(event.sender);
       if (typeof key !== 'string') {
@@ -1313,6 +1332,27 @@ export function createBroughtDesktopApp(
       }
       await getStorageManager().write(key, data);
     });
+
+    ipcMain.handle(
+      BROUGHT_IPC_CHANNELS.storageWriteBytes,
+      async (event, key: unknown, data: unknown) => {
+        ensureSender(event.sender);
+        if (typeof key !== 'string') {
+          throw new Error('Storage key must be a string.');
+        }
+        let bytes: Uint8Array;
+        if (data instanceof Uint8Array) {
+          bytes = data;
+        } else if (data instanceof ArrayBuffer) {
+          bytes = new Uint8Array(data);
+        } else if (ArrayBuffer.isView(data)) {
+          bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        } else {
+          throw new Error('Storage binary write payload must be a Uint8Array.');
+        }
+        await getStorageManager().writeBytes(key, bytes);
+      },
+    );
 
     ipcMain.handle(BROUGHT_IPC_CHANNELS.storageRemove, async (event, key: unknown) => {
       ensureSender(event.sender);
@@ -1795,7 +1835,7 @@ export function createBroughtDesktopApp(
     steamBridge.dispose();
     void opts.onWillQuit?.(lifecycleContext);
     // Stop and flush rotating file logs LAST (Bring Engine shutdown discipline).
-    logManager?.dispose();
+    void logManager?.dispose();
   });
 
   const ready = app.whenReady().then(async () => {

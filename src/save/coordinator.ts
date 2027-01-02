@@ -85,6 +85,12 @@ export interface GameSaveCoordinatorOptions<
   readonly slotExtension?: string;
   /** Compression mode for Ritmo & LiveOps envelopes. Defaults to `'gzip'`. */
   readonly compression?: SaveCompression;
+  /**
+   * Default `includeChecksum` policy for {@link GameSaveCoordinator.saveRuntimeSlot}.
+   * Defaults to `true`. Set to `false` for fast autosaves to skip Ritmo's second
+   * ECS world traversal (`Snapshot.checksum`) while keeping BSAV IEEE CRC32 integrity.
+   */
+  readonly includeChecksum?: boolean;
   /** Optional clock override returning epoch ms (defaults to `Date.now`). */
   readonly now?: () => number;
 }
@@ -95,6 +101,12 @@ export interface SaveRuntimeSlotOptions {
   readonly playtimeSteps?: number;
   readonly playtimeSeconds?: number;
   readonly compression?: SaveCompression;
+  /**
+   * Whether to compute Ritmo's full `Snapshot.checksum(runtime)` alongside `Snapshot.save(runtime)`.
+   * Defaults to the coordinator's `includeChecksum` setting (`true`). Set `false` on frequent
+   * autosaves to avoid traversing the ECS world twice (BSAV container CRC32 still protects integrity).
+   */
+  readonly includeChecksum?: boolean;
   readonly extra?: Readonly<Record<string, unknown>>;
 }
 
@@ -106,7 +118,7 @@ export type SaveRuntimeSlotResult =
       readonly storageKey: string;
       readonly bytesWritten: number;
       readonly crc32?: string;
-      readonly worldChecksum: string;
+      readonly worldChecksum?: string;
       readonly gameVersion: number;
       readonly schemaFingerprint?: string;
       readonly savedAt: string;
@@ -266,6 +278,7 @@ export function createGameSaveCoordinator<
   const slotPrefix = options.slotPrefix ?? 'slot_';
   const slotExtension = options.slotExtension ?? '.bsav';
   const compression = options.compression ?? 'gzip';
+  const defaultIncludeChecksum = options.includeChecksum ?? true;
   const now = options.now ?? (() => Date.now());
 
   const resolveSlotKey = (slotId: string): string => {
@@ -383,17 +396,23 @@ export function createGameSaveCoordinator<
       };
     }
 
-    const checksumRes = Snapshot.checksum(runtime);
-    if (!checksumRes.ok) {
-      const msg = `Ritmo Snapshot.checksum failed (${checksumRes.error._tag})`;
-      logger?.error(msg, { slotId, error: checksumRes.error });
-      return {
-        ok: false,
-        slotId,
-        error: 'snapshot_failed',
-        snapshotError: checksumRes.error,
-        message: msg,
-      };
+    const shouldIncludeChecksum =
+      opts.includeChecksum ?? defaultIncludeChecksum;
+    let worldChecksum: string | undefined;
+    if (shouldIncludeChecksum) {
+      const checksumRes = Snapshot.checksum(runtime);
+      if (!checksumRes.ok) {
+        const msg = `Ritmo Snapshot.checksum failed (${checksumRes.error._tag})`;
+        logger?.error(msg, { slotId, error: checksumRes.error });
+        return {
+          ok: false,
+          slotId,
+          error: 'snapshot_failed',
+          snapshotError: checksumRes.error,
+          message: msg,
+        };
+      }
+      worldChecksum = checksumRes.value;
     }
 
     const storageKey = resolveSlotKey(slotId);
@@ -409,7 +428,7 @@ export function createGameSaveCoordinator<
         ...(snapshot.schema !== undefined
           ? { schemaFingerprint: snapshot.schema }
           : {}),
-        checksum: checksumRes.value,
+        ...(worldChecksum !== undefined ? { checksum: worldChecksum } : {}),
         ...(opts.label !== undefined ? { label: opts.label } : {}),
         ...(opts.playtimeSteps !== undefined
           ? { playtimeSteps: opts.playtimeSteps }
@@ -435,7 +454,7 @@ export function createGameSaveCoordinator<
       storageKey,
       bytesWritten: writeRes.bytesWritten,
       gameVersion: snapshot.gameVersion,
-      worldChecksum: checksumRes.value,
+      ...(worldChecksum !== undefined ? { worldChecksum } : {}),
     });
 
     return {
@@ -444,7 +463,7 @@ export function createGameSaveCoordinator<
       storageKey,
       bytesWritten: writeRes.bytesWritten,
       ...(writeRes.crc32 !== undefined ? { crc32: writeRes.crc32 } : {}),
-      worldChecksum: checksumRes.value,
+      ...(worldChecksum !== undefined ? { worldChecksum } : {}),
       gameVersion: snapshot.gameVersion,
       ...(snapshot.schema !== undefined
         ? { schemaFingerprint: snapshot.schema }

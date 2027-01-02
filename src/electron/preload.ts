@@ -124,11 +124,65 @@ const desktopBridge: BroughtDesktopBridge = Object.freeze({
         string | null
       >;
     },
+    readBytes(key: string): Promise<Uint8Array | null> {
+      return ipcRenderer
+        .invoke(BROUGHT_IPC_CHANNELS.storageReadBytes, String(key))
+        .then((result: unknown) => {
+          if (result === null || result === undefined) {
+            return null;
+          }
+          if (result instanceof Uint8Array) {
+            return result;
+          }
+          if (result instanceof ArrayBuffer) {
+            return new Uint8Array(result);
+          }
+          if (ArrayBuffer.isView(result)) {
+            return new Uint8Array(result.buffer, result.byteOffset, result.byteLength);
+          }
+          return null;
+        });
+    },
+    readBackupBytes(key: string): Promise<Uint8Array | null> {
+      return ipcRenderer
+        .invoke(BROUGHT_IPC_CHANNELS.storageReadBackupBytes, String(key))
+        .then((result: unknown) => {
+          if (result === null || result === undefined) {
+            return null;
+          }
+          if (result instanceof Uint8Array) {
+            return result;
+          }
+          if (result instanceof ArrayBuffer) {
+            return new Uint8Array(result);
+          }
+          if (ArrayBuffer.isView(result)) {
+            return new Uint8Array(result.buffer, result.byteOffset, result.byteLength);
+          }
+          return null;
+        });
+    },
     write(key: string, data: string): Promise<void> {
       return ipcRenderer.invoke(
         BROUGHT_IPC_CHANNELS.storageWrite,
         String(key),
         String(data),
+      ) as Promise<void>;
+    },
+    writeBytes(key: string, data: Uint8Array): Promise<void> {
+      const raw: unknown = data;
+      const payload =
+        raw instanceof Uint8Array
+          ? raw
+          : raw instanceof ArrayBuffer
+            ? new Uint8Array(raw)
+            : ArrayBuffer.isView(raw)
+              ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+              : new Uint8Array(0);
+      return ipcRenderer.invoke(
+        BROUGHT_IPC_CHANNELS.storageWriteBytes,
+        String(key),
+        payload,
       ) as Promise<void>;
     },
     remove(key: string): Promise<void> {

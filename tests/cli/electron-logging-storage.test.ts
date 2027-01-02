@@ -24,6 +24,11 @@ import {
   createDesktopBackupSaveStore,
   createUnifiedSaveSystem,
 } from '../../src/save/index.js';
+import {
+  createMockSteamBridge,
+  createSteamCloudSaveStore,
+} from '../../src/steam/index.js';
+import type { BroughtDesktopStorageBridge } from '../../src/shared/types.js';
 
 const tempDirs: string[] = [];
 
@@ -53,7 +58,17 @@ describe('Electron Bring-style rotating line-capped logger (src/electron/logging
     expect(truncated.includes('\uFFFD')).toBe(false);
   });
 
-  it('enforces FIFO rolling line cap with amortized compaction, flush trim, and restart persistence', () => {
+  it('enforces async FIFO rolling line cap with amortized compaction, flush trim, restart persistence, and zero Atomics.wait', async () => {
+    // Source-level verification: src/electron/logging.ts must not use Atomics.wait or SharedArrayBuffer.
+    const loggingSrc = readFileSync(
+      path.resolve('src/electron/logging.ts'),
+      'utf8',
+    )
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/.*$/gm, '');
+    expect(loggingSrc).not.toMatch(/\bAtomics\.wait\b/);
+    expect(loggingSrc).not.toMatch(/\bSharedArrayBuffer\b/);
+
     const dir = makeTempDir('brought-log-writer-');
     const logPath = path.join(dir, 'engine.log');
 
@@ -63,32 +78,37 @@ describe('Electron Bring-style rotating line-capped logger (src/electron/logging
     });
 
     const batch1 = Array.from({ length: 24 }, (_, i) => `line-${i + 1}`);
-    writer.appendLines(batch1);
+    await writer.appendLines(batch1);
     // Within slack (24 <= 25), not yet compacted.
-    expect(writer.getLineCount()).toBe(24);
+    expect(await writer.getLineCount()).toBe(24);
 
     // Exceeding maxLines + slack triggers FIFO compaction to exact maxLines.
-    writer.appendLines(['line-25', 'line-26']);
-    expect(writer.getLineCount()).toBe(20);
-    expect(writer.readTail(20)[0]).toBe('line-7');
-    expect(writer.readTail(20)[19]).toBe('line-26');
+    await writer.appendLines(['line-25', 'line-26']);
+    expect(await writer.getLineCount()).toBe(20);
+    const tailAfterCompact = await writer.readTail(20);
+    expect(tailAfterCompact[0]).toBe('line-7');
+    expect(tailAfterCompact[19]).toBe('line-26');
 
-    // Add 3 more (within slack), then flush() trims strictly to 20.
-    writer.appendLines(['line-27', 'line-28', 'line-29']);
-    expect(writer.getLineCount()).toBe(23);
-    writer.flush();
-    expect(writer.getLineCount()).toBe(20);
-    expect(writer.readTail(3)).toEqual(['line-27', 'line-28', 'line-29']);
+    // Concurrent unawaited appends serialize strictly in FIFO order.
+    await Promise.all([
+      writer.appendLines(['line-27']),
+      writer.appendLines(['line-28']),
+      writer.appendLines(['line-29']),
+    ]);
+    expect(await writer.getLineCount()).toBe(23);
+    await writer.flush();
+    expect(await writer.getLineCount()).toBe(20);
+    expect(await writer.readTail(3)).toEqual(['line-27', 'line-28', 'line-29']);
 
     // Reopen a new writer on the same file: startup scan preserves cap across restarts.
     const restarted = createRotatingLineFileLogWriter(logPath, {
       maxLines: 20,
       slackLines: 2,
     });
-    expect(restarted.getLineCount()).toBe(20);
-    restarted.appendLines(['after-restart-1', 'after-restart-2', 'after-restart-3']);
-    restarted.close();
-    const tail = restarted.readTail(20);
+    expect(await restarted.getLineCount()).toBe(20);
+    await restarted.appendLines(['after-restart-1', 'after-restart-2', 'after-restart-3']);
+    await restarted.close();
+    const tail = await restarted.readTail(20);
     expect(tail).toHaveLength(20);
     expect(tail[0]).toBe('line-13');
     expect(tail[19]).toBe('after-restart-3');
@@ -159,7 +179,7 @@ describe('Electron Bring-style rotating line-capped logger (src/electron/logging
     await expect(manager.writeDiagnosticBundle('bad.exe', '{}')).rejects.toThrow();
 
     await logger.dispose();
-    manager.dispose();
+    await manager.dispose();
   });
 
   it('enforces single-owner crash.log FIFO cap via recordCrash and supports read-only crash tail when externally managed', async () => {
@@ -188,7 +208,7 @@ describe('Electron Bring-style rotating line-capped logger (src/electron/logging
     expect(tail).toHaveLength(5);
     const parsed = tail.map((line) => JSON.parse(line) as { details: { seq: number } });
     expect(parsed.map((p) => p.details.seq)).toEqual([8, 9, 10, 11, 12]);
-    manager.dispose();
+    await manager.dispose();
 
     // Reopening preserves the exact cap across restarts without clobbering.
     const reopened = createElectronLogManager(userDataDir, { crashMaxLines: 5 });
@@ -196,7 +216,7 @@ describe('Electron Bring-style rotating line-capped logger (src/electron/logging
     const afterRestart = await reopened.readTail('crash.log', 20);
     expect(afterRestart).toHaveLength(5);
     expect((JSON.parse(afterRestart[4]!) as { details: { seq: number } }).details.seq).toBe(13);
-    reopened.dispose();
+    await reopened.dispose();
 
     // When manageCrashLog: false, readTail/flush/dispose never compact or overwrite external crash.log.
     const extDir = makeTempDir('brought-crash-external-');
@@ -218,8 +238,108 @@ describe('Electron Bring-style rotating line-capped logger (src/electron/logging
     writeFileSync(extCrashPath, 'c1\nc2\nc3\nc4\n', 'utf8');
     expect(await extManager.readTail('crash.log', 10)).toEqual(['c1', 'c2', 'c3', 'c4']);
     await extManager.flush();
-    extManager.dispose();
+    await extManager.dispose();
     expect(readFileSync(extCrashPath, 'utf8')).toBe('c1\nc2\nc3\nc4\n');
+  });
+});
+
+describe('Zero-Base64 binary Electron storage (readBytes/readBackupBytes/writeBytes) & Steam Cloud write-through', () => {
+  it('stores raw binary BSAV bytes on disk (zero BSAV_B64: bloat), rotates binary .bak cleanly, reads legacy BSAV_B64:, and mirrors raw bytes from Steam Cloud', async () => {
+    const storageRoot = makeTempDir('brought-storage-binary-');
+    const storageManager = createUserDataStorageManager(storageRoot);
+
+    // 1. Direct binary round-trip with arbitrary non-UTF-8 byte values (including NUL & gzip magic).
+    const rawV1 = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xfe, 0x00, 0x42, 0x99]);
+    const rawV2 = new Uint8Array([0x42, 0x53, 0x41, 0x56, 0x01, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+
+    expect(await storageManager.readBytes('bin/world.dat')).toBeNull();
+    expect(await storageManager.readBackupBytes('bin/world.dat')).toBeNull();
+
+    await storageManager.writeBytes('bin/world.dat', rawV1);
+    expect(await storageManager.readBytes('bin/world.dat')).toEqual(rawV1);
+    expect(await storageManager.readBackupBytes('bin/world.dat')).toBeNull();
+
+    // Second write rotates rawV1 into binary .bak atomically.
+    await storageManager.writeBytes('bin/world.dat', rawV2);
+    expect(await storageManager.readBytes('bin/world.dat')).toEqual(rawV2);
+    expect(await storageManager.readBackupBytes('bin/world.dat')).toEqual(rawV1);
+
+    // Traversal rejection on binary endpoints.
+    await expect(storageManager.readBytes('../escape.bin')).rejects.toThrow();
+    await expect(storageManager.readBackupBytes('../escape.bin')).rejects.toThrow();
+    await expect(storageManager.writeBytes('../escape.bin', rawV1)).rejects.toThrow();
+
+    // 2. UnifiedSaveSystem over Electron storage writes raw BSAV magic (NOT BSAV_B64:) and recovers gzipped binary .bak!
+    const desktopStore = createDesktopBackupSaveStore(storageManager);
+    const saveSystem = createUnifiedSaveSystem({
+      store: desktopStore,
+      defaultCompression: 'gzip',
+    });
+
+    expect((await saveSystem.saveEnvelope('hero.bsav', { level: 1, hp: 50 })).ok).toBe(true);
+    expect((await saveSystem.saveEnvelope('hero.bsav', { level: 2, hp: 99 })).ok).toBe(true);
+
+    const diskBytes = readFileSync(path.join(storageRoot, 'hero.bsav'));
+    // Must begin with raw ASCII "BSAV" (0x42 0x53 0x41 0x56), NOT "BSAV_B64:"!
+    expect(diskBytes.subarray(0, 4).toString('ascii')).toBe('BSAV');
+    expect(diskBytes.subarray(0, 9).toString('ascii')).not.toBe('BSAV_B64:');
+
+    const bakBytes = readFileSync(path.join(storageRoot, 'hero.bsav.bak'));
+    expect(bakBytes.subarray(0, 4).toString('ascii')).toBe('BSAV');
+
+    // Corrupt primary with invalid binary bytes -> lossless recovery from binary gzipped .bak!
+    writeFileSync(path.join(storageRoot, 'hero.bsav'), Buffer.from([0x00, 0xff, 0x13, 0x37]));
+    const recovered = await saveSystem.loadEnvelope<{ level: number; hp: number }>('hero.bsav');
+    expect(recovered.ok).toBe(true);
+    if (recovered.ok) {
+      expect(recovered.loadedFromBackup).toBe(true);
+      expect(recovered.data.snapshot).toEqual({ level: 1, hp: 50 });
+    }
+
+    // 3. Backward-compatibility: legacy BSAV_B64: files written by Brought 0.2.2 still read cleanly via readBytes!
+    await storageManager.write('legacy-b64.bin', 'BSAV_B64:AQIDBA==');
+    expect(await desktopStore.readBytes('legacy-b64.bin')).toEqual(new Uint8Array([1, 2, 3, 4]));
+
+    // 4. Steam Cloud writeThroughLocal mirrors raw binary BSAV bytes directly to Electron disk (no double Base64!).
+    const mockSteam = createMockSteamBridge({ cloudEnabled: true });
+    const steamStore = createSteamCloudSaveStore({
+      bridge: mockSteam,
+      fallback: desktopStore,
+      prefix: 'saves/',
+      writeThroughLocal: true,
+    });
+    const steamSaves = createUnifiedSaveSystem({
+      store: steamStore,
+      defaultCompression: 'gzip',
+    });
+    expect((await steamSaves.saveEnvelope('cloud-slot.bsav', { gold: 777 })).ok).toBe(true);
+    // Steam Cloud stores BSAV_B64: (UTF-8 IPC), while Electron local fallback stores raw binary BSAV!
+    expect(mockSteam.getCloudFilesSnapshot()['saves/cloud-slot.bsav']?.startsWith('BSAV_B64:')).toBe(true);
+    const localMirrored = readFileSync(path.join(storageRoot, 'cloud-slot.bsav'));
+    expect(localMirrored.subarray(0, 4).toString('ascii')).toBe('BSAV');
+    expect(localMirrored.subarray(0, 9).toString('ascii')).not.toBe('BSAV_B64:');
+
+    // 5. Custom string-only desktop mock (no readBytes/writeBytes) still falls back cleanly.
+    const stringDisk = new Map<string, string>();
+    const stringOnlyBridge: BroughtDesktopStorageBridge = {
+      read: async (k) => stringDisk.get(k) ?? null,
+      write: async (k, v) => {
+        stringDisk.set(k, v);
+      },
+      remove: async (k) => {
+        stringDisk.delete(k);
+      },
+      list: async () => [...stringDisk.keys()],
+      revealDir: async () => false,
+    };
+    const fallbackStore = createDesktopBackupSaveStore(stringOnlyBridge);
+    await fallbackStore.writeBytesWithBackup('str.bin', new Uint8Array([9, 8, 7]));
+    expect(stringDisk.get('str.bin')?.startsWith('BSAV_B64:')).toBe(true);
+    expect(await fallbackStore.readBytes('str.bin')).toEqual(new Uint8Array([9, 8, 7]));
+
+    // IPC channels include binary readBytes/writeBytes endpoints.
+    expect(BROUGHT_IPC_CHANNELS.storageReadBytes).toBe('brought:storage:readBytes');
+    expect(BROUGHT_IPC_CHANNELS.storageWriteBytes).toBe('brought:storage:writeBytes');
   });
 });
 

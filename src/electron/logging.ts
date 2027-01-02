@@ -3,11 +3,19 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import {
+  appendFile,
+  mkdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 import type {
   BroughtDesktopLogBridge,
@@ -21,23 +29,14 @@ const DEFAULT_MAX_LINE_BYTES = 4096;
 const DEFAULT_CRASH_MAX_LINE_BYTES = 16_384;
 const DEFAULT_MAX_DIAGNOSTIC_BYTES = 16 * 1024 * 1024;
 const TMP_MARKER = '.brought-log-tmp.';
-const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 let logTmpCounter = 0;
 
-function sleepSyncMs(ms: number): void {
-  try {
-    Atomics.wait(SYNC_SLEEP_BUFFER, 0, 0, ms);
-  } catch {
-    // Ignore when Atomics.wait is disallowed.
-  }
-}
-
-function renameSyncWithWindowsRetry(src: string, dest: string): void {
+async function renameWithWindowsRetry(src: string, dest: string): Promise<void> {
   const maxAttempts = process.platform === 'win32' ? 6 : 1;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      renameSync(src, dest);
+      await rename(src, dest);
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -45,7 +44,7 @@ function renameSyncWithWindowsRetry(src: string, dest: string): void {
         attempt + 1 < maxAttempts &&
         (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY')
       ) {
-        sleepSyncMs(10 * (attempt + 1));
+        await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
         continue;
       }
       throw err;
@@ -102,18 +101,43 @@ function splitNonEmptyLines(content: string): string[] {
   return raw;
 }
 
-function writeAtomicUtf8Sync(filePath: string, content: string): void {
+async function writeAtomicUtf8(filePath: string, content: string): Promise<void> {
+  const tmpPath = `${filePath}${TMP_MARKER}${process.pid}.${++logTmpCounter}`;
+  try {
+    await writeFile(tmpPath, content, 'utf8');
+    await renameWithWindowsRetry(tmpPath, filePath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Synchronous crash-only atomic write used exclusively by `recordCrash` inside
+ * `uncaughtException` handlers where the process may exit immediately.
+ * Never uses `Atomics.wait` — falls back cleanly to direct write on Windows lock contention.
+ */
+function writeCrashFileSyncBestEffort(filePath: string, content: string): void {
   const tmpPath = `${filePath}${TMP_MARKER}${process.pid}.${++logTmpCounter}`;
   try {
     writeFileSync(tmpPath, content, 'utf8');
-    renameSyncWithWindowsRetry(tmpPath, filePath);
-  } catch (err) {
+    try {
+      renameSync(tmpPath, filePath);
+    } catch {
+      try {
+        rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup failure.
+      }
+      writeFileSync(filePath, content, 'utf8');
+    }
+  } catch {
     try {
       rmSync(tmpPath, { force: true });
     } catch {
       // Ignore cleanup failure.
     }
-    throw err;
+    writeFileSync(filePath, content, 'utf8');
   }
 }
 
@@ -130,7 +154,8 @@ export interface RotatingLineFileLogWriterOptions {
 }
 
 /**
- * Bring-inspired single-file FIFO line-capped log writer.
+ * Bring-inspired single-file async FIFO line-capped log writer backed by
+ * `node:fs/promises` and a serialized async queue (zero main-process blocking).
  *
  * Maintains an exact line cap across restarts via startup line scan,
  * amortized compaction during appends (`maxLines + slackLines`), and exact
@@ -139,20 +164,21 @@ export interface RotatingLineFileLogWriterOptions {
 export interface RotatingLineFileLogWriter {
   readonly filePath: string;
   readonly maxLines: number;
-  /** Append one or more sanitized single-line log entries. */
-  appendLines(lines: readonly string[]): void;
+  /** Append one or more sanitized single-line log entries asynchronously. */
+  appendLines(lines: readonly string[]): Promise<void>;
   /** Enforce exact `maxLines` cap on disk immediately. */
-  flush(): void;
+  flush(): Promise<void>;
   /** Read up to the newest `maxLines` lines from disk. */
-  readTail(maxLines?: number): readonly string[];
+  readTail(maxLines?: number): Promise<readonly string[]>;
   /** Return the current tracked line count on disk. */
-  getLineCount(): number;
+  getLineCount(): Promise<number>;
   /** Flush and trim cleanly on shutdown. */
-  close(): void;
+  close(): Promise<void>;
 }
 
 /**
- * Creates a Bring-style FIFO rolling line-capped file log writer.
+ * Creates a Bring-style async FIFO rolling line-capped file log writer using
+ * `node:fs/promises` with a serialized FIFO queue and non-blocking retry.
  */
 export function createRotatingLineFileLogWriter(
   filePath: string,
@@ -168,85 +194,98 @@ export function createRotatingLineFileLogWriter(
 
   let lineCount = 0;
   let initialized = false;
+  let queue: Promise<unknown> = Promise.resolve();
 
-  const ensureInitialized = (): void => {
+  const enqueue = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = queue.then(fn, fn);
+    queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const ensureInitialized = async (): Promise<void> => {
     if (initialized) {
       return;
     }
     initialized = true;
-    mkdirSync(path.dirname(resolvedPath), { recursive: true });
-    if (existsSync(resolvedPath)) {
-      try {
-        const existing = readFileSync(resolvedPath, 'utf8');
-        lineCount = splitNonEmptyLines(existing).length;
-      } catch {
-        lineCount = 0;
-      }
+    await mkdir(path.dirname(resolvedPath), { recursive: true });
+    try {
+      const existing = await readFile(resolvedPath, 'utf8');
+      lineCount = splitNonEmptyLines(existing).length;
+    } catch {
+      lineCount = 0;
     }
   };
 
-  const compactToExactCap = (): void => {
-    ensureInitialized();
-    if (!existsSync(resolvedPath) || lineCount <= maxLines) {
+  const compactToExactCap = async (forceDiskScan: boolean = false): Promise<void> => {
+    await ensureInitialized();
+    if (!forceDiskScan && lineCount <= maxLines) {
       return;
     }
     try {
-      const content = readFileSync(resolvedPath, 'utf8');
+      const content = await readFile(resolvedPath, 'utf8');
       const lines = splitNonEmptyLines(content);
-      const kept = lines.length > maxLines ? lines.slice(lines.length - maxLines) : lines;
+      if (lines.length <= maxLines) {
+        lineCount = lines.length;
+        return;
+      }
+      const kept = lines.slice(lines.length - maxLines);
       const payload = kept.length > 0 ? `${kept.join('\n')}\n` : '';
-      writeAtomicUtf8Sync(resolvedPath, payload);
+      await writeAtomicUtf8(resolvedPath, payload);
       lineCount = kept.length;
     } catch {
-      // Never throw from log compaction.
+      // Never throw from log compaction (including ENOENT).
     }
   };
 
-  const appendLines = (lines: readonly string[]): void => {
+  const appendLines = (lines: readonly string[]): Promise<void> => {
     if (lines.length === 0) {
-      return;
+      return Promise.resolve();
     }
-    ensureInitialized();
     const sanitized = lines.map((line) => sanitizeSingleLogLine(line, maxLineBytes));
-    try {
-      appendFileSync(resolvedPath, `${sanitized.join('\n')}\n`, 'utf8');
-      lineCount += sanitized.length;
-      if (lineCount > maxLines + slackLines) {
-        compactToExactCap();
+    return enqueue(async () => {
+      await ensureInitialized();
+      try {
+        await appendFile(resolvedPath, `${sanitized.join('\n')}\n`, 'utf8');
+        lineCount += sanitized.length;
+        if (lineCount > maxLines + slackLines) {
+          await compactToExactCap();
+        }
+      } catch {
+        // Never throw from log append.
       }
-    } catch {
-      // Never throw from log append.
-    }
+    });
   };
 
-  const flush = (): void => {
-    compactToExactCap();
-  };
+  const flush = (): Promise<void> => enqueue(() => compactToExactCap());
 
-  const readTail = (limit: number = maxLines): readonly string[] => {
-    ensureInitialized();
+  const readTail = (limit: number = maxLines): Promise<readonly string[]> => {
     const cap = Math.max(0, Math.floor(limit));
-    if (cap === 0 || !existsSync(resolvedPath)) {
-      return [];
-    }
-    try {
-      const content = readFileSync(resolvedPath, 'utf8');
-      const lines = splitNonEmptyLines(content);
-      lineCount = lines.length;
-      return lines.length > cap ? lines.slice(lines.length - cap) : lines;
-    } catch {
-      return [];
-    }
+    return enqueue(async () => {
+      await ensureInitialized();
+      if (cap === 0) {
+        return [];
+      }
+      try {
+        const content = await readFile(resolvedPath, 'utf8');
+        const lines = splitNonEmptyLines(content);
+        lineCount = lines.length;
+        return lines.length > cap ? lines.slice(lines.length - cap) : lines;
+      } catch {
+        return [];
+      }
+    });
   };
 
-  const getLineCount = (): number => {
-    ensureInitialized();
-    return lineCount;
-  };
+  const getLineCount = (): Promise<number> =>
+    enqueue(async () => {
+      await ensureInitialized();
+      return lineCount;
+    });
 
-  const close = (): void => {
-    compactToExactCap();
-  };
+  const close = (): Promise<void> => enqueue(() => compactToExactCap());
 
   return {
     filePath: resolvedPath,
@@ -346,18 +385,23 @@ export interface ElectronLogManager extends BroughtDesktopLogBridge {
   readonly engineLog: RotatingLineFileLogWriter;
   readonly crashLog: RotatingLineFileLogWriter;
   /**
-   * Appends a structured single-line NDJSON crash record to `userData/logs/crash.log`
-   * and immediately enforces `crashMaxLines`. Never throws.
+   * Synchronously appends a structured single-line NDJSON crash record to
+   * `userData/logs/crash.log` and enforces `crashMaxLines` (safe inside
+   * `uncaughtException` handlers). Never throws and never blocks with `Atomics.wait`.
    */
   recordCrash(entry: CrashLogEntry): string | null;
   readTail(fileName: string, maxLines?: number): Promise<readonly string[]>;
   /** Flush and trim all log files cleanly on shutdown. */
-  dispose(): void;
+  dispose(): Promise<void>;
 }
 
 /**
  * Creates a Bring-style Electron main-process log & diagnostic bundle manager rooted at
  * `userDataDir` (`logs/engine.log`, `logs/crash.log`, and `diagnostics/*.json`).
+ *
+ * Uses true async `node:fs/promises` + serialized queues for all regular logging,
+ * rotation/compaction, tail reads, and diagnostic bundle writes (zero `Atomics.wait`),
+ * while keeping `recordCrash` synchronous so fatal `uncaughtException` logs survive exit.
  */
 export function createElectronLogManager(
   userDataDir: string,
@@ -368,6 +412,7 @@ export function createElectronLogManager(
   const diagnosticsDir = path.join(resolvedRoot, 'diagnostics');
   const maxDiagnosticBytes = options.maxDiagnosticBytes ?? DEFAULT_MAX_DIAGNOSTIC_BYTES;
   const manageCrashLog = options.manageCrashLog ?? true;
+  const crashMaxLines = Math.max(1, Math.floor(options.crashMaxLines ?? DEFAULT_CRASH_MAX_LINES));
   const crashMaxLineBytes = Math.max(
     options.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES,
     DEFAULT_CRASH_MAX_LINE_BYTES,
@@ -378,8 +423,9 @@ export function createElectronLogManager(
     maxLines: options.engineMaxLines ?? DEFAULT_ENGINE_MAX_LINES,
     maxLineBytes: options.maxLineBytes,
   });
-  const crashLog = createRotatingLineFileLogWriter(path.join(logsDir, 'crash.log'), {
-    maxLines: options.crashMaxLines ?? DEFAULT_CRASH_MAX_LINES,
+  const crashPath = path.join(logsDir, 'crash.log');
+  const crashLog = createRotatingLineFileLogWriter(crashPath, {
+    maxLines: crashMaxLines,
     maxLineBytes: crashMaxLineBytes,
   });
 
@@ -410,9 +456,22 @@ export function createElectronLogManager(
         };
         jsonLine = JSON.stringify(compact).replace(/[\u2028\u2029]/g, ' ');
       }
-      crashLog.appendLines([jsonLine]);
-      crashLog.flush();
-      return `${jsonLine}\n`;
+      const sanitized = sanitizeSingleLogLine(jsonLine, crashMaxLineBytes);
+      mkdirSync(logsDir, { recursive: true });
+      appendFileSync(crashPath, `${sanitized}\n`, 'utf8');
+
+      // Enforce exact crashMaxLines cap synchronously without Atomics.wait.
+      try {
+        const existing = readFileSync(crashPath, 'utf8');
+        const lines = splitNonEmptyLines(existing);
+        if (lines.length > crashMaxLines) {
+          const kept = lines.slice(lines.length - crashMaxLines);
+          writeCrashFileSyncBestEffort(crashPath, `${kept.join('\n')}\n`);
+        }
+      } catch {
+        // Never throw during crash recording.
+      }
+      return `${sanitized}\n`;
     } catch {
       return null;
     }
@@ -433,16 +492,16 @@ export function createElectronLogManager(
         hasUrgent = true;
       }
     }
-    engineLog.appendLines(lines);
+    await engineLog.appendLines(lines);
     if (hasUrgent) {
-      engineLog.flush();
+      await engineLog.flush();
     }
   };
 
   const flush = async (): Promise<void> => {
-    engineLog.flush();
+    await engineLog.flush();
     if (manageCrashLog) {
-      crashLog.flush();
+      await crashLog.flush();
     }
   };
 
@@ -456,35 +515,47 @@ export function createElectronLogManager(
       return [];
     }
     if (safeName === 'engine.log') {
-      engineLog.flush();
+      await engineLog.flush();
       return engineLog.readTail(cap);
     }
     if (safeName === 'crash.log') {
       if (manageCrashLog) {
-        crashLog.flush();
+        await crashLog.flush();
         return crashLog.readTail(cap);
       }
-      const crashPath = path.join(logsDir, 'crash.log');
-      if (!existsSync(crashPath)) {
-        return [];
+      try {
+        const content = await readFile(crashPath, 'utf8');
+        const lines = splitNonEmptyLines(content);
+        return lines.length > cap ? lines.slice(lines.length - cap) : lines;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          return [];
+        }
+        throw err;
       }
-      const lines = splitNonEmptyLines(readFileSync(crashPath, 'utf8'));
-      return lines.length > cap ? lines.slice(lines.length - cap) : lines;
     }
 
     if (!existsSync(logsDir)) {
       return [];
     }
-    const realLogsDir = realpathSync(logsDir);
+    const realLogsDir = await realpath(logsDir);
     const candidate = path.resolve(realLogsDir, safeName);
-    if (!isWithinDir(realLogsDir, candidate) || !existsSync(candidate)) {
+    if (!isWithinDir(realLogsDir, candidate)) {
       return [];
     }
-    const realCandidate = realpathSync(candidate);
+    let realCandidate: string;
+    try {
+      realCandidate = await realpath(candidate);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return [];
+      }
+      throw err;
+    }
     if (!isWithinDir(realLogsDir, realCandidate)) {
       throw new Error('Log file path escapes userData/logs directory.');
     }
-    const lines = splitNonEmptyLines(readFileSync(realCandidate, 'utf8'));
+    const lines = splitNonEmptyLines(await readFile(realCandidate, 'utf8'));
     return lines.length > cap ? lines.slice(lines.length - cap) : lines;
   };
 
@@ -503,32 +574,32 @@ export function createElectronLogManager(
       );
     }
 
-    mkdirSync(diagnosticsDir, { recursive: true });
-    const realDiagnosticsDir = realpathSync(diagnosticsDir);
+    await mkdir(diagnosticsDir, { recursive: true });
+    const realDiagnosticsDir = await realpath(diagnosticsDir);
     const targetPath = path.resolve(realDiagnosticsDir, safeName);
     if (!isWithinDir(realDiagnosticsDir, targetPath)) {
       throw new Error('Diagnostic bundle path escapes userData/diagnostics directory.');
     }
-    writeAtomicUtf8Sync(targetPath, jsonContent);
+    await writeAtomicUtf8(targetPath, jsonContent);
     return targetPath;
   };
 
   const revealDir = async (kind: 'logs' | 'diagnostics' = 'logs'): Promise<boolean> => {
     const targetDir = kind === 'diagnostics' ? diagnosticsDir : logsDir;
-    mkdirSync(targetDir, { recursive: true });
+    await mkdir(targetDir, { recursive: true });
     if (!options.openDir) {
       return false;
     }
-    return Boolean(await options.openDir(realpathSync(targetDir)));
+    return Boolean(await options.openDir(await realpath(targetDir)));
   };
 
   const revealLogsDir = (): Promise<boolean> => revealDir('logs');
   const revealDiagnosticsDir = (): Promise<boolean> => revealDir('diagnostics');
 
-  const dispose = (): void => {
-    engineLog.close();
+  const dispose = async (): Promise<void> => {
+    await engineLog.close();
     if (manageCrashLog) {
-      crashLog.close();
+      await crashLog.close();
     }
   };
 

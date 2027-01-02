@@ -15,6 +15,9 @@ import {
 
 const SLOT_STORAGE_PREFIX = 'slots/';
 const BINARY_STRING_PREFIX = 'BSAV_B64:';
+const BINARY_STRING_PREFIX_BYTES = new Uint8Array([
+  0x42, 0x53, 0x41, 0x56, 0x5f, 0x42, 0x36, 0x34, 0x3a,
+]);
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
 
@@ -61,6 +64,24 @@ function decodeStorageStringToBytes(raw: string): Uint8Array {
     return base64ToBytes(raw.slice(BINARY_STRING_PREFIX.length));
   }
   return textEncoder.encode(raw);
+}
+
+function unwrapLegacyBase64Bytes(bytes: Uint8Array): Uint8Array {
+  if (bytes.byteLength >= BINARY_STRING_PREFIX_BYTES.byteLength) {
+    let matches = true;
+    for (let i = 0; i < BINARY_STRING_PREFIX_BYTES.byteLength; i++) {
+      if (bytes[i] !== BINARY_STRING_PREFIX_BYTES[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      return base64ToBytes(
+        textDecoder.decode(bytes.subarray(BINARY_STRING_PREFIX_BYTES.byteLength)),
+      );
+    }
+  }
+  return bytes;
 }
 
 function parseSlotEnvelope<TSnapshot>(
@@ -785,12 +806,17 @@ export function createDesktopBackupSaveStore(
   bridge: BroughtDesktopStorageBridge,
   options: DesktopBackupSaveStoreOptions = {},
 ): BackupSaveStore {
-  // When the Electron bridge natively manages `.bak` rotation (indicated by `readBackup`
-  // or `readWithMeta`), rely on Electron's atomic fsync `.bak` rotation rather than writing
-  // synthetic `.bak` keys (which Electron's path jail intentionally reserves).
+  // When the Electron bridge natively manages `.bak` rotation (indicated by `readBackup`,
+  // `readBackupBytes`, or `readWithMeta`), rely on Electron's atomic fsync `.bak` rotation
+  // rather than writing synthetic `.bak` keys (which Electron's path jail intentionally reserves).
   const hasNativeBackup =
-    typeof bridge.readBackup === 'function' || typeof bridge.readWithMeta === 'function';
+    typeof bridge.readBackup === 'function' ||
+    typeof bridge.readBackupBytes === 'function' ||
+    typeof bridge.readWithMeta === 'function';
   const manageBackupKeys = options.manageBackupKeys ?? !hasNativeBackup;
+  const hasNativeReadBytes = typeof bridge.readBytes === 'function';
+  const hasNativeReadBackupBytes = typeof bridge.readBackupBytes === 'function';
+  const hasNativeWriteBytes = typeof bridge.writeBytes === 'function';
 
   const readRaw = (key: string): Promise<string | null> => bridge.read(key);
   const writeRaw = (key: string, data: string): Promise<void> =>
@@ -836,6 +862,54 @@ export function createDesktopBackupSaveStore(
     }
   };
 
+  const readBytes = async (key: string): Promise<Uint8Array | null> => {
+    if (hasNativeReadBytes) {
+      const rawBytes = await bridge.readBytes!(key);
+      return rawBytes === null ? null : unwrapLegacyBase64Bytes(rawBytes);
+    }
+    const raw = await readRaw(key);
+    return raw === null ? null : decodeStorageStringToBytes(raw);
+  };
+
+  const readBackupBytes = async (key: string): Promise<Uint8Array | null> => {
+    if (hasNativeReadBackupBytes) {
+      const rawBytes = await bridge.readBackupBytes!(key);
+      return rawBytes === null ? null : unwrapLegacyBase64Bytes(rawBytes);
+    }
+    if (manageBackupKeys && hasNativeReadBytes) {
+      const rawBytes = await bridge.readBytes!(getBackupSaveKey(key));
+      return rawBytes === null ? null : unwrapLegacyBase64Bytes(rawBytes);
+    }
+    const raw = await readBackup(key);
+    return raw === null ? null : decodeStorageStringToBytes(raw);
+  };
+
+  const writeBytesRaw = async (key: string, data: Uint8Array): Promise<void> => {
+    if (hasNativeWriteBytes) {
+      await bridge.writeBytes!(key, data);
+      return;
+    }
+    await writeRaw(key, encodeBytesAsStorageString(data));
+  };
+
+  const writeBytesWithBackup = async (
+    key: string,
+    data: Uint8Array,
+    createBackup: boolean = true,
+  ): Promise<void> => {
+    if (hasNativeWriteBytes) {
+      if (createBackup && manageBackupKeys) {
+        const existing = await readBytes(key);
+        if (existing !== null) {
+          await bridge.writeBytes!(getBackupSaveKey(key), existing);
+        }
+      }
+      await bridge.writeBytes!(key, data);
+      return;
+    }
+    await writeWithBackup(key, encodeBytesAsStorageString(data), createBackup);
+  };
+
   return {
     isHeadless: false,
     backend: 'desktop',
@@ -846,24 +920,10 @@ export function createDesktopBackupSaveStore(
     readBackup,
     writeWithBackup,
     removeWithBackup,
-    async readBytes(key: string): Promise<Uint8Array | null> {
-      const raw = await readRaw(key);
-      return raw === null ? null : decodeStorageStringToBytes(raw);
-    },
-    async readBackupBytes(key: string): Promise<Uint8Array | null> {
-      const raw = await readBackup(key);
-      return raw === null ? null : decodeStorageStringToBytes(raw);
-    },
-    async writeBytesRaw(key: string, data: Uint8Array): Promise<void> {
-      await writeRaw(key, encodeBytesAsStorageString(data));
-    },
-    async writeBytesWithBackup(
-      key: string,
-      data: Uint8Array,
-      createBackup: boolean = true,
-    ): Promise<void> {
-      await writeWithBackup(key, encodeBytesAsStorageString(data), createBackup);
-    },
+    readBytes,
+    readBackupBytes,
+    writeBytesRaw,
+    writeBytesWithBackup,
     revealStorageDir: () => bridge.revealDir(),
     ...buildSlotMethods(readRaw, readBackup, writeWithBackup, removeWithBackup, listKeys),
   };

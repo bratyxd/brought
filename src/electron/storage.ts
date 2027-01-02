@@ -70,6 +70,9 @@ export interface UserDataStorageManager extends BroughtDesktopStorageBridge {
   readonly rootDir: string;
   readWithMeta(key: string): Promise<BroughtDesktopStorageReadMeta>;
   readBackup(key: string): Promise<string | null>;
+  readBytes(key: string): Promise<Uint8Array | null>;
+  readBackupBytes(key: string): Promise<Uint8Array | null>;
+  writeBytes(key: string, data: Uint8Array): Promise<void>;
 }
 
 function isWithinDir(root: string, candidate: string): boolean {
@@ -206,14 +209,25 @@ async function renameWithWindowsRetry(src: string, dest: string): Promise<void> 
   }
 }
 
-async function writeAndSyncFile(filePath: string, payload: string): Promise<void> {
+async function writeAndSyncFile(
+  filePath: string,
+  payload: string | Uint8Array,
+): Promise<void> {
   const handle = await open(filePath, 'w');
   try {
-    await handle.writeFile(payload, 'utf8');
+    if (typeof payload === 'string') {
+      await handle.writeFile(payload, 'utf8');
+    } else {
+      await handle.writeFile(payload);
+    }
     await handle.sync();
   } finally {
     await handle.close();
   }
+}
+
+function bufferToStandaloneUint8Array(buf: Buffer): Uint8Array {
+  return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
 }
 
 /**
@@ -364,6 +378,43 @@ export function createUserDataStorageManager(
     }
   };
 
+  const readBytes = async (rawKey: string): Promise<Uint8Array | null> => {
+    const { fullPath } = resolveKeyPath(rawKey);
+    if (!existsSync(resolvedRoot)) {
+      return null;
+    }
+    const realRoot = await realpath(resolvedRoot);
+    await assertNoSymlinkEscape(fullPath, realRoot);
+
+    try {
+      return bufferToStandaloneUint8Array(await readFile(fullPath));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    }
+  };
+
+  const readBackupBytes = async (rawKey: string): Promise<Uint8Array | null> => {
+    const { fullPath } = resolveKeyPath(rawKey);
+    if (!existsSync(resolvedRoot)) {
+      return null;
+    }
+    const realRoot = await realpath(resolvedRoot);
+    const bakPath = `${fullPath}${INTERNAL_BACKUP_SUFFIX}`;
+    await assertNoSymlinkEscape(bakPath, realRoot);
+
+    try {
+      return bufferToStandaloneUint8Array(await readFile(bakPath));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return null;
+      }
+      throw err;
+    }
+  };
+
   const readWithMeta = async (rawKey: string): Promise<BroughtDesktopStorageReadMeta> => {
     const { fullPath } = resolveKeyPath(rawKey);
     if (!existsSync(resolvedRoot)) {
@@ -402,11 +453,11 @@ export function createUserDataStorageManager(
     }
   };
 
-  const write = async (rawKey: string, data: string): Promise<void> => {
-    if (typeof data !== 'string') {
-      throw new Error('Storage payload must be a UTF-8 string.');
-    }
-    const byteLength = Buffer.byteLength(data, 'utf8');
+  const writeAtomicPayload = async (
+    rawKey: string,
+    payload: string | Uint8Array,
+    byteLength: number,
+  ): Promise<void> => {
     if (byteLength > maxBytes) {
       throw new Error(`Storage payload (${byteLength} bytes) exceeds maximum (${maxBytes} bytes).`);
     }
@@ -425,7 +476,7 @@ export function createUserDataStorageManager(
 
       try {
         // 1. Write and fsync new payload into sibling temp file first.
-        await writeAndSyncFile(tmpPath, data);
+        await writeAndSyncFile(tmpPath, payload);
 
         // 2. Rotate existing valid file into `.bak` atomically before replacing target.
         if (existsSync(fullPath)) {
@@ -441,6 +492,20 @@ export function createUserDataStorageManager(
         throw err;
       }
     });
+  };
+
+  const write = async (rawKey: string, data: string): Promise<void> => {
+    if (typeof data !== 'string') {
+      throw new Error('Storage payload must be a UTF-8 string.');
+    }
+    await writeAtomicPayload(rawKey, data, Buffer.byteLength(data, 'utf8'));
+  };
+
+  const writeBytes = async (rawKey: string, data: Uint8Array): Promise<void> => {
+    if (!(data instanceof Uint8Array)) {
+      throw new Error('Storage binary payload must be a Uint8Array.');
+    }
+    await writeAtomicPayload(rawKey, data, data.byteLength);
   };
 
   const remove = async (rawKey: string): Promise<void> => {
@@ -517,7 +582,10 @@ export function createUserDataStorageManager(
     read,
     readWithMeta,
     readBackup,
+    readBytes,
+    readBackupBytes,
     write,
+    writeBytes,
     remove,
     list,
     revealDir,

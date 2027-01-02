@@ -2,6 +2,7 @@ import type {
   BroughtDesktopBridge,
   BroughtDesktopLogBridge,
 } from '../shared/types';
+import type { LogWorkerFormatter, LogWorkerOptions } from './worker';
 
 export type {
   BroughtDesktopLogBridge,
@@ -167,6 +168,15 @@ export interface BroughtLoggerOptions {
   readonly now?: () => number;
   /** Optional callback notified when a sink throws during `write`/`flush`/`dispose`. */
   readonly onSinkError?: (error: unknown, sink: LogSink) => void;
+  /**
+   * Optional inline Blob Web Worker offload for non-urgent log formatting and
+   * privacy redaction (`trace`/`debug`/`info`/`warn`). Defaults to `false` so
+   * synchronous `ringBuffer` reads & Node tests stay immediately observable;
+   * pass `true`, {@link LogWorkerOptions}, or a {@link LogWorkerFormatter} to
+   * offload formatting/redaction off the gameplay main thread while keeping
+   * `error`/`fatal` synchronous and crash-safe.
+   */
+  readonly worker?: boolean | LogWorkerOptions | LogWorkerFormatter;
 }
 
 /**
@@ -182,6 +192,8 @@ export interface BroughtLogger {
   readonly category: string;
   /** `true` for the zero-side-effect no-op logger returned by `createNoopLogger()`. */
   readonly isNoop: boolean;
+  /** `true` when non-urgent formatting/redaction is actively offloaded to a background Web Worker. */
+  readonly isUsingWorker?: boolean;
   /** Current minimum severity level. */
   getLevel(): LogLevel;
   /** Update the minimum severity level on the shared root logger. */

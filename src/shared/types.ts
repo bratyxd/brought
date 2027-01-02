@@ -565,8 +565,14 @@ export interface BroughtDesktopStorageBridge {
   readWithMeta?(key: string): Promise<BroughtDesktopStorageReadMeta>;
   /** Read the companion `.bak` backup UTF-8 payload for `key`, or `null` when absent. */
   readBackup?(key: string): Promise<string | null>;
+  /** Read raw binary bytes by key, or `null` when missing (zero-Base64 binary fast path). */
+  readBytes?(key: string): Promise<Uint8Array | null>;
+  /** Read the companion `.bak` backup raw binary bytes for `key`, or `null` when absent. */
+  readBackupBytes?(key: string): Promise<Uint8Array | null>;
   /** Atomically write a UTF-8 payload under `key` (temp-file + rename with backup protection). */
   write(key: string, data: string): Promise<void>;
+  /** Atomically write raw binary bytes under `key` (temp-file + fsync + `.bak` rotation + rename). */
+  writeBytes?(key: string, data: Uint8Array): Promise<void>;
   /** Delete a stored entry by key (resolves cleanly if already absent). */
   remove(key: string): Promise<void>;
   /** List stored keys (optionally filtered by prefix) in deterministic sorted order. */

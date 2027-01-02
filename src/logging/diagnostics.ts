@@ -8,6 +8,12 @@ import type {
   LogStats,
   RedactOptions,
 } from './types';
+import {
+  createWorkerLogFormatter,
+  isLogWorkerFormatter,
+  type LogWorkerFormatter,
+  type LogWorkerOptions,
+} from './worker';
 
 const LogStatsSchema = z.object({
   totalLogged: z.int().min(0),
@@ -199,6 +205,12 @@ export interface ExportDiagnosticBundleOptions {
   readonly now?: () => number;
   /** Optional explicit bundle ID override for deterministic tests. */
   readonly bundleId?: string;
+  /**
+   * Optional inline Blob Web Worker offload for redacting & serializing large
+   * diagnostic bundles off the gameplay main thread (`true`, {@link LogWorkerOptions},
+   * or an existing {@link LogWorkerFormatter}). Defaults to `false`.
+   */
+  readonly worker?: boolean | LogWorkerOptions | LogWorkerFormatter;
 }
 
 const ZERO_LOG_STATS: LogStats = {
@@ -372,6 +384,10 @@ export async function exportDiagnosticBundle(
     Math.floor(options.maxDesktopLogLines ?? 400),
   );
 
+  if (options.logger?.isUsingWorker) {
+    await options.logger.flush();
+  }
+
   const stats = options.logger ? options.logger.getStats() : ZERO_LOG_STATS;
   const rawEntries = options.logger
     ? options.logger.getEntries({ limit: maxLogEntries })
@@ -416,6 +432,100 @@ export async function exportDiagnosticBundle(
       options.saves?.slots?.length ?? 0,
     ),
   };
+
+  const resolvedBundleId = options.bundleId ?? generateBundleId(options.game.id, nowMs);
+  const detectedEnv = detectEnvironment(desktopBridge) as unknown as Record<string, unknown>;
+
+  if (options.worker !== undefined && options.worker !== false) {
+    const ownsWorker = !isLogWorkerFormatter(options.worker);
+    const formatter: LogWorkerFormatter = isLogWorkerFormatter(options.worker)
+      ? options.worker
+      : options.worker === true
+        ? createWorkerLogFormatter({ enabled: true })
+        : createWorkerLogFormatter(options.worker);
+    try {
+      if (formatter.isUsingWorker) {
+        const workerRes = await formatter.formatDiagnosticBundle({
+          rawBundle: {
+            schemaVersion: 1,
+            bundleId: resolvedBundleId,
+            createdAt,
+            game: {
+              id: options.game.id,
+              name: options.game.name,
+              version: options.game.version ?? '0.1.0',
+              ...(options.game.targetFps !== undefined
+                ? { targetFps: options.game.targetFps }
+                : {}),
+            },
+            environment: detectedEnv,
+            ...(options.renderer !== undefined
+              ? { renderer: options.renderer as unknown as Record<string, unknown> }
+              : {}),
+            ...(options.simulation !== undefined
+              ? { simulation: options.simulation as unknown as Record<string, unknown> }
+              : {}),
+            ...(options.steam !== undefined ? { steam: options.steam } : {}),
+            ...(options.saves !== undefined
+              ? {
+                  saves: {
+                    ...(options.saves.backend !== undefined
+                      ? { backend: options.saves.backend }
+                      : {}),
+                    ...(options.saves.slots !== undefined
+                      ? {
+                          slots: options.saves.slots.map(
+                            (slot) => slot as unknown as Record<string, unknown>,
+                          ),
+                        }
+                      : {}),
+                    ...(options.saves.totalSavesCompleted !== undefined
+                      ? { totalSavesCompleted: options.saves.totalSavesCompleted }
+                      : {}),
+                    ...(options.saves.totalLoadsCompleted !== undefined
+                      ? { totalLoadsCompleted: options.saves.totalLoadsCompleted }
+                      : {}),
+                    ...(options.saves.totalBackupRecoveries !== undefined
+                      ? {
+                          totalBackupRecoveries:
+                            options.saves.totalBackupRecoveries,
+                        }
+                      : {}),
+                    ...(options.saves.corruptSlots !== undefined
+                      ? { corruptSlots: options.saves.corruptSlots }
+                      : {}),
+                    ...(options.saves.extra !== undefined
+                      ? { extra: options.saves.extra }
+                      : {}),
+                  },
+                }
+              : {}),
+            logs: {
+              stats: stats as unknown as Record<string, unknown>,
+              entries: rawEntries,
+              formattedTail: rawTail,
+              ...(desktopEngineLogTail !== undefined
+                ? { desktopEngineLogTail }
+                : {}),
+              ...(desktopCrashLogTail !== undefined
+                ? { desktopCrashLogTail }
+                : {}),
+            },
+            ...(options.userNote !== undefined
+              ? { userNote: options.userNote }
+              : {}),
+            ...(options.extra !== undefined ? { extra: options.extra } : {}),
+          },
+          redactOptions: baseRedactOptions,
+        });
+        return BroughtDiagnosticBundleSchema.parse(workerRes.bundle);
+      }
+    } finally {
+      if (ownsWorker) {
+        formatter.dispose();
+      }
+    }
+  }
 
   let normalizedSteam: Record<string, unknown> | undefined;
   if (options.steam !== undefined) {
@@ -475,10 +585,7 @@ export async function exportDiagnosticBundle(
   // never injects "[...N truncated]" string sentinels into typed bundle arrays.
   const redactedBundle: Record<string, unknown> = {
     schemaVersion: 1 as const,
-    bundleId: redactString(
-      options.bundleId ?? generateBundleId(options.game.id, nowMs),
-      baseRedactOptions,
-    ),
+    bundleId: redactString(resolvedBundleId, baseRedactOptions),
     createdAt,
     game: {
       id: redactString(options.game.id, baseRedactOptions),
@@ -488,10 +595,7 @@ export async function exportDiagnosticBundle(
         ? { targetFps: options.game.targetFps }
         : {}),
     },
-    environment: redactRecordField(
-      detectEnvironment(desktopBridge) as unknown as Record<string, unknown>,
-      baseRedactOptions,
-    ),
+    environment: redactRecordField(detectedEnv, baseRedactOptions),
     ...(options.renderer !== undefined
       ? {
           renderer: redactRecordField(

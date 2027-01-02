@@ -16,6 +16,7 @@
 
 export * from './paths';
 export * from './codec';
+export * from './worker';
 export * from './backends';
 export * from './unified';
 export * from './coordinator';
