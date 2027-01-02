@@ -1,28 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { FxaaEffect, SsaoEffect } from '@pixi/3d/extras';
 import {
   AnimatedSprite,
-  Animation,
-  AnimationPlayer,
-  Box,
-  Container3D,
-  Material3D,
-  Matrix4,
   PIXI,
-  Quaternion,
-  Skeleton,
   Texture,
   UniformGroup,
-  Vector3,
-  View3D,
-  applyLightingPreset,
   createAssetScope,
-  createBoneSocketSync,
   createDualFilter,
-  createDualPostEffect,
-  createDualShaderBit,
   createHitFlashFilter,
-  createModelAnimator3D,
   createOutlineFilter,
   createPixelateFilter,
   createQualityTierController,
@@ -30,15 +14,35 @@ import {
   createUpdatableScheduler,
   createViewTweenRunner,
   createVignetteFilter,
+  parseAsepriteFrameDurations,
+  type PixiAssetsApiLike,
+} from '../../src/render/index';
+import {
+  Animation,
+  AnimationPlayer,
+  Box,
+  Container3D,
+  FxaaEffect,
+  Material3D,
+  Matrix4,
+  Quaternion,
+  Skeleton,
+  SsaoEffect,
+  Vector3,
+  View3D,
+  applyLightingPreset,
+  createAssetScope3D,
+  createBoneSocketSync,
+  createDualPostEffect,
+  createDualShaderBit,
+  createModelAnimator3D,
   disposeModel3DClonedMaterials,
   dissolveModel3D,
   normalizeModel3D,
-  parseAsepriteFrameDurations,
   trackClonedMaterials,
   type BaseMaterial3D,
   type Model3DMaterialTarget,
-  type PixiAssetsApiLike,
-} from '../../src/render/index';
+} from '../../src/render3d/index';
 import { createNoopAudioService } from '../../src/core/index';
 
 describe('createAssetScope & Model3D helpers', () => {
@@ -87,7 +91,7 @@ describe('createAssetScope & Model3D helpers', () => {
     const audioLoadSpy = vi.spyOn(audio, 'load');
     const audioUnloadSpy = vi.spyOn(audio, 'unload');
 
-    const scope = createAssetScope({
+    const scope = createAssetScope3D({
       audio,
       assetsApi: fakeAssets,
       renderer: {
@@ -96,6 +100,25 @@ describe('createAssetScope & Model3D helpers', () => {
       prepareOnLoad: true,
       buildBvhOnLoad: true,
     });
+
+    const sharedMat = new Material3D({ baseColor: 0x22cc88 });
+    let mats: readonly BaseMaterial3D[] = [sharedMat];
+    const trackedModel: Model3DMaterialTarget = {
+      source: { materials: [sharedMat] },
+      get materials() {
+        return mats;
+      },
+      set materials(val: Model3DMaterialTarget['materials']) {
+        if (typeof val === 'function') {
+          mats = [val(sharedMat)];
+        } else if (val === undefined) {
+          mats = [sharedMat];
+        }
+      },
+    };
+    const trackedClones = trackClonedMaterials(trackedModel);
+    const trackedCloneDestroySpy = vi.spyOn(trackedClones[0]!, 'destroy');
+    scope.trackModel(trackedModel);
 
     await scope.init({ manifest: 'manifest.json' });
     expect(initSpy).toHaveBeenCalledWith({ manifest: 'manifest.json' });
@@ -134,12 +157,14 @@ describe('createAssetScope & Model3D helpers', () => {
       /resolved to null/i,
     );
 
-    // Disposal unloads ONLY tracked scope keys/bundles/audio.
+    // Disposal unloads ONLY tracked scope keys/bundles/audio AND cleans up tracked Model3D cloned materials.
     await scope.dispose();
+    expect(trackedCloneDestroySpy).toHaveBeenCalledTimes(1);
     expect(unloadSpy).toHaveBeenCalledWith(['hero']);
     expect(unloadBundleSpy).toHaveBeenCalledWith(['level1']);
     expect(audioUnloadSpy).toHaveBeenCalledWith('jump');
     expect(audioUnloadSpy).toHaveBeenCalledWith('bgm');
+    sharedMat.destroy();
   });
 
   it('refcounts shared Pixi keys, bundles, and audio across multiple AssetScopes so disposing Scope A protects Scope B', async () => {

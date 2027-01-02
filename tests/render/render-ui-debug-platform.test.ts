@@ -2,28 +2,35 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   BitmapText,
   Container,
-  Container3D,
   HStack,
   HudAnchorContainer,
   Point,
+  STEAMDECK_GLYPHS,
   UiButton,
   UiPanel,
   UiProgressBar,
   UiSlider,
   UiToggle,
   VStack,
-  WorldLabelLayer,
   createAccessibilityController,
   createDevOverlay,
   createFocusManager,
   createI18n,
   createInputPromptResolver,
   createPhysicsDebugDraw2D,
-  createPhysicsDebugDraw3D,
+  detectGamepadPromptDevice,
+  isGamepadPromptDevice,
   mountFatalErrorOverlay,
   type FatalOverlayDocumentLike,
   type FatalOverlayElementLike,
+  type PromptDeviceFamily,
+  type PromptFamily,
 } from '../../src/render/index';
+import {
+  Container3D,
+  WorldLabelLayer,
+  createPhysicsDebugDraw3D,
+} from '../../src/render3d/index';
 import { createNoopAudioService } from '../../src/core/index';
 import { initPhysics2D } from '../../src/physics2d/index';
 import { initPhysics3D } from '../../src/physics3d/index';
@@ -411,6 +418,7 @@ describe('i18n, InputPromptResolver, AccessibilityController & FatalErrorOverlay
     expect(prompts.resolve('jump', 'xbox').glyph).toBe('A');
     expect(prompts.resolve('jump', 'playstation').glyph).toBe('✕');
     expect(prompts.resolve('jump', 'switch').glyph).toBe('B');
+    expect(prompts.resolve('jump', 'steamdeck').glyph).toBe('A');
     expect(prompts.resolve('jump', 'touch').glyph).toBe('TAP');
 
     expect(prompts.detectGamepadDevice('DualSense Wireless Controller')).toBe(
@@ -420,6 +428,56 @@ describe('i18n, InputPromptResolver, AccessibilityController & FatalErrorOverlay
       'switch',
     );
     expect(prompts.detectGamepadDevice('Xbox Wireless Controller')).toBe('xbox');
+    expect(
+      prompts.detectGamepadDevice(
+        'Valve Software Steam Deck Controller (STANDARD GAMEPAD Vendor: 28de Product: 1205)',
+      ),
+    ).toBe('steamdeck');
+    expect(
+      detectGamepadPromptDevice('Steam Virtual Gamepad', { isSteamDeck: true }),
+    ).toBe('steamdeck');
+    // Explicit external DualSense connected to a docked Steam Deck still resolves to PlayStation.
+    expect(
+      detectGamepadPromptDevice('DualSense Wireless Controller', {
+        isSteamDeck: true,
+      }),
+    ).toBe('playstation');
+
+    const steamDeckFamily: PromptDeviceFamily = 'steamdeck';
+    const aliasFamily: PromptFamily = steamDeckFamily;
+    expect(isGamepadPromptDevice(aliasFamily)).toBe(true);
+    expect(isGamepadPromptDevice('keyboard')).toBe(false);
+    expect(isGamepadPromptDevice('touch')).toBe(false);
+
+    // Steam Deck glyphs cover ABXY, LB/RB/LT/RT, L4/L5/R4/R5 rear grips, Menu/View/Steam/QAM, trackpads & sticks.
+    expect(STEAMDECK_GLYPHS.South).toBe('A');
+    expect(STEAMDECK_GLYPHS.East).toBe('B');
+    expect(STEAMDECK_GLYPHS.West).toBe('X');
+    expect(STEAMDECK_GLYPHS.North).toBe('Y');
+    expect(STEAMDECK_GLYPHS.LB).toBe('L1');
+    expect(STEAMDECK_GLYPHS.RB).toBe('R1');
+    expect(STEAMDECK_GLYPHS.LT).toBe('L2');
+    expect(STEAMDECK_GLYPHS.RT).toBe('R2');
+    expect(STEAMDECK_GLYPHS.L4).toBe('L4');
+    expect(STEAMDECK_GLYPHS.L5).toBe('L5');
+    expect(STEAMDECK_GLYPHS.R4).toBe('R4');
+    expect(STEAMDECK_GLYPHS.R5).toBe('R5');
+    expect(STEAMDECK_GLYPHS.Back).toBe('View');
+    expect(STEAMDECK_GLYPHS.Start).toBe('Menu');
+    expect(STEAMDECK_GLYPHS.Steam).toBe('STEAM');
+    expect(STEAMDECK_GLYPHS.QAM).toBe('...');
+    expect(STEAMDECK_GLYPHS.LS).toBe('L3');
+    expect(STEAMDECK_GLYPHS.RS).toBe('R3');
+    expect(STEAMDECK_GLYPHS.LeftTrackpad).toBe('L-Pad');
+    expect(STEAMDECK_GLYPHS.RightTrackpad).toBe('R-Pad');
+
+    prompts.bind('sprint', { keyboard: 'ShiftLeft', gamepad: 'LB', steamdeck: 'L4' });
+    prompts.bind('quickMenu', { keyboard: 'Tab', steamdeck: 'QAM' });
+    prompts.bind('aimPad', { keyboard: 'MouseRight', steamdeck: 'RightTrackpad' });
+    prompts.setDevice('steamdeck');
+    expect(
+      prompts.formatHint('Hold {sprint}, use {aimPad}, press {quickMenu}'),
+    ).toBe('Hold [L4], use [R-Pad], press [...]');
 
     prompts.setDevice('playstation');
     expect(prompts.formatHint('Press {confirm} or {cancel}')).toBe(

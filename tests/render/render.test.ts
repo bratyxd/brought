@@ -1,47 +1,50 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
-  BoxShape,
   BroughtPixiNodeRegistry,
-  ConeShape,
   Container,
-  Container3D,
   DOMContainer,
-  DepthMapViewer,
   GlProgram,
   GpuProgram,
-  GraphDebugOverlay,
   NodeRegistry,
+  RenderSync,
+  RitmoRender,
+  UniformGroup,
+  applyTransform2D,
+  assertRendererBackend,
+  blendTransform2D,
+  createEntityPicker,
+  createNodePool,
+  defaultFilterVert,
+  isBroughtDesktopRuntime,
+  isWebGPUSupported,
+  resolveRendererPreference,
+  stepUpdatables,
+  type Transform2DData,
+} from '../../src/render/index';
+import {
+  BoxShape,
+  ConeShape,
+  Container3D,
+  DepthMapViewer,
+  GraphDebugOverlay,
   Pixi3DNodeRegistry,
   PointShape,
   PostEffect,
   Ray,
-  RenderSync,
-  RitmoRender,
   SphereShape,
-  UniformGroup,
   VelocityViewer,
   WireframePass,
-  applyTransform2D,
   applyTransform3D,
-  assertRendererBackend,
-  blendTransform2D,
   blendTransform3D,
-  createEntityPicker,
-  createNodePool,
   createRaycastHit3D,
-  defaultFilterVert,
-  isBroughtDesktopRuntime,
-  isWebGPUSupported,
   packParticleColor,
   raycastAll3D,
-  resolveRendererPreference,
   srgbToLinear,
   stepPixi3DUpdatables,
   type Container3DLike,
   type RaycastHit3D,
-  type Transform2DData,
   type Transform3DData,
-} from '../../src/render/index';
+} from '../../src/render3d/index';
 import { DEFAULT_BROUGHT_RENDERER_CONFIG } from '../../src/shared/types';
 
 function quatFromAxisY(radians: number) {
@@ -49,7 +52,7 @@ function quatFromAxisY(radians: number) {
   return { x: 0, y: Math.sin(half), z: 0, w: Math.cos(half) };
 }
 
-describe('brought/render barrel re-exports', () => {
+describe('brought/render and brought/render3d barrel re-exports', () => {
   it('re-exports Ritmo render and Pixi/Pixi3D utility symbols cleanly', () => {
     expect(NodeRegistry).toBeDefined();
     expect(RenderSync).toBeDefined();
@@ -59,6 +62,7 @@ describe('brought/render barrel re-exports', () => {
     expect(typeof GlProgram).toBe('function');
     expect(typeof GpuProgram).toBe('function');
     expect(typeof UniformGroup).toBe('function');
+    expect(typeof stepUpdatables).toBe('function');
     expect(typeof PostEffect).toBe('function');
     expect(typeof GraphDebugOverlay).toBe('function');
     expect(typeof WireframePass).toBe('function');

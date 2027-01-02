@@ -1,17 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  Camera3D,
   Container,
+  computeViewportLayout,
+  createCamera2D,
+  createViewportScaler,
+} from '../../src/render/index';
+import {
+  Camera3D,
   Ray,
   Vector3,
   View3D,
-  computeViewportLayout,
-  createCamera2D,
   createChaseCamera3D,
   createIsometricCamera3D,
-  createViewportScaler,
   unprojectPointerToRay3,
-} from '../../src/render/index';
+} from '../../src/render3d/index';
 
 describe('createCamera2D', () => {
   it('enables isRenderGroup, supports damped follow, deadzone, bounds clamping, parallax, shake, and invertible projection', () => {

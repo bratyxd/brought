@@ -1,4 +1,3 @@
-import type { Ray, RaycastHit3D, View3D } from '@pixi/3d';
 import * as NodeRegistry from '@typeonce/ritmo-render/NodeRegistry';
 import type { Container, DestroyOptions } from 'pixi.js';
 
@@ -15,8 +14,7 @@ export interface Container2DLike<TNode = unknown> {
 }
 
 /**
- * Lightweight view-layer object pool interface usable with {@link BroughtPixiNodeRegistry}
- * or {@link Pixi3DNodeRegistry}.
+ * Lightweight view-layer object pool interface usable with {@link BroughtPixiNodeRegistry}.
  */
 export interface NodePool<TNode> {
   /** Acquire a recycled node or create a fresh instance. */
@@ -116,8 +114,7 @@ export interface BroughtPixiNodeRegistryOptions<
 const DEFAULT_2D_DESTROY_OPTIONS: DestroyOptions = { children: true };
 
 /**
- * Creates a hierarchical Ritmo `NodeRegistry` backed by a PixiJS v8 `Container`,
- * with parity to {@link Pixi3DNodeRegistry}:
+ * Creates a hierarchical Ritmo `NodeRegistry` backed by a PixiJS v8 `Container`:
  *
  * - Root entity nodes attach via `world2d.addChild(node)`.
  * - Child entity nodes attach via `parent.addChild(node)`.
@@ -195,12 +192,12 @@ export interface EntityPicker<TEntityId = number> {
   get(node: object | null | undefined): TEntityId | undefined;
   /**
    * Resolve an entity ID by checking `node` and walking up its `.parent` chain until
-   * a bound ancestor is found (for example clicking a child `Mesh3D` inside a bound `Model3D`).
+   * a bound ancestor is found.
    */
   resolve(node: object | null | undefined): TEntityId | undefined;
-  /** Resolve an entity ID from a PixiJS 2D or `@pixi/3d` pointer event. */
+  /** Resolve an entity ID from a PixiJS 2D or 3D pointer event. */
   pickFromEvent(event: PickableEventLike | null | undefined): TEntityId | undefined;
-  /** Resolve an entity ID from a `@pixi/3d` `RaycastHit3D`. */
+  /** Resolve an entity ID from a structural raycast hit object. */
   pickFromHit(hit: PickableHitLike | null | undefined): TEntityId | undefined;
 }
 
@@ -269,62 +266,4 @@ export function createEntityPicker<TEntityId = number>(): EntityPicker<TEntityId
       return resolve(hit.node);
     },
   };
-}
-
-/**
- * Options for {@link raycastAll3D}.
- */
-export interface RaycastAll3DOptions {
-  /** Layer bitmask matched against each mesh's `layers`. */
-  readonly layers?: number;
-  /** Optional mesh predicate filter forwarded to `view.raycastAll`. */
-  readonly filter?: (node: Parameters<NonNullable<NonNullable<Parameters<View3D['raycastAll']>[2]>['filter']>>[0]) => boolean;
-  /** Maximum ray distance in world units. */
-  readonly maxDistance?: number;
-  /**
-   * Optional reusable scratch buffer passed to `view.raycastAll`.
-   *
-   * `@pixi/3d`'s `view.raycastAll(ray, hits)` never shortens `hits`, leaving stale tail
-   * entries from prior casts. `raycastAll3D` trims the returned array strictly to `[0, count)`
-   * so stale entries are never exposed.
-   */
-  readonly buffer?: RaycastHit3D[];
-  /**
-   * When `true`, keep only the nearest hit per struck `node` (closed meshes otherwise
-   * produce both an entry and an exit hit). Defaults to `false`.
-   */
-  readonly deduplicateNodes?: boolean;
-}
-
-/**
- * Safe wrapper around `view.raycastAll(ray, hits, options)` that guards against `@pixi/3d`'s
- * stale-tail `hits` array pitfall by returning strictly the `count` valid hits from this cast.
- */
-export function raycastAll3D(
-  view: Pick<View3D, 'raycastAll'>,
-  ray: Ray,
-  options?: RaycastAll3DOptions,
-): RaycastHit3D[] {
-  const scratch = options?.buffer ?? [];
-  const rawCount = view.raycastAll(ray, scratch, {
-    layers: options?.layers,
-    filter: options?.filter,
-    maxDistance: options?.maxDistance,
-  });
-  const count = Math.max(0, Math.min(rawCount, scratch.length));
-
-  if (options?.deduplicateNodes === true) {
-    const seen = new Set<unknown>();
-    const results: RaycastHit3D[] = [];
-    for (let i = 0; i < count; i++) {
-      const hit = scratch[i];
-      if (hit !== undefined && !seen.has(hit.node)) {
-        seen.add(hit.node);
-        results.push(hit);
-      }
-    }
-    return results;
-  }
-
-  return scratch.slice(0, count);
 }

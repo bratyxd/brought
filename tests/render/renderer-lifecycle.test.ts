@@ -4,11 +4,14 @@ import {
   PIXI,
   Ticker,
   createBroughtRenderer,
-  dracoDecoderUrls,
-  resolveDracoDecoderUrl,
   type ApplicationOptions,
   type Renderer,
 } from '../../src/render/index';
+import {
+  createBroughtRenderer3D,
+  dracoDecoderUrls,
+  resolveDracoDecoderUrl,
+} from '../../src/render3d/index';
 
 describe('resolveDracoDecoderUrl', () => {
   it('resolves relative paths against baseURI for subpath static hosting and preserves absolute URLs', () => {
@@ -93,6 +96,11 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
     const renderSpy = vi.fn();
     const destroySpy = vi.fn();
     const queueResizeSpy = vi.fn();
+    const resizeSpy = vi.fn((w: number, h: number) => {
+      screen.width = w;
+      screen.height = h;
+    });
+    const screen = { width: 800, height: 600 };
 
     const rendererListeners = new Map<string, Set<(...args: unknown[]) => void>>();
     const canvasListeners = new Map<string, Set<(event: unknown) => void>>();
@@ -140,7 +148,8 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
       this.renderer = {
         name: backendName,
         canvas: canvasMock,
-        screen: { width: 800, height: 600 },
+        screen,
+        resize: resizeSpy,
         render: renderSpy,
         destroy: vi.fn(),
         ...(opts?.omitContextChangeRunner
@@ -174,6 +183,7 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
       renderSpy,
       destroySpy,
       queueResizeSpy,
+      resizeSpy,
       emitRendererEvent,
       emitContextChangeRunner,
       contextChangeRunner,
@@ -183,11 +193,45 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
     };
   }
 
+  it('initializes pure 2D createBroughtRenderer with canvas, width/height, resize, and canonical 2D layers (zero 3D fields)', async () => {
+    const stub = stubApplicationInit('webgpu');
+    const handle = await createBroughtRenderer();
+
+    expect(stub.getInitOptions()?.preference).toEqual(['webgpu', 'webgl']);
+    expect(stub.getInitOptions()?.autoStart).toBe(false);
+    expect(handle.backend).toBe('webgpu');
+    expect(handle.isWebGpu).toBe(true);
+    expect(handle.canvas).toBeDefined();
+    expect(handle.width).toBe(800);
+    expect(handle.height).toBe(600);
+    expect('view3d' in handle).toBe(false);
+    expect('world3d' in handle).toBe(false);
+    expect(handle.stage.children).toEqual([
+      handle.background2d,
+      handle.world2d,
+      handle.hudLayer,
+    ]);
+
+    handle.resize(1280, 720);
+    expect(stub.resizeSpy).toHaveBeenCalledWith(1280, 720);
+    expect(handle.width).toBe(1280);
+    expect(handle.height).toBe(720);
+
+    // Invalid dimensions are safely ignored.
+    handle.resize(0, 500);
+    handle.resize(-10, 500);
+    expect(stub.resizeSpy).toHaveBeenCalledTimes(1);
+
+    handle.dispose();
+    // resize after dispose is a no-op.
+    handle.resize(640, 480);
+    expect(stub.resizeSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('mounts canonical stage layers with 3D world3d under view3d.root and configures Draco before init', async () => {
     const stub = stubApplicationInit('webgpu');
 
-    const handle = await createBroughtRenderer({
-      enable3D: true,
+    const handle = await createBroughtRenderer3D({
       dracoDecoderPath: '/vendor/draco/',
     });
 
@@ -202,11 +246,11 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
     expect(handle.isWebGpu).toBe(true);
     expect(handle.view3d).not.toBeNull();
     expect(handle.world3d).not.toBeNull();
-    expect(handle.view3d?.toneMapping).toBe('aces');
-    expect(handle.world3d?.parent).toBe(handle.view3d?.root);
+    expect(handle.view3d.toneMapping).toBe('aces');
+    expect(handle.world3d.parent).toBe(handle.view3d.root);
     // Camera lives on view3d.root beside world3d, never inside world3d.
-    expect(handle.view3d?.camera.parent).toBe(handle.view3d?.root);
-    expect(handle.world3d?.children).toHaveLength(0);
+    expect(handle.view3d.camera.parent).toBe(handle.view3d.root);
+    expect(handle.world3d.children).toHaveLength(0);
 
     // Canonical stage order: background2d -> view3d -> world2d -> hudLayer
     expect(handle.stage.children).toEqual([
@@ -219,7 +263,7 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
     handle.renderFrame();
     expect(stub.renderSpy).toHaveBeenCalledTimes(1);
 
-    const view3dRef = handle.view3d!;
+    const view3dRef = handle.view3d;
     const viewDestroySpy = vi.spyOn(view3dRef, 'destroy');
 
     handle.dispose();
@@ -238,13 +282,26 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
     expect(stub.renderSpy).toHaveBeenCalledTimes(1);
   });
 
+  it('supports createBroughtRenderer3D({ enable3D: false }) without mounting View3D', async () => {
+    stubApplicationInit('webgpu');
+    const handle = await createBroughtRenderer3D({ enable3D: false });
+    expect(handle.view3d).toBeNull();
+    expect(handle.world3d).toBeNull();
+    expect(handle.stage.children).toEqual([
+      handle.background2d,
+      handle.world2d,
+      handle.hudLayer,
+    ]);
+    handle.dispose();
+  });
+
   it('resolves relative Draco paths and root "/" cleanly against document.baseURI on subpath static hosts', async () => {
     (globalThis as { document?: { baseURI: string } }).document = {
       baseURI: 'https://bratyxd.github.io/my-game/index.html',
     };
 
     const stub = stubApplicationInit('webgpu');
-    const handle = await createBroughtRenderer({
+    const handle = await createBroughtRenderer3D({
       dracoDecoderPath: './draco',
     });
 
@@ -256,7 +313,7 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
 
     // Root '/' must preserve leading slash and resolve to origin root, not subpath.
     const rootStub = stubApplicationInit('webgpu');
-    const rootHandle = await createBroughtRenderer({
+    const rootHandle = await createBroughtRenderer3D({
       dracoDecoderPath: '/',
     });
     expect(rootStub.getDracoDuringInit()).toEqual({
@@ -437,8 +494,6 @@ describe('createBroughtRenderer lifecycle & canonical layering', () => {
     });
     expect(fallbackHandle.backend).toBe('webgl');
     expect(fallbackHandle.isWebGpu).toBe(false);
-    expect(fallbackHandle.view3d).toBeNull();
-    expect(fallbackHandle.world3d).toBeNull();
     expect(fallbackHandle.stage.children).toEqual([
       fallbackHandle.background2d,
       fallbackHandle.world2d,

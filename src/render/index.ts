@@ -1,5 +1,11 @@
-// CRITICAL: Side-effect import `@pixi/3d` at module load BEFORE any `Application.init()` call!
-import '@pixi/3d';
+/**
+ * `brought/render` — Pure 2D WebGPU-first PixiJS v8 rendering module.
+ *
+ * Intentionally contains ZERO `@pixi/3d` or `@pixi/3d/extras` imports so 2D
+ * Steam and Web builds incur zero 3D bundle weight or optional-peer dependency.
+ * For opt-in 3D rendering (`View3D`, `Model3D`, Draco, 3D cameras/shaders/ECS
+ * sync), import from `brought/render3d`.
+ */
 
 export * as PIXI from 'pixi.js';
 export {
@@ -52,108 +58,6 @@ export {
   type TickerCallback,
 } from 'pixi.js';
 
-export * as PIXI3D from '@pixi/3d';
-export {
-  AmbientLight,
-  Animation,
-  AnimationPlayer,
-  AnimationState,
-  BaseMaterial3D,
-  BatchedMesh3D,
-  Box,
-  Camera3D,
-  CapsuleGeometry,
-  ColorCubeTexture,
-  ConeGeometry,
-  Container3D,
-  ContainerTexture,
-  CubeGeometry,
-  CylinderGeometry,
-  DirectionalLight,
-  FlatMaterial,
-  Frustum,
-  Geometry3D,
-  IcosahedronGeometry,
-  Material3D,
-  Matrix4,
-  Mesh3D,
-  Model3D,
-  ParticleContainer3D,
-  PhongMaterial,
-  Plane,
-  PlaneGeometry,
-  PointLight,
-  PostEffect,
-  Quaternion,
-  Ray,
-  RenderPassBit,
-  Scene3DSource,
-  Skeleton,
-  Sphere,
-  SphereGeometry,
-  SpotLight,
-  Sprite3D,
-  TorusGeometry,
-  Vector3,
-  View3D,
-  createLightingBit,
-  createRaycastHit3D,
-  dracoDecoderUrls,
-  mathConstantsBit,
-  packParticleColor,
-  setDracoDecoderPath,
-  srgbToLinear,
-  type Container3DOptions,
-  type Destroy3DOptions,
-  type EffectFragment,
-  type EffectIO,
-  type EffectStage,
-  type Fog,
-  type Hemisphere,
-  type Material3DOptions,
-  type Mesh3DOptions,
-  type Model3DOptions,
-  type PostEffectOptions,
-  type RaycastHit3D,
-  type ShaderBit,
-  type ShadowFilter,
-  type ShadowQuality,
-  type ToneMapping,
-  type View3DOptions,
-} from '@pixi/3d';
-
-export * as PIXI3DExtras from '@pixi/3d/extras';
-export {
-  BloomEffect,
-  BoxShape,
-  ConeShape,
-  DepthMapViewer,
-  DepthOfFieldEffect,
-  FPSCamera,
-  FxaaEffect,
-  GraphDebugOverlay,
-  GrassPipe,
-  MotionBlurEffect,
-  OrbitCamera,
-  OutlinePass,
-  ParticleSystem3D,
-  PointShape,
-  PortalMaterial,
-  PortalPass,
-  RibbonGeometry,
-  SphereShape,
-  SsaoEffect,
-  TintEffect,
-  ToonMaterial,
-  TransformGizmo,
-  VelocityViewer,
-  WireframePass,
-  dissolveBit,
-  type FPSCameraOptions,
-  type OrbitCameraOptions,
-  type ParticleSystem3DOptions,
-} from '@pixi/3d/extras';
-
 export { PixiNodeRegistry } from '@typeonce/ritmo-pixi';
 export * as RitmoRender from '@typeonce/ritmo-render';
 export { NodeRegistry, RenderSync } from '@typeonce/ritmo-render';
@@ -162,17 +66,15 @@ export {
   DEFAULT_BROUGHT_RENDERER_CONFIG,
   type BroughtRendererBackend,
   type BroughtRendererConfig,
-  type HeightfieldData,
-  type InputPromptDevice,
-  type QuatLike,
+  type BroughtRendererContextEvent,
+  type BroughtRendererContextListener,
+  type BroughtRendererResizeListener,
   type TilemapData,
   type TilemapLayer,
   type TilemapObject,
   type TilemapTileset,
   type Transform2DData,
-  type Transform3DData,
   type Vec2Like,
-  type Vec3Like,
 } from '../shared/types';
 
 export {
@@ -184,10 +86,10 @@ export {
 
 export {
   createBroughtRenderer,
-  resolveDracoDecoderUrl,
+  type BroughtRenderer,
+  type BroughtRenderer2DOptions,
   type BroughtRendererHandle,
   type CreateBroughtRendererOptions,
-  type DracoDecoderPathConfig,
   type RendererContextEvent,
   type RendererContextListener,
   type RendererResizeListener,
@@ -198,7 +100,6 @@ export {
   createEntityPicker,
   createNodePool,
   makeBroughtPixiNodeRegistry,
-  raycastAll3D,
   type BroughtPixiNodeRegistryOptions,
   type Container2DLike,
   type CreateNodePoolOptions,
@@ -206,29 +107,19 @@ export {
   type NodePool,
   type PickableEventLike,
   type PickableHitLike,
-  type RaycastAll3DOptions,
 } from './PixiNodeRegistry';
 
 export {
-  Pixi3DNodeRegistry,
-  type Container3DLike,
-  type Pixi3DNodeRegistryOptions,
-} from './Pixi3DNodeRegistry';
-
-export {
   applyTransform2D,
-  applyTransform3D,
   blendTransform2D,
-  blendTransform3D,
   type Transform2DTarget,
-  type Transform3DTarget,
-} from './transform3d';
+} from './transform2d';
 
 export {
   createUpdatableScheduler,
-  stepPixi3DUpdatables,
+  stepUpdatables,
   type ManagedUpdatable,
-  type Pixi3DUpdatable,
+  type RenderUpdatable,
   type UpdatableScheduler,
   type UpdatableSchedulerOptions,
 } from './updatables';
@@ -247,6 +138,7 @@ export {
   computeViewportLayout,
   createViewportScaler,
   type SafeAreaInsets,
+  type ViewportInsetTargetLike,
   type ViewportLayout,
   type ViewportRect,
   type ViewportScaleMode,
@@ -256,71 +148,47 @@ export {
 
 export {
   createAssetScope,
-  createBoneSocketSync,
-  disposeModel3DClonedMaterials,
-  dissolveModel3D,
-  normalizeModel3D,
-  trackClonedMaterials,
   type AssetLoadProgress,
   type AssetScope,
+  type AssetScopeBundleOptions,
   type AssetScopeEntry,
   type AssetScopeOptions,
-  type BoneSocketModelTarget,
-  type BoneSocketOffset,
-  type BoneSocketSync,
-  type BoneSocketSyncOptions,
-  type DissolveModel3DController,
-  type DissolveModel3DOptions,
-  type Model3DMaterialTarget,
-  type NormalizeModel3DOptions,
-  type NormalizeModel3DResult,
-  type NormalizeModel3DTarget,
   type PixiAssetsApiLike,
 } from './assets';
 
 export {
   DEFAULT_QUALITY_TIER_PROFILES,
   DEFAULT_WGSL_FILTER_VERTEX,
-  DualPostEffect,
-  applyLightingPreset,
   createDualFilter,
-  createDualPostEffect,
-  createDualShaderBit,
   createHitFlashFilter,
   createOutlineFilter,
   createPixelateFilter,
   createQualityTierController,
   createVignetteFilter,
-  type AppliedLightingPreset,
-  type ApplyLightingPresetOptions,
   type DualFilterOptions,
-  type DualPostEffectOptions,
-  type DualShaderBitInput,
-  type DualShaderBitStage,
   type HitFlashFilterOptions,
-  type LightingPresetName,
   type OutlineFilterOptions,
   type PixelateFilterOptions,
+  type QualityShadowFilter,
+  type QualityShadowQuality,
   type QualityTier,
   type QualityTierController,
   type QualityTierControllerOptions,
+  type QualityTierPassToggle,
   type QualityTierPasses,
   type QualityTierProfile,
+  type QualityTierSsaoPassToggle,
   type QualityTierState,
+  type QualityTierViewTarget,
   type VignetteFilterOptions,
 } from './shaders';
 
 export {
   VIEW_EASINGS,
-  createModelAnimator3D,
   createSpriteAnimator2D,
   createViewTweenRunner,
   parseAsepriteFrameDurations,
   type AsepriteSpritesheetLike,
-  type ModelAnimator3D,
-  type ModelAnimator3DOptions,
-  type ModelClipPlayOptions,
-  type ModelOneShotOptions,
   type SpriteAnimator2D,
   type SpriteAnimator2DOptions,
   type SpriteClip2D,
@@ -332,19 +200,6 @@ export {
 } from './animation';
 
 export {
-  createChaseCamera3D,
-  createIsometricCamera3D,
-  unprojectPointerToRay3,
-  type Camera3DCollisionPullback,
-  type ChaseCamera3DHandle,
-  type ChaseCamera3DOptions,
-  type ChaseCamera3DState,
-  type IsometricBoundsXZ,
-  type IsometricCamera3DHandle,
-  type IsometricCamera3DOptions,
-} from './camera3d';
-
-export {
   createParticleEmitter2D,
   type ParticleBurst2DOverrides,
   type ParticleEmitter2DHandle,
@@ -353,10 +208,7 @@ export {
 } from './particles2d';
 
 export {
-  createHeightfieldMesh3D,
   createTilemapRenderer2D,
-  type HeightfieldMesh3DOptions,
-  type HeightfieldMesh3DResult,
   type TilemapRenderer2DHandle,
   type TilemapRenderer2DOptions,
   type TilemapRendererStats,
@@ -372,7 +224,6 @@ export {
   UiSlider,
   UiToggle,
   VStack,
-  WorldLabelLayer,
   createFocusManager,
   type FocusManager,
   type FocusManagerOptions,
@@ -393,15 +244,12 @@ export {
 export {
   createDevOverlay,
   createPhysicsDebugDraw2D,
-  createPhysicsDebugDraw3D,
   type DevOverlayEcsStats,
   type DevOverlayHandle,
   type DevOverlayOptions,
   type DevOverlaySnapshot,
   type PhysicsDebugDraw2DHandle,
   type PhysicsDebugDraw2DOptions,
-  type PhysicsDebugDraw3DHandle,
-  type PhysicsDebugDraw3DOptions,
   type RapierDebugRenderBuffers,
 } from './debug';
 
@@ -424,16 +272,23 @@ export {
 } from './error-boundary';
 
 export {
+  STEAMDECK_GLYPHS,
   createAccessibilityController,
   createInputPromptResolver,
   detectGamepadPromptDevice,
+  isGamepadPromptDevice,
   type AccessibilityController,
   type AccessibilityControllerOptions,
   type AccessibilityState,
   type AccessibilityStatePatch,
   type ActionPromptBindings,
+  type DetectGamepadPromptDeviceOptions,
+  type GamepadPromptDevice,
+  type InputPromptDevice,
   type InputPromptResolver,
   type InputPromptResolverOptions,
+  type PromptDeviceFamily,
+  type PromptFamily,
   type PushSubtitleOptions,
   type ResolvedInputPrompt,
   type SubtitleEntry,

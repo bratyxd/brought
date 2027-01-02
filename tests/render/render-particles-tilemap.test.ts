@@ -1,16 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   Container,
-  Ray,
   Sprite,
   Texture,
-  Vector3,
-  createHeightfieldMesh3D,
   createParticleEmitter2D,
   createTilemapRenderer2D,
-  type HeightfieldData,
   type TilemapData,
 } from '../../src/render/index';
+import {
+  Ray,
+  Vector3,
+  createHeightfieldMesh3D,
+  type HeightfieldData,
+} from '../../src/render3d/index';
 import { parseTiledMap } from '../../src/core/index';
 import {
   createHeightfieldCollider3D,

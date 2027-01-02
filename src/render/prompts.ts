@@ -1,14 +1,53 @@
-import type { InputPromptDevice } from '../shared/types';
+import type { InputPromptDevice as SharedInputPromptDevice } from '../shared/types';
 
 /* -------------------------------------------------------------------------- */
-/* Input Prompt Glyph Resolver (Xbox / PlayStation / Switch / KBM / Touch)    */
+/* Input Prompt Glyph Resolver (Xbox / PS / Switch / Steam Deck / KBM / Touch)*/
 /* -------------------------------------------------------------------------- */
+
+/**
+ * Canonical input device glyph family used for controller, Steam Deck, keyboard,
+ * and touch prompt glyphs.
+ */
+export type PromptDeviceFamily = SharedInputPromptDevice | 'steamdeck';
+
+/**
+ * Alias for {@link PromptDeviceFamily}.
+ */
+export type PromptFamily = PromptDeviceFamily;
+
+/**
+ * Prompt device family union supported by `brought/render`'s prompt resolver
+ * (`'keyboard' | 'xbox' | 'playstation' | 'switch' | 'steamdeck' | 'touch'`).
+ */
+export type InputPromptDevice = PromptDeviceFamily;
+
+/**
+ * Gamepad/handheld subset of {@link PromptDeviceFamily}.
+ */
+export type GamepadPromptDevice =
+  | 'xbox'
+  | 'playstation'
+  | 'switch'
+  | 'steamdeck';
+
+/**
+ * Options for {@link detectGamepadPromptDevice}.
+ */
+export interface DetectGamepadPromptDeviceOptions {
+  /**
+   * Hint from Steamworks (`window.broughtDesktop?.steam?.isSteamDeck()`) indicating
+   * the game is running on Steam Deck hardware so virtualized XInput/Steam Input
+   * gamepads resolve to `'steamdeck'` unless an explicit PlayStation/Switch external
+   * controller ID is detected.
+   */
+  readonly isSteamDeck?: boolean;
+}
 
 /**
  * Per-device control binding codes for a logical game action (e.g. `'jump'`, `'confirm'`).
  */
-export type ActionPromptBindings = Partial<Record<InputPromptDevice, string>> & {
-  /** Shorthand gamepad canonical control applied across `xbox`, `playstation`, and `switch`. */
+export type ActionPromptBindings = Partial<Record<PromptDeviceFamily, string>> & {
+  /** Shorthand gamepad canonical control applied across `xbox`, `playstation`, `switch`, and `steamdeck`. */
   readonly gamepad?: string;
 };
 
@@ -17,7 +56,7 @@ export type ActionPromptBindings = Partial<Record<InputPromptDevice, string>> & 
  */
 export interface ResolvedInputPrompt {
   readonly action: string;
-  readonly device: InputPromptDevice;
+  readonly device: PromptDeviceFamily;
   readonly code: string;
   readonly glyph: string;
   readonly label: string;
@@ -28,24 +67,27 @@ export interface ResolvedInputPrompt {
  */
 export interface InputPromptResolverOptions {
   /** Initial active device family. Defaults to `'keyboard'`. */
-  readonly initialDevice?: InputPromptDevice;
+  readonly initialDevice?: PromptDeviceFamily;
   /** Logical action-to-binding table. */
   readonly bindings?: Readonly<Record<string, ActionPromptBindings>>;
   /** Optional custom glyph overrides per device (`{ keyboard: { KeyE: 'E' } }`). */
   readonly glyphOverrides?: Partial<
-    Record<InputPromptDevice, Readonly<Record<string, string>>>
+    Record<PromptDeviceFamily, Readonly<Record<string, string>>>
   >;
 }
 
 /**
  * View-layer prompt glyph resolver mapping logical actions + active device family
- * to Xbox, PlayStation, Switch, Keyboard/Mouse, or Touch prompt glyphs.
+ * to Xbox, PlayStation, Switch, Steam Deck, Keyboard/Mouse, or Touch prompt glyphs.
  */
 export interface InputPromptResolver {
-  getDevice(): InputPromptDevice;
-  setDevice(device: InputPromptDevice): void;
-  /** Infer `'playstation' | 'switch' | 'xbox'` from a Web Gamepad `gamepad.id` string. */
-  detectGamepadDevice(gamepadId: string): InputPromptDevice;
+  getDevice(): PromptDeviceFamily;
+  setDevice(device: PromptDeviceFamily): void;
+  /** Infer `'steamdeck' | 'playstation' | 'switch' | 'xbox'` from a Web Gamepad `gamepad.id` string. */
+  detectGamepadDevice(
+    gamepadId: string,
+    options?: DetectGamepadPromptDeviceOptions,
+  ): PromptDeviceFamily;
   /** Register or replace bindings for a single logical action. */
   bind(action: string, bindings: ActionPromptBindings): void;
   /** Replace or merge multiple action bindings at once. */
@@ -53,7 +95,7 @@ export interface InputPromptResolver {
   /** Resolve a logical action name to its device-specific glyph & label. */
   resolve(
     action: string,
-    deviceOverride?: InputPromptDevice,
+    deviceOverride?: PromptDeviceFamily,
   ): ResolvedInputPrompt;
   /**
    * Format a prompt template string containing `{action}` placeholders
@@ -62,12 +104,12 @@ export interface InputPromptResolver {
   formatHint(
     template: string,
     options?: {
-      readonly device?: InputPromptDevice;
+      readonly device?: PromptDeviceFamily;
       readonly wrap?: (prompt: ResolvedInputPrompt) => string;
     },
   ): string;
   /** Subscribe to active device switches. Returns an unsubscribe callback. */
-  onDeviceChange(listener: (device: InputPromptDevice) => void): () => void;
+  onDeviceChange(listener: (device: PromptDeviceFamily) => void): () => void;
 }
 
 const KEYBOARD_GLYPHS: Readonly<Record<string, string>> = Object.freeze({
@@ -92,8 +134,64 @@ const KEYBOARD_GLYPHS: Readonly<Record<string, string>> = Object.freeze({
   WASD: 'WASD',
 });
 
+/**
+ * Valve Steam Deck button, bumper/trigger, rear-grip (`L4`/`L5`/`R4`/`R5`),
+ * system (`View`/`Menu`/`Steam`/`QAM`), trackpad, stick, and D-pad prompt glyphs.
+ */
+export const STEAMDECK_GLYPHS: Readonly<Record<string, string>> = Object.freeze({
+  // Standard face buttons (canonical + direct ABXY keys)
+  South: 'A',
+  East: 'B',
+  West: 'X',
+  North: 'Y',
+  A: 'A',
+  B: 'B',
+  X: 'X',
+  Y: 'Y',
+  // Bumpers & triggers (canonical LB/RB/LT/RT + physical Steam Deck L1/R1/L2/R2)
+  LB: 'L1',
+  RB: 'R1',
+  LT: 'L2',
+  RT: 'R2',
+  L1: 'L1',
+  R1: 'R1',
+  L2: 'L2',
+  R2: 'R2',
+  // Steam Deck rear grip paddles
+  L4: 'L4',
+  L5: 'L5',
+  R4: 'R4',
+  R5: 'R5',
+  // System & menu buttons
+  Back: 'View',
+  View: 'View',
+  Start: 'Menu',
+  Menu: 'Menu',
+  Steam: 'STEAM',
+  QAM: '...',
+  // Thumbsticks & stick clicks
+  LS: 'L3',
+  RS: 'R3',
+  L3: 'L3',
+  R3: 'R3',
+  LeftStick: 'L-Stick',
+  RightStick: 'R-Stick',
+  // Capacitive trackpads
+  LeftTrackpad: 'L-Pad',
+  RightTrackpad: 'R-Pad',
+  LeftTrackpadClick: 'L-Pad Click',
+  RightTrackpadClick: 'R-Pad Click',
+  LPad: 'L-Pad',
+  RPad: 'R-Pad',
+  // D-Pad
+  DPadUp: 'D-Up',
+  DPadDown: 'D-Down',
+  DPadLeft: 'D-Left',
+  DPadRight: 'D-Right',
+});
+
 const GAMEPAD_GLYPHS: Readonly<
-  Record<'xbox' | 'playstation' | 'switch', Readonly<Record<string, string>>>
+  Record<GamepadPromptDevice, Readonly<Record<string, string>>>
 > = Object.freeze({
   xbox: Object.freeze({
     South: 'A',
@@ -149,6 +247,7 @@ const GAMEPAD_GLYPHS: Readonly<
     DPadLeft: 'D-Left',
     DPadRight: 'D-Right',
   }),
+  steamdeck: STEAMDECK_GLYPHS,
 });
 
 const TOUCH_GLYPHS: Readonly<Record<string, string>> = Object.freeze({
@@ -160,12 +259,36 @@ const TOUCH_GLYPHS: Readonly<Record<string, string>> = Object.freeze({
 });
 
 /**
- * Infer controller prompt family from a browser `Gamepad.id` string.
+ * Type guard checking whether a {@link PromptDeviceFamily} is a gamepad/handheld controller family.
+ */
+export function isGamepadPromptDevice(
+  device: PromptDeviceFamily,
+): device is GamepadPromptDevice {
+  return (
+    device === 'xbox' ||
+    device === 'playstation' ||
+    device === 'switch' ||
+    device === 'steamdeck'
+  );
+}
+
+/**
+ * Infer controller prompt family from a browser `Gamepad.id` string (and optional
+ * Steam Deck runtime hint from `window.broughtDesktop?.steam?.isSteamDeck()`).
  */
 export function detectGamepadPromptDevice(
   gamepadId: string,
-): InputPromptDevice {
+  options?: DetectGamepadPromptDeviceOptions,
+): PromptDeviceFamily {
   const lower = gamepadId.toLowerCase();
+  if (
+    lower.includes('steam deck') ||
+    lower.includes('steamdeck') ||
+    (lower.includes('28de') && lower.includes('1205')) ||
+    (lower.includes('valve') && lower.includes('neptune'))
+  ) {
+    return 'steamdeck';
+  }
   if (
     lower.includes('dualsense') ||
     lower.includes('dualshock') ||
@@ -184,14 +307,17 @@ export function detectGamepadPromptDevice(
   ) {
     return 'switch';
   }
+  if (options?.isSteamDeck === true) {
+    return 'steamdeck';
+  }
   return 'xbox';
 }
 
 function formatCodeGlyph(
-  device: InputPromptDevice,
+  device: PromptDeviceFamily,
   code: string,
   overrides?: Partial<
-    Record<InputPromptDevice, Readonly<Record<string, string>>>
+    Record<PromptDeviceFamily, Readonly<Record<string, string>>>
   >,
 ): string {
   const custom = overrides?.[device]?.[code];
@@ -221,14 +347,15 @@ function formatCodeGlyph(
 
 /**
  * Create an input prompt glyph resolver mapping logical game actions and active
- * {@link InputPromptDevice} to Xbox, PlayStation, Switch, Keyboard/Mouse, or Touch glyphs.
+ * {@link PromptDeviceFamily} to Xbox, PlayStation, Switch, Steam Deck, Keyboard/Mouse,
+ * or Touch glyphs.
  */
 export function createInputPromptResolver(
   options: InputPromptResolverOptions = {},
 ): InputPromptResolver {
-  let activeDevice: InputPromptDevice = options.initialDevice ?? 'keyboard';
+  let activeDevice: PromptDeviceFamily = options.initialDevice ?? 'keyboard';
   const bindingsMap = new Map<string, ActionPromptBindings>();
-  const listeners = new Set<(device: InputPromptDevice) => void>();
+  const listeners = new Set<(device: PromptDeviceFamily) => void>();
 
   if (options.bindings !== undefined) {
     for (const [action, binding] of Object.entries(options.bindings)) {
@@ -238,16 +365,13 @@ export function createInputPromptResolver(
 
   const resolve = (
     action: string,
-    deviceOverride?: InputPromptDevice,
+    deviceOverride?: PromptDeviceFamily,
   ): ResolvedInputPrompt => {
     const device = deviceOverride ?? activeDevice;
     const binding = bindingsMap.get(action);
 
     let code = binding?.[device];
-    if (
-      code === undefined &&
-      (device === 'xbox' || device === 'playstation' || device === 'switch')
-    ) {
+    if (code === undefined && isGamepadPromptDevice(device)) {
       code = binding?.gamepad;
     }
     if (code === undefined) {
@@ -265,10 +389,10 @@ export function createInputPromptResolver(
   };
 
   return {
-    getDevice(): InputPromptDevice {
+    getDevice(): PromptDeviceFamily {
       return activeDevice;
     },
-    setDevice(device: InputPromptDevice): void {
+    setDevice(device: PromptDeviceFamily): void {
       if (device === activeDevice) {
         return;
       }
@@ -295,7 +419,7 @@ export function createInputPromptResolver(
         return wrap(prompt);
       });
     },
-    onDeviceChange(listener: (device: InputPromptDevice) => void): () => void {
+    onDeviceChange(listener: (device: PromptDeviceFamily) => void): () => void {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);

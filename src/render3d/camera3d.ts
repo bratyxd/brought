@@ -378,7 +378,12 @@ export interface IsometricCamera3DHandle {
   /** Advance damping and update `camera.position`, `camera.lookAt`, and `camera.zoom`. */
   update(dtSeconds: number): void;
   /** Read current focus target and zoom. */
-  getState(): { readonly target: Vec3Like; readonly zoom: number; readonly yaw: number; readonly pitch: number };
+  getState(): {
+    readonly target: Vec3Like;
+    readonly zoom: number;
+    readonly yaw: number;
+    readonly pitch: number;
+  };
   dispose(): void;
 }
 

@@ -1,26 +1,24 @@
 import { Ticker } from 'pixi.js';
 
 /**
- * Structural contract for `@pixi/3d` and PixiJS actors configured with `autoUpdate: false`
- * (`Model3D.player` / `AnimationPlayer`, `ParticleSystem3D`, `OrbitCamera`, `FPSCamera`,
- * `AnimatedSprite`, or custom render-phase updatables).
+ * Structural contract for PixiJS render-phase actors configured with `autoUpdate: false`
+ * (`AnimatedSprite`, custom render-phase updatables, or 3D actors when using `brought/render3d`).
  */
-export interface Pixi3DUpdatable {
+export interface RenderUpdatable {
   update(ticker?: Ticker): unknown;
 }
 
 /**
  * Any actor supported by {@link createUpdatableScheduler}:
- * - Standard Pixi/Pixi3D updatables (`AnimationPlayer`, `OrbitCamera`, `FPSCamera`,
- *   `ParticleSystem3D`, `AnimatedSprite`, etc. with `update(ticker?)` and optional `autoUpdate`)
- * - `Model3D` instances with `.player`
- * - `GrassPipe`-like objects exposing a mutable `time: number` property
+ * - Standard PixiJS updatables (`AnimatedSprite` or objects with `update(ticker?)` and optional `autoUpdate`)
+ * - Holders exposing a `.player` with `update(ticker?)`
+ * - Shader/time-driven objects exposing a mutable `time: number` property
  * - Custom `dtSeconds`-based objects (`{ updateDt(dtSeconds: number): void }`)
  * - Plain `(dtSeconds: number) => void` callback functions
  */
 export type ManagedUpdatable =
-  | (Pixi3DUpdatable & { autoUpdate?: boolean })
-  | { readonly player?: (Pixi3DUpdatable & { autoUpdate?: boolean }) | undefined }
+  | (RenderUpdatable & { autoUpdate?: boolean })
+  | { readonly player?: (RenderUpdatable & { autoUpdate?: boolean }) | undefined }
   | { time: number }
   | { updateDt(dtSeconds: number): unknown }
   | ((dtSeconds: number) => unknown);
@@ -52,14 +50,13 @@ export function prepareStepTicker(dtSeconds: number): Ticker {
 }
 
 /**
- * Step a collection of `autoUpdate: false` `@pixi/3d` actors synchronously with
+ * Step a collection of `autoUpdate: false` PixiJS actors synchronously with
  * Ritmo's render phase using a reusable, non-running Pixi `Ticker`.
  *
- * Safely ignores `null` / `undefined` entries (such as `model.player` on an
- * unanimated glTF) and non-positive or non-finite `dtSeconds`.
+ * Safely ignores `null` / `undefined` entries and non-positive or non-finite `dtSeconds`.
  */
-export function stepPixi3DUpdatables(
-  updatables: Iterable<Pixi3DUpdatable | null | undefined>,
+export function stepUpdatables(
+  updatables: Iterable<RenderUpdatable | null | undefined>,
   dtSeconds: number,
 ): void {
   if (!Number.isFinite(dtSeconds) || dtSeconds <= 0) {
@@ -86,12 +83,12 @@ export interface UpdatableSchedulerOptions {
 }
 
 /**
- * Centralized render-phase scheduler managing `autoUpdate: false` PixiJS and `@pixi/3d`
- * actors so nothing ever races on `Ticker.shared`.
+ * Centralized render-phase scheduler managing `autoUpdate: false` PixiJS actors
+ * so nothing ever races on `Ticker.shared`.
  */
 export interface UpdatableScheduler {
   /**
-   * Register an updatable actor, `Model3D`, `GrassPipe`, or callback.
+   * Register an updatable actor or callback.
    * Automatically forces `autoUpdate = false` on registration.
    * Returns an idempotent `unregister` function.
    */
@@ -117,8 +114,8 @@ export interface UpdatableScheduler {
 }
 
 type SchedulerEntry =
-  | { readonly kind: 'ticker'; readonly key: ManagedUpdatable; readonly target: Pixi3DUpdatable }
-  | { readonly kind: 'grass'; readonly key: ManagedUpdatable; readonly target: { time: number } }
+  | { readonly kind: 'ticker'; readonly key: ManagedUpdatable; readonly target: RenderUpdatable }
+  | { readonly kind: 'time'; readonly key: ManagedUpdatable; readonly target: { time: number } }
   | { readonly kind: 'dtObject'; readonly key: ManagedUpdatable; readonly target: { updateDt(dtSeconds: number): unknown } }
   | { readonly kind: 'fn'; readonly key: ManagedUpdatable; readonly fn: (dtSeconds: number) => unknown };
 
@@ -144,7 +141,7 @@ function classifyUpdatable(target: ManagedUpdatable): SchedulerEntry | null {
     return null;
   }
 
-  // Model3D or holder with `.player` (extract player and force autoUpdate = false).
+  // Holder with `.player` (extract player and force autoUpdate = false).
   if ('player' in target) {
     const player = target.player;
     if (player != null && typeof player.update === 'function') {
@@ -168,7 +165,7 @@ function classifyUpdatable(target: ManagedUpdatable): SchedulerEntry | null {
   }
 
   if ('time' in target && typeof target.time === 'number') {
-    return { kind: 'grass', key: target, target };
+    return { kind: 'time', key: target, target };
   }
 
   return null;
@@ -176,8 +173,8 @@ function classifyUpdatable(target: ManagedUpdatable): SchedulerEntry | null {
 
 /**
  * Create a managed `autoUpdate: false` scheduler for render-phase actors
- * (`Model3D`, `AnimationPlayer`, `OrbitCamera`, `FPSCamera`, `ParticleSystem3D`,
- * `AnimatedSprite`, `GrassPipe`, or custom view-side updatables).
+ * (`AnimatedSprite`, custom `update(ticker)` / `updateDt(dt)` objects, time-driven
+ * pipes, or view callbacks).
  */
 export function createUpdatableScheduler(
   options: UpdatableSchedulerOptions = {},
@@ -241,7 +238,7 @@ export function createUpdatableScheduler(
             entry.target.update(ticker);
             break;
           }
-          case 'grass': {
+          case 'time': {
             entry.target.time += scaledDt;
             break;
           }

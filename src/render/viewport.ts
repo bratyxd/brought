@@ -1,7 +1,6 @@
-import type { View3D } from '@pixi/3d';
 import type { Container } from 'pixi.js';
 import type { Vec2Like } from '../shared/types';
-import type { BroughtRendererHandle } from './renderer';
+import type { BroughtRenderer } from './renderer';
 
 /**
  * Virtual-resolution scaling strategy.
@@ -52,6 +51,16 @@ export interface ViewportLayout {
 }
 
 /**
+ * Structural inset viewport target (for example a `View3D` from `brought/render3d`)
+ * whose position and pixel size stay synchronized to {@link ViewportLayout.viewportRect}.
+ */
+export interface ViewportInsetTargetLike {
+  autoResize: boolean;
+  readonly position: { set(x: number, y: number): unknown };
+  setSize(width: number, height: number): unknown;
+}
+
+/**
  * Options for {@link createViewportScaler}.
  */
 export interface ViewportScalerOptions {
@@ -63,10 +72,10 @@ export interface ViewportScalerOptions {
   readonly mode?: ViewportScaleMode;
   /** Optional 2D container whose `position` and `scale` track `viewportRect` and `scale`. */
   readonly target?: Pick<Container, 'position' | 'scale'> | null;
-  /** Optional `View3D` whose inset viewport position and pixel size stay synced to `viewportRect`. */
-  readonly view3d?: Pick<View3D, 'autoResize' | 'position' | 'setSize'> | null;
+  /** Optional inset viewport target (e.g. `View3D`) whose position and pixel size stay synced to `viewportRect`. */
+  readonly view3d?: ViewportInsetTargetLike | null;
   /** Optional Brought renderer handle to subscribe to `onResize` automatically. */
-  readonly renderer?: Pick<BroughtRendererHandle, 'onResize' | 'app'> | null;
+  readonly renderer?: Pick<BroughtRenderer, 'onResize' | 'app'> | null;
   /** Optional HTML element to observe with `ResizeObserver`. */
   readonly resizeTo?: Element | null;
   /** Optional initial screen width (used when no renderer/element size is available yet). */

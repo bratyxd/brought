@@ -1,14 +1,3 @@
-// CRITICAL: Side-effect import `@pixi/3d` BEFORE any `Application.init()` call so
-// `@pixi/3d`'s WebGPU and WebGL2 renderer loaders are registered with PixiJS.
-import '@pixi/3d';
-
-import {
-  Container3D,
-  View3D,
-  setDracoDecoderPath,
-  type View3DOptions,
-  type dracoDecoderUrls,
-} from '@pixi/3d';
 import {
   Application,
   Container,
@@ -16,8 +5,11 @@ import {
 } from 'pixi.js';
 import {
   DEFAULT_BROUGHT_RENDERER_CONFIG,
+  type BroughtRenderer2DOptions as SharedBroughtRenderer2DOptions,
   type BroughtRendererBackend,
-  type BroughtRendererConfig,
+  type BroughtRendererContextEvent,
+  type BroughtRendererContextListener,
+  type BroughtRendererResizeListener,
 } from '../shared/types';
 import {
   assertRendererBackend,
@@ -26,81 +18,32 @@ import {
 } from './preference';
 
 /**
- * Draco decoder URL configuration for offline / self-hosted Electron & Web builds.
- *
- * Pass either a base directory URL (e.g. `'./draco'` or `'/draco'`, resolving
- * `draco_wasm_wrapper.js` and `draco_decoder.wasm`) or explicit `{ jsUrl, wasmUrl }`
- * overrides.
- */
-export type DracoDecoderPathConfig = string | Partial<typeof dracoDecoderUrls>;
-
-/**
  * Callback invoked whenever the renderer canvas resizes.
  */
-export type RendererResizeListener = (width: number, height: number) => void;
+export type RendererResizeListener = BroughtRendererResizeListener;
 
 /**
- * Diagnostic payload forwarded to {@link BroughtRendererHandle.onContextLost}
- * and {@link BroughtRendererHandle.onContextRestored} listeners.
+ * Diagnostic payload forwarded to {@link BroughtRenderer.onContextLost}
+ * and {@link BroughtRenderer.onContextRestored} listeners.
  */
-export interface RendererContextEvent {
-  readonly backend: BroughtRendererBackend;
-  readonly reason?: string;
-  readonly nativeEvent?: unknown;
-}
+export type RendererContextEvent = BroughtRendererContextEvent;
 
 /**
  * Listener invoked on GPU/WebGL context loss or restoration.
  */
-export type RendererContextListener = (event: RendererContextEvent) => void;
+export type RendererContextListener = BroughtRendererContextListener;
 
 /**
- * Options for {@link createBroughtRenderer}.
+ * Options for {@link createBroughtRenderer} (pure 2D WebGPU/WebGL2 renderer; zero `@pixi/3d`).
  */
-export interface CreateBroughtRendererOptions extends BroughtRendererConfig {
+export interface CreateBroughtRendererOptions
+  extends SharedBroughtRenderer2DOptions {
   /** Existing canvas element to render into. */
   readonly canvas?: ApplicationOptions['canvas'];
   /** Optional DOM element to append `app.canvas` to after initialization. */
   readonly mount?: HTMLElement | null;
-  /** Logical canvas width in CSS pixels (ignored when `resizeTo` is active). */
-  readonly width?: number;
-  /** Logical canvas height in CSS pixels (ignored when `resizeTo` is active). */
-  readonly height?: number;
   /** Element or `Window` to automatically track for canvas resizing. */
   readonly resizeTo?: ApplicationOptions['resizeTo'];
-  /**
-   * Whether `app.ticker` should start automatically.
-   *
-   * Defaults to `false` so Ritmo's fixed-step loop owns frame timing cleanly and calls
-   * `renderer.renderFrame()`.
-   */
-  readonly autoStart?: boolean;
-  /**
-   * Enable the `@pixi/3d` 3D pipeline by mounting a `View3D` between `background2d` and `world2d`,
-   * plus a dedicated `world3d` child container inside `view3d.root`.
-   *
-   * Defaults to `false`.
-   */
-  readonly enable3D?: boolean;
-  /**
-   * Optional overrides forwarded to `new View3D(...)` when `enable3D` is `true`.
-   * Defaults `toneMapping` to `'aces'` and `autoResize` to `true` (unless explicit width/height are given).
-   */
-  readonly view3d?: Partial<View3DOptions>;
-  /**
-   * Configure self-hosted Draco decoder URLs before initialization so Electron/offline
-   * builds never fetch decoders from Google's CDN.
-   */
-  readonly dracoDecoderPath?: DracoDecoderPathConfig;
-  /**
-   * Pass `releaseGlobalResources: true` to `app.destroy(...)` when tearing down and
-   * recreating an application in the same tab. Defaults to `false`.
-   */
-  readonly releaseGlobalResourcesOnDispose?: boolean;
-  /**
-   * Remove the canvas element from the DOM during `dispose()`. Defaults to `true`.
-   */
-  readonly removeViewOnDispose?: boolean;
   /**
    * Additional low-level PixiJS `Application.init(...)` options (such as `webgl`, `webgpu`,
    * `hello`, `sharedTicker`, or `depth`).
@@ -111,12 +54,21 @@ export interface CreateBroughtRendererOptions extends BroughtRendererConfig {
 }
 
 /**
- * Live Brought renderer handle exposing PixiJS v8 + optional `@pixi/3d` canonical layers.
- *
- * Canonical stage layering (bottom to top):
- * `background2d` -> optional `view3d` -> `world2d` -> `hudLayer`.
+ * Alias for {@link CreateBroughtRendererOptions} matching `brought/core`'s
+ * `BroughtRenderer2DOptions` contract plus PixiJS/DOM mounting options.
  */
-export interface BroughtRendererHandle {
+export type BroughtRenderer2DOptions = CreateBroughtRendererOptions;
+
+/**
+ * Pure 2D WebGPU-first Brought renderer handle exposing canonical 2D PixiJS v8 layers.
+ *
+ * Canonical 2D stage layering (bottom to top):
+ * `background2d` -> `world2d` -> `hudLayer`.
+ *
+ * For optional 3D rendering (`View3D` + `world3d` + Draco), use `createBroughtRenderer3D`
+ * from `brought/render3d`.
+ */
+export interface BroughtRenderer {
   readonly app: Application;
   readonly backend: BroughtRendererBackend;
   readonly isWebGpu: boolean;
@@ -124,10 +76,16 @@ export interface BroughtRendererHandle {
   readonly background2d: Container;
   readonly world2d: Container;
   readonly hudLayer: Container;
-  readonly view3d: View3D | null;
-  readonly world3d: Container3D | null;
+  /** Underlying PixiJS HTML canvas element (`app.canvas`). */
+  readonly canvas: Application['canvas'];
+  /** Current logical viewport width in CSS pixels (`app.renderer.screen.width`). */
+  readonly width: number;
+  /** Current logical viewport height in CSS pixels (`app.renderer.screen.height`). */
+  readonly height: number;
   /** Number of WebGL context loss or WebGPU `GPUDevice.lost` events observed on this handle. */
   readonly contextLossCount: number;
+  /** Explicitly resize the PixiJS renderer surface (no-op when disposed or non-positive). */
+  resize(width: number, height: number): void;
   /**
    * Subscribe to PixiJS renderer resize notifications (`app.renderer.on('resize')`).
    * Returns an unsubscribe callback. Automatically cleaned up on `dispose()`.
@@ -147,67 +105,10 @@ export interface BroughtRendererHandle {
   dispose(): void;
 }
 
-const ABSOLUTE_DRACO_URL_SCHEME = /^(?:https?:\/\/|file:\/\/|blob:|data:|brought:\/\/)/i;
-
 /**
- * Resolve a Draco decoder asset URL against `document.baseURI` when running in a
- * browser/Electron page and the configured path is relative.
- *
- * `@pixi/3d`'s inline blob worker resolves relative URLs against `self.location.origin`
- * rather than `document.baseURI`, which causes 404s on subpath static hosts such as
- * itch.io or GitHub Pages (`web.base: './'`). Pre-resolving relative paths against
- * `document.baseURI` fixes subpath hosting while leaving absolute URLs
- * (`http(s)://`, `file://`, `blob:`, `data:`, `brought://`) untouched.
+ * Backward-compatible alias for {@link BroughtRenderer}.
  */
-export function resolveDracoDecoderUrl(
-  rawPath: string,
-  baseURI?: string,
-): string {
-  if (rawPath.length === 0 || ABSOLUTE_DRACO_URL_SCHEME.test(rawPath)) {
-    return rawPath;
-  }
-
-  const effectiveBaseURI =
-    baseURI ??
-    (globalThis as { document?: { baseURI?: string } }).document?.baseURI;
-
-  if (typeof effectiveBaseURI !== 'string' || effectiveBaseURI.length === 0) {
-    return rawPath;
-  }
-
-  try {
-    return new URL(rawPath, effectiveBaseURI).href;
-  } catch {
-    return rawPath;
-  }
-}
-
-function applyDracoDecoderConfig(config: DracoDecoderPathConfig): void {
-  if (typeof config === 'string') {
-    const trimmedRaw = config.trim();
-    const withoutTrailing = trimmedRaw.replace(/\/+$/, '');
-    const prefix =
-      withoutTrailing.length > 0
-        ? `${withoutTrailing}/`
-        : trimmedRaw.startsWith('/')
-          ? '/'
-          : '';
-    setDracoDecoderPath({
-      jsUrl: resolveDracoDecoderUrl(`${prefix}draco_wasm_wrapper.js`),
-      wasmUrl: resolveDracoDecoderUrl(`${prefix}draco_decoder.wasm`),
-    });
-    return;
-  }
-
-  const resolved: Partial<typeof dracoDecoderUrls> = {};
-  if (config.jsUrl !== undefined) {
-    resolved.jsUrl = resolveDracoDecoderUrl(config.jsUrl);
-  }
-  if (config.wasmUrl !== undefined) {
-    resolved.wasmUrl = resolveDracoDecoderUrl(config.wasmUrl);
-  }
-  setDracoDecoderPath(resolved);
-}
+export type BroughtRendererHandle = BroughtRenderer;
 
 function resolveDefaultResolution(explicit?: number): number {
   if (explicit !== undefined) {
@@ -283,28 +184,22 @@ interface EventTargetCanvasLike {
 }
 
 /**
- * Initialize a WebGPU-first PixiJS v8 + optional `@pixi/3d` renderer configured for Brought.
+ * Initialize a pure 2D WebGPU-first PixiJS v8 renderer configured for Brought
+ * (zero `@pixi/3d` imports or bundle weight).
  *
  * - Tries WebGPU first (`['webgpu', 'webgl']` by default, `['webgpu']` when `requireWebGpu: true`,
  *   never `'canvas'`).
  * - On Electron desktop, throws if `webgpuRequiredOnDesktop: true` and WebGPU did not activate,
  *   or emits a clear diagnostic warning on unexpected WebGL2 fallback.
- * - Mounts canonical stage layers: `background2d` -> optional `view3d` -> `world2d` -> `hudLayer`
- *   so 2D HUD always receives pointer events cleanly above 3D.
- * - Creates a dedicated `world3d` child container under `view3d.root` so game code never clears
- *   or hides `view3d.root` (which owns `view3d.camera`).
+ * - Mounts canonical 2D stage layers: `background2d` -> `world2d` -> `hudLayer`.
  * - Attaches a `ResizeObserver(() => app.queueResize())` whenever `resizeTo` is an `HTMLElement`
  *   so CSS/layout resizes update the canvas even when `window` does not resize.
  * - Disables `app.ticker` auto-start by default (`autoStart: false`) so Ritmo's fixed-step loop
  *   owns timing and drives `renderFrame()`.
  */
 export async function createBroughtRenderer(
-  options: CreateBroughtRendererOptions = {},
-): Promise<BroughtRendererHandle> {
-  if (options.dracoDecoderPath !== undefined) {
-    applyDracoDecoderConfig(options.dracoDecoderPath);
-  }
-
+  options: BroughtRenderer2DOptions = {},
+): Promise<BroughtRenderer> {
   const preference = resolveRendererPreference(options);
   const autoStart = options.autoStart ?? false;
   const antialias = options.antialias ?? DEFAULT_BROUGHT_RENDERER_CONFIG.antialias;
@@ -370,29 +265,8 @@ export async function createBroughtRenderer(
   const world2d = new Container({ label: 'brought-world2d' });
   const hudLayer = new Container({ label: 'brought-hudLayer' });
 
-  let view3d: View3D | null = null;
-  let world3d: Container3D | null = null;
-
-  if (options.enable3D === true) {
-    const hasExplicitViewSize =
-      options.view3d?.width !== undefined ||
-      options.view3d?.height !== undefined;
-    view3d = new View3D({
-      autoResize: hasExplicitViewSize ? false : true,
-      toneMapping: 'aces',
-      ...options.view3d,
-    });
-    world3d = new Container3D({
-      label: 'brought-world3d',
-      parent: view3d.root,
-    });
-  }
-
-  // Canonical stage layering: background2d -> optional view3d -> world2d -> hudLayer
+  // Canonical 2D stage layering: background2d -> world2d -> hudLayer
   app.stage.addChild(background2d);
-  if (view3d !== null) {
-    app.stage.addChild(view3d);
-  }
   app.stage.addChild(world2d);
   app.stage.addChild(hudLayer);
 
@@ -598,6 +472,24 @@ export async function createBroughtRenderer(
   }
   attachWebGpuDeviceLost();
 
+  const resize = (width: number, height: number): void => {
+    if (
+      disposed ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      return;
+    }
+    const resizable = app.renderer as unknown as {
+      resize?(w: number, h: number): void;
+    };
+    if (typeof resizable?.resize === 'function') {
+      resizable.resize(width, height);
+    }
+  };
+
   const onResize = (listener: RendererResizeListener): (() => void) => {
     if (disposed) {
       return () => {};
@@ -680,17 +572,6 @@ export async function createBroughtRenderer(
       app.ticker.stop();
     }
 
-    // Tear down View3D explicitly before app.destroy without destroying shared
-    // Geometry3D / Material3D / Scene3DSource / textures.
-    if (view3d !== null) {
-      view3d.removeFromParent();
-      if (!view3d.destroyed) {
-        view3d.destroy({ children: true });
-      }
-      view3d = null;
-      world3d = null;
-    }
-
     // Destroy 2D layers and Application without destroying shared Assets-cached textures.
     app.destroy(
       { removeView, releaseGlobalResources },
@@ -706,11 +587,19 @@ export async function createBroughtRenderer(
     background2d,
     world2d,
     hudLayer,
-    view3d,
-    world3d,
+    get canvas(): Application['canvas'] {
+      return app.canvas;
+    },
+    get width(): number {
+      return app.renderer?.screen?.width ?? 0;
+    },
+    get height(): number {
+      return app.renderer?.screen?.height ?? 0;
+    },
     get contextLossCount(): number {
       return contextLossCount;
     },
+    resize,
     onResize,
     onContextLost,
     onContextRestored,
