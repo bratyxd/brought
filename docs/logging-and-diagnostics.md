@@ -1,20 +1,22 @@
-# Unified Logging & Diagnostic Feedback Bundles (`brought/logging`)
+# Opt-In Structured Logging & Diagnostic Feedback Bundles (`brought/logging`)
 
-Brought ships a Bring-Engine-inspired structured logging and player-feedback diagnostics subsystem designed for **zero-friction bug troubleshooting** while preserving strict deterministic simulation purity (`src/sim/`).
+> **Opt-In Subsystem**: `brought/logging` is an **optional, recommended helper** — enable it with `brought create <dir> --logging` or add it anytime a game needs rotating desktop file logs, structured crash diagnostics, or player bug-report bundles. Simple prototypes and minimal games do not need to wire `brought/logging`.
+
+Brought's logging and diagnostics subsystem is Bring-Engine-inspired and built for **zero-friction bug troubleshooting** while preserving strict deterministic simulation purity (`src/sim/`).
 
 ---
 
 ## 1. Architecture & Strict `src/sim/` Boundary
 
-- **`brought/logging`** is a **host/view/meta-only** subpath. It is blocked in `src/sim/**` by `ritmo/keep-simulation-headless` in `.oxlintrc.json`.
+- **`brought/logging`** is a **host/view-only** subpath. It is blocked in `src/sim/**` by `ritmo/keep-simulation-headless` in `.oxlintrc.json`.
 - **Simulation logging (`SimLogEventSchema`)**: Deterministic simulation systems inside `src/sim/` NEVER log to consoles, clocks, or files directly. Instead, publish typed `SimLogEvent`s (`SimLogEventSchema` imported from `brought/core`) via `Game.System.writeEvent(...)` and drain them in host/view code via `drainSimLogEvents(source, logger)`:
   - Single-player: pass a Ritmo `Events.reader(runtime, SimLogEventDescriptor)`.
-  - Rollback / lockstep netcode: pass `session.events(SimLogEventDescriptor)` — `drainSimLogEvents` strictly reads `.confirmed()` so rolled-back ticks **never double-log**!
+  - Rollback / lockstep netcode: pass `session.events(SimLogEventDescriptor)` — `drainSimLogEvents` strictly reads `.confirmed()` so rolled-back ticks **never double-log**.
 - **Headless tests**: Use `createNoopLogger()` from `brought/core` or `brought/testing` (zero allocations; lazy data thunks are never invoked).
 
 ---
 
-## 2. Logger Setup & Selective High-Signal Discipline
+## 2. Logger Setup & High-Signal Discipline (When Opted In)
 
 ```ts
 import {
@@ -31,25 +33,25 @@ const logger = createBroughtLogger({
   redact: true,     // Strips tokens, passwords, emails & OS home paths
   sinks: [
     createConsoleSink({ minLevel: import.meta.env.DEV ? 'debug' : 'warn' }),
-    createDesktopIpcSink(), // Batches to Electron `userData/logs/engine.log`
+    createDesktopIpcSink(), // Batches to Electron `userData/logs/engine.log` (no-op on Web)
   ],
 });
 
 const uninstallGlobalErrors = installGlobalErrorCapture(logger);
 ```
 
-### Mandatory Logging Discipline (Bring Engine Parity)
+### Best-Practice Logging Discipline
 1. **Single-line Bring format**: `[YYYY-MM-DD HH:MM:SS.mmm] [LEVEL] [category] <msg> <json>` — `\r`/`\n` are sanitized to spaces and long lines are truncated at UTF-8 code-point boundaries.
 2. **Never spam hot loops at `info`+**: Per-tick/per-frame instrumentation belongs at `trace`/`debug` using lazy thunks (`logger.debug('Step metrics', () => ({ entities, dt }))`) so disabled levels allocate nothing.
-3. **Always log lifecycle & error milestones**: Boot, renderer backend resolved, save loaded or `.bak` recovered, level transition, LiveOps run commit, network state transitions, and unrecoverable faults.
-4. **Scoped child loggers**: Pass `logger.child('save')`, `logger.child('audio')`, `logger.child('liveops')` into every host subsystem.
-5. **Shutdown order**: Stop the `FixedLoop`, audio, renderer, and LiveOps **before** calling `uninstallGlobalErrors()` and `await logger.dispose()` so final teardown logs flush cleanly.
+3. **Log key lifecycle & error milestones**: Boot, renderer backend resolved, Steam connection status, save loaded or `.bak` recovered, level transitions, network state transitions, and unrecoverable faults.
+4. **Scoped child loggers**: Pass `logger.child('save')`, `logger.child('audio')`, `logger.child('steam')` into host subsystems.
+5. **Shutdown order**: Stop the `FixedLoop`, audio, and renderer **before** calling `uninstallGlobalErrors()` and `await logger.dispose()` so final teardown logs flush cleanly.
 
 ---
 
 ## 3. Electron Rotating Line-Capped File Logs (`brought/electron`)
 
-On Electron desktop builds, `createBroughtDesktopApp` automatically wires `createElectronLogManager` (`src/electron/logging.ts`) onto `window.broughtDesktop.logs`:
+On Steam / Electron desktop builds, `createBroughtDesktopApp` wires `createElectronLogManager` (`src/electron/logging.ts`) onto `window.broughtDesktop.logs`:
 - **`userData/logs/engine.log`**: FIFO 10,000-line rolling cap (configurable via `brought.config.json` `logging.maxFileLines`) with amortized compaction, startup line-count scan persisting caps across restarts, and exact trim on flush/quit or `error`/`fatal` auto-flush.
 - **`userData/logs/crash.log`**: Always-on production crash & GPU-loss log (`uncaughtException`, `unhandledRejection`, `render-process-gone`, `child-process-gone`, `did-fail-load`).
 - **`userData/diagnostics/`**: Sandboxed, path-jailed atomic writer for player diagnostic bundles.
@@ -58,7 +60,7 @@ On Electron desktop builds, `createBroughtDesktopApp` automatically wires `creat
 
 ## 4. Diagnostic Feedback Bundles (Troubleshooting Player Reports)
 
-Wire an in-game **"Report Bug / Copy Diagnostics"** button using `exportDiagnosticBundle`:
+Wire an optional in-game **"Report Bug / Copy Diagnostics"** button using `exportDiagnosticBundle`:
 
 ```ts
 import {
@@ -80,25 +82,24 @@ const bundle = await exportDiagnosticBundle({
     hz: config.targetFps,
     worldChecksum: checksum.ok ? checksum.value : undefined,
   },
-  saves: await saveSystem.getDiagnosticSummary(),
-  liveops: liveops?.getDiagnosticSummary(),
+  saves: await saveSystem?.getDiagnosticSummary(),
   userNote: playerEnteredDescription,
 });
 
-// 1. Compact copy-pasteable text for Discord/GitHub issues:
+// 1. Compact copy-pasteable text for Discord/GitHub/Steam forum reports:
 const summary = formatDiagnosticSummaryText(bundle);
 
-// 2. Desktop: save into `userData/diagnostics/` & reveal folder:
+// 2. Desktop / Steam: save into `userData/diagnostics/` & reveal folder:
 await saveDiagnosticBundleToDesktop(bundle, undefined, { reveal: true });
 
 // 3. Web: trigger browser JSON download:
 downloadDiagnosticBundleInBrowser(bundle);
 
-// 4. Optional HTTP POST to feedback endpoint:
+// 4. Optional HTTP POST to a feedback endpoint:
 await uploadDiagnosticBundle(bundle, 'https://feedback.example.com/v1/report');
 ```
 
-### Mandatory Privacy Redaction (`redactDiagnosticData`)
+### Privacy Redaction (`redactDiagnosticData`)
 Every bundle passes through `redactDiagnosticData` before Zod validation (`BroughtDiagnosticBundleSchema`), automatically scrubbing:
 - Sensitive keys (`authorization`, `token`, `password`, `secret`, `cookie`, `apiKey`, `session`, etc.)
 - Bearer tokens, JWTs, and email addresses embedded in strings/notes

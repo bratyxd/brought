@@ -1,129 +1,147 @@
-# Electron 45, WebGPU & Dual Web/Desktop Deployment
+# Electron 45, Steam & Dual Desktop/Web Deployment
 
-Brought compiles your game once with **Vite 8** into a portable static bundle (`dist-web/`) that runs natively in two places without code forks:
+Brought compiles your game once with **Vite 8** into a lean static bundle (`dist-web/`) that ships natively to two primary targets without code forks:
 
-1. **Standalone Web** — any static host (itch.io, Cloudflare Pages, GitHub Pages, Netlify, S3, including subpath mounts like `/games/my-game/`).
-2. **Electron 45 Desktop** — prebuilt WebGPU-enabled desktop shell serving `dist-web/` over the privileged secure `brought://` protocol, with production crash & rotating file logging, atomic `userData` storage, window-state persistence, multi-display/kiosk/TUIO 1.1 support, and `electron-builder` packaging.
+1. **Steam / Electron 45 Desktop (Primary)** — WebGPU-enabled Electron 45 shell serving `dist-web/` over the privileged secure `brought://` protocol, with first-class Steamworks SDK integration (achievements, stats, rich presence, Steam Cloud, Steam Overlay safety, Steam Deck / Linux GameScope & OSK), unpacked SteamPipe depot builds (`brought build --steam`), crash logging, atomic `userData` storage, and window-state persistence.
+2. **Standalone Web (Secondary)** — any static host (itch.io, Cloudflare Pages, GitHub Pages, Netlify, S3, including subpath mounts like `/games/my-game/`) where `brought/steam` and desktop hooks gracefully degrade to zero-throw no-ops.
 
 ---
 
-## 1. WebGPU Top Priority Policy
+## 1. WebGPU Top Priority & VSync Policy
 
 WebGPU is Brought's top-priority backend across every platform:
 
 | Target | Default Backend Resolution | What happens if WebGPU is unavailable? |
 | --- | --- | --- |
-| **Electron 45 Desktop** | WebGPU **always enabled** out of the box (Chromium 156 + Dawn: D3D12 on Windows, Metal on macOS, Vulkan on Linux) over secure `brought://`. | If `webgpuRequiredOnDesktop: true`, fails fast with an explicit diagnostic error. If `false` (default), logs a clear warning and falls back to **WebGL2**. |
+| **Steam / Electron 45 Desktop** | WebGPU **always enabled** out of the box (Chromium 156 + Dawn: D3D12 on Windows, Metal on macOS, Vulkan on Linux / Steam Deck) over secure `brought://`. | If `webgpuRequiredOnDesktop: true`, fails fast with a diagnostic error. If `false` (default), logs a clear warning and falls back to **WebGL2**. |
 | **Standalone Web (`dist-web/`)** | `preference: ['webgpu', 'webgl']` — always tries **WebGPU first**. | Automatically falls back to **WebGL2** ONLY when WebGPU is unavailable (unless `requireWebGpu: true`, which passes `['webgpu']`). |
 
-> **Never `'canvas'`**: `BroughtRendererBackend` is strictly `'webgpu' | 'webgl'`. Brought never downgrades to the software 2D Canvas renderer, which silently skips filters, `Mesh`, and `@pixi/3d`.
+> **Never `'canvas'`**: `BroughtRendererBackend` is strictly `'webgpu' | 'webgl'`. Brought never downgrades to the software 2D Canvas renderer.
 
-### Electron Pre-Ready GPU Configuration (`configureWebGpuForElectron`)
-Before `app.whenReady()`, `brought/electron` always configures Chromium for reliable hardware WebGPU:
-- Calls `app.disableDomainBlockingFor3DAPIs()` so WebGPU/WebGL contexts are not silently domain-blocked after driver hiccups.
-- On Linux (`process.platform === 'linux'`), appends `enable-features=Vulkan` and `ozone-platform-hint=auto`.
-- When `desktop.webgpuUnsafe: true` or `BROUGHT_UNSAFE_WEBGPU=1` is set (for CI SwiftShader or legacy GPU testing), appends `enable-unsafe-webgpu` and `ignore-gpu-blocklist`.
-- When `desktop.autoplayPolicy === 'no-user-gesture-required'`, appends `autoplay-policy=no-user-gesture-required` (ideal for unattended wall/kiosk installations).
+### Electron Pre-Ready GPU & Steam Configuration (`configureWebGpuForElectron` + `configureElectronForSteam`)
+Before `app.whenReady()`, `brought/electron` configures Chromium for reliable hardware WebGPU, Steam Overlay compatibility, and Steam Deck / Linux GameScope:
+- Calls `app.disableDomainBlockingFor3DAPIs()` so WebGPU/WebGL contexts are not domain-blocked after driver hiccups.
+- On Linux (`process.platform === 'linux'`), appends `enable-features=Vulkan` and `ozone-platform-hint=auto`; when Steam Deck / GameScope (`GAMESCOPE_WAYLAND_DISPLAY`, `SteamDeck=1`, or `STEAM_DECK=1`) is detected, `configureElectronForSteam` applies safe Wayland/X11/Vulkan presentation settings.
+- When `steam.overlaySafe` is enabled (default `true`), keeps GPU presentation flags compatible with the Steam In-Game Overlay.
+- When `desktop.webgpuUnsafe: true` or `BROUGHT_UNSAFE_WEBGPU=1` is set (CI SwiftShader or legacy GPU testing), appends `enable-unsafe-webgpu` and `ignore-gpu-blocklist`.
+- When `desktop.autoplayPolicy === 'no-user-gesture-required'`, appends `autoplay-policy=no-user-gesture-required` so desktop/Steam games can play intro/menu audio immediately on launch.
 
 ### VSync On by Default (Web & Electron)
-- **Keep VSync enabled by default**: Browsers and Electron/Chromium enable VSync automatically (`requestAnimationFrame` cadence + WebGPU/WebGL compositor swap). `configureWebGpuForElectron` intentionally omits `--disable-gpu-vsync` and `--disable-frame-rate-limit` — never add either flag to default Electron Chromium flags, and always drive rendering via `requestAnimationFrame` / Ritmo `FixedLoop` (never `setTimeout`/`setInterval` render loops).
-- **`targetFps` vs. display refresh rate**: `targetFps` in `brought.config.json` (default `60` Hz) is the fixed deterministic simulation tick rate; display presentation remains VSync-locked to the monitor's refresh rate with interpolated transforms (`RenderSync.interpolate`).
-- **No fake Web VSync toggle**: Standard browsers cannot disable VSync from JavaScript — do not expose a fake "VSync Off" toggle in browser/Web settings menus.
+- **Keep VSync enabled by default**: `configureWebGpuForElectron` intentionally omits `--disable-gpu-vsync` and `--disable-frame-rate-limit` — never add either flag to default Electron Chromium flags, and always drive rendering via `requestAnimationFrame` / Ritmo `FixedLoop` (never `setTimeout`/`setInterval`).
+- **`targetFps` vs. display refresh rate**: `targetFps` in `brought.config.json` (default `60` Hz) sets the fixed simulation tick rate; presentation remains VSync-locked to the monitor's refresh rate (60/90/120/144/240 Hz) with interpolated transforms (`RenderSync.interpolate`).
+- **No fake Web VSync toggle**: Standard browsers cannot disable VSync from JavaScript — do not expose a fake "VSync Off" toggle in Web settings menus.
 
 ### Cross-Backend Shader Requirement
-Because standalone Web builds fall back to WebGL2 on browsers/GPUs without WebGPU, **every custom 2D `Filter` and `@pixi/3d` `ShaderBit` / `PostEffect` MUST provide both `gpu` (WGSL) and `gl` (GLSL) programs** — use `createDualFilter`, `createDualShaderBit`, and `createDualPostEffect` from `brought/render`.
+Because standalone Web builds fall back to WebGL2 on browsers/GPUs without WebGPU, **every custom shader MUST provide both `gpu` (WGSL) and `gl` (GLSL) programs** — use `createDualFilter` (`brought/render`) for 2D and `createDualShaderBit` / `createDualPostEffect` (`brought/render3d`) for 3D.
 
 ---
 
-## 2. Privileged `brought://` Scheme, Subpath Portability & Offline Draco
+## 2. Steamworks Integration, Steam Overlay & Steam Deck (`brought/steam`, `brought/electron`)
 
-Packaged desktop apps NEVER load `file://index.html`. Instead, `brought/electron` registers a custom privileged scheme (default `brought`, configurable via `desktop.scheme`):
-
-```ts
-protocol.registerSchemesAsPrivileged([
-  {
-    scheme,
-    privileges: {
-      standard: true,
-      secure: true,
-      supportFetchAPI: true,
-      corsEnabled: true,
-      stream: true,
-    },
-  },
-]);
+### Configuration (`brought.config.json`)
+```json
+{
+  "id": "star-drifter",
+  "name": "Star Drifter",
+  "steam": {
+    "enabled": true,
+    "appId": 480,
+    "restartAppIfNecessary": false,
+    "cloudSaves": true,
+    "steamIdScopedStorage": true,
+    "overlaySafe": true
+  }
+}
 ```
+- `appId`: Numeric Steam App ID (use `480` Spacewar for local dev testing; swap to your real Steam App ID for release depots).
+- `restartAppIfNecessary`: Set `false` during local dev; set `true` for shipped SteamPipe depots so direct `.exe` launches relaunch cleanly through Steam.
+- `cloudSaves`: Enable Steam Cloud (`ISteamRemoteStorage`) sync via `createSteamCloudSaveStore`.
+- `steamIdScopedStorage`: Default `true` — isolates local Electron `userData/storage/<steamId>/` per active Steam64 account on shared PCs.
+- `overlaySafe`: Default `true` — preserves Steam Overlay compatibility (`Shift+Tab` / Steam Deck overlay).
 
-Key capabilities:
-- **WebGPU Secure Context**: `navigator.gpu` requires a secure context; `brought://app/index.html` guarantees `window.isSecureContext === true`.
-- **Single-Game & Multi-Host Serving**: `mountBroughtProtocol` serves either a single `distWebDir` or a custom `protocolResolver(hostname) => dirPath | null` (with strict per-host path & symlink jailing) for multi-game hub shells.
-- **Correct WASM & Streaming MIME Types**: Streams files via `protocol.handle` + `net.fetch(pathToFileURL(...))`, ensuring `application/wasm` MIME types and range/streaming media work reliably.
-- **Dev + Prod COOP/COEP Parity**: Setting `desktop.crossOriginIsolated: true` in `brought.config.json` attaches `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` in **both** Electron's `mountBroughtProtocol` and Vite's `broughtViteConfig()` (`server.headers` + `preview.headers`), so `SharedArrayBuffer` behaves identically in dev and packaged builds.
-- **Relative Asset URLs & Subpath-Safe Offline Draco**:
-  - Use relative asset paths (`./assets/hero.glb`, `./draco`) so `dist-web/` (`web.base: './'`) works identically under Electron's `brought://app/` AND static Web subpath hosts like `https://user.github.io/my-game/` or itch.io iframes!
-  - **Important Draco worker detail**: `@pixi/3d`'s inline blob worker resolves relative Draco URLs against `self.location.origin` (NOT `document.baseURI`). Brought's `createBroughtRenderer({ dracoDecoderPath })` automatically resolves relative paths against `document.baseURI` via `resolveDracoDecoderUrl(...)` before passing absolute URLs to `setDracoDecoderPath`, eliminating 404s on subpath Web hosts!
-  - Run `pnpm exec brought draco` (or `brought draco --from <local-dir>`) to self-host Draco 1.5.7 decoders in `public/draco/`, and `brought draco --check` in CI. `broughtViteConfig()` also runs `createBroughtDracoPlugin` to warn if `.glb`/`.gltf` assets reference `KHR_draco_mesh_compression` without local decoders.
+### Sandboxed Steamworks Main Bridge (`createSteamMainBridge`)
+In Electron's main process, `createSteamMainBridge` dynamically imports the optional peer `steamworks.js` (never bundled into `dist/electron/main.js` — `deps.neverBundle: ['electron', 'steamworks.js']`) and exposes a strictly typed IPC bridge at `window.broughtDesktop.steam`:
+- If `steamworks.js` is not installed or the Steam client is not running, `createSteamMainBridge` gracefully returns an unavailable no-op bridge — local builds and Web builds never crash.
+- **Renderer / Client usage (`brought/steam`)**:
+  ```ts
+  import { createSteamService, createSteamCloudSaveStore } from 'brought/steam';
 
----
+  const steam = createSteamService(); // Reads getSteamBridge(), safe no-op on Web/offline
+  if (await steam.isAvailable()) {
+    const user = await steam.getUserInfo(); // { steamId, personaName, isSteamDeck, appId }
+    await steam.setRichPresence('status', 'In Arena');
+    await steam.unlockAchievement('FIRST_WIN');
+    await steam.storeStats();
+  }
+  ```
+- **Headless testing & non-Steam dev**: Pass `createMockSteamBridge({ isSteamDeck: true, cloudEnabled: true, ... })` into `createSteamService({ bridge })` or `createSteamCloudSaveStore({ bridge })` to test achievements, stats, rich presence, OSK text entry, and Steam Cloud round-trips deterministically in Vitest.
 
-## 3. Desktop Window Modes, Persistence, Multi-Display & Production Hardening
-
-`DEFAULT_BROUGHT_DESKTOP_CONFIG` launches every Brought desktop game in **borderless fullscreen** with `F11` toggling to/from centered resizable `1280×720` windowed mode:
-
-- **Window State Persistence & Multi-Monitor Clamping** (`persistWindowState: true`): Windowed bounds and mode persist to `userData/window-state.json` and automatically clamp back onto connected displays (`clampWindowBoundsToDisplays`) if a secondary monitor is disconnected.
-- **Single-Instance Lock** (`singleInstance: true`): Acquires `app.requestSingleInstanceLock()` and focuses the existing window on duplicate launches; sets Windows AppUserModelId (`app.setAppUserModelId(desktop.appId)`).
-- **Minimal macOS Production Menu**: Replaces Electron's default boilerplate macOS menu (Reload / Toggle DevTools / Learn More) with a clean game-only Hide/Quit menu (`buildMacOsProductionMenuTemplate`).
-- **Always-On Production Crash & GPU-Loss Logging**: Captures `uncaughtException`, `unhandledRejection`, `render-process-gone`, `child-process-gone` (GPU/Dawn crashes), and `did-fail-load` into `userData/logs/crash.log` (not just in smoke mode), with optional `crashReporter` config and `onCrash` hook.
-- **Bring-Style Rotating Engine Logs & Diagnostic Bundles**: `createElectronLogManager` writes structured renderer logs from `brought/logging` (`createDesktopIpcSink`) into a FIFO 10,000-line capped `userData/logs/engine.log` and writes privacy-redacted diagnostic bundles into `userData/diagnostics/*.json`.
-- **Atomic `userData` File Storage**: `createUserDataStorageManager` backs `window.broughtDesktop.storage` with strict key & symlink jailing, async `fs/promises` `realpath` normalization for Windows 8.3 short paths (e.g. `RUNNER~1` in temp/runner directories, commit `0e4f2b7`), per-key write serialization, temp-file + `fsync` + `.bak` rotation + atomic rename, and `readWithMeta`/`readBackup` for seamless `.bak` corruption recovery in `brought/save`.
-- **Interactive Wall / Kiosk / Hub Support**: Configurable `display` (`'primary' | 'external' | number`), `kiosk`, `hideCursor` (serialized race-free via `createCursorVisibilityController`), `autoplayPolicy`, `backgroundThrottling`, `allowedPermissions`, `chromiumSwitches`, built-in TUIO 1.1 UDP receiver + optional WebSocket relay (`desktop.tuio`), and multi-game `desktop.hub` IPC.
-
----
-
-## 4. Electron 45 Security Hardening & Sandboxed Preload
-
-`createBroughtDesktopApp` enforces strict Electron 45 security defaults on every window:
-
-- `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webSecurity: true`, `allowRunningInsecureContent: false`, `autoHideMenuBar: true`.
-- Navigation (`will-navigate`) and popup creation (`setWindowOpenHandler`) are locked strictly to `${scheme}://` and (in dev) `BROUGHT_DEV_URL`. External links go exclusively through allowlisted `openExternal(url)` (`https:` and `mailto:` only).
-
-### Zero-Shim CJS Preload (`dist/electron/preload.cjs`)
-Electron 45 removed legacy Node polyfill shims (`events`, `timers`, `url`) from sandboxed preload scripts. Brought compiles `src/electron/preload.ts` as a self-contained CommonJS file (`dist/electron/preload.cjs`) that imports **only** `electron` (`contextBridge`, `ipcRenderer`).
-
-It exposes the frozen, typed `BroughtDesktopBridge` at `window.broughtDesktop` (accessible safely via `getDesktopBridge()` / `isDesktopRuntime()` from `brought/core`):
-- Window & lifecycle: `getWindowMode()`, `setWindowMode(mode)`, `toggleWindowMode()`, `isFocused()`, `quit()`, `onWindowModeChange`, `onFocusChange`, `onPowerEvent`, `openExternal(url)`, `setCursorVisible(visible)` (serialized through `createCursorVisibilityController` in `src/electron/cursor.ts` — a single promise queue tracking `desiredCursorVisible`, `cursorCssKey`, and document generation across navigations/reloads so concurrent IPC, `did-finish-load`, and `onReady` calls can never race `insertCSS`/`removeInsertedCSS` or leak hidden-cursor stylesheets, commit `b78b53a`), `getDisplays()` (includes `displayFrequency`), `moveToDisplay(selector)`.
-- Storage (`window.broughtDesktop.storage`): `read`, `readWithMeta`, `readBackup`, `write`, `remove`, `list`, `revealDir`.
-- Logs & diagnostics (`window.broughtDesktop.logs`): `append`, `flush`, `readTail`, `writeDiagnosticBundle` / `saveDiagnosticBundle`, `revealDir` / `revealLogsDir` / `revealDiagnosticsDir`.
-- Optional wall/hub bridges: `tuio` (`onFrame`, `getStatus`) and `hub` (`invoke`, `send`, `onMessage`).
-
-### Windows GitHub Actions CI & Preload Purity Gate (`.github/workflows/ci.yml`)
-Every push and pull request to `main` runs on `windows-latest` (`pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check`) and executes an automated **Electron preload sandbox purity gate** against `dist/electron/preload.cjs` that fails CI if the bundle contains any `require()` other than `"electron"`, any dynamic `require(...)`, any ESM `import`, or any Node built-in module, or if `contextBridge.exposeInMainWorld` is missing.
+### Steam Deck & Controller Readiness
+- **Gamepad + Keyboard by default**: Starter templates wire both `Gamepad` and `Keyboard` controls out of the box.
+- **Steam Deck Prompt Glyphs**: `createInputPromptResolver` in `brought/render` includes the `'steamdeck'` device family (`STEAMDECK_GLYPHS`: ABXY, LB/RB/LT/RT, L4/L5/R4/R5 grip buttons, Menu/View/Steam/QAM, sticks/trackpads).
+- **On-Screen Keyboard (OSK)**: Call `await steam.showGamepadTextInput({ description: 'Enter pilot name', maxLength: 24 })` to open the Steam Deck / Big Picture text input dialog cleanly.
+- **Lifecycle Hooks**: Hook `visibilitychange` and `pagehide` alongside `beforeunload` in `src/main.ts` to pause audio/simulation and flush saves cleanly when the Steam Overlay opens, the player Alt-Tabs, or the Steam Deck sleeps.
 
 ---
 
-## 5. Dev Mode, Strict Smoke Harness & Packaging
+## 3. Privileged `brought://` Scheme, Subpath Portability & Offline Draco
 
-### Desktop Development (`brought dev --desktop`)
-1. Starts Vite 8 dev server with HMR (`broughtViteConfig()`, preserving configured port unless `--port` is explicitly passed).
-2. Auto-ensures the Electron 45 binary is downloaded (Electron 45 downloads lazily).
-3. Launches Electron running `dist/electron/main.js` with `BROUGHT_DEV_URL` and `BROUGHT_PROJECT_DIR` (add `--devtools` or press `F12` in dev; `--source` enables `brought-dev` live engine TypeScript exports).
+Packaged desktop apps NEVER load `file://index.html`. Instead, `brought/electron` registers a custom privileged scheme (default `brought`, configurable via `desktop.scheme`) with `standard`, `secure`, `supportFetchAPI`, `corsEnabled`, and `stream` privileges:
+- **WebGPU Secure Context**: `brought://app/index.html` guarantees `window.isSecureContext === true` so `navigator.gpu` is always available.
+- **Correct WASM & Streaming MIME Types**: Streams files via `protocol.handle` + `net.fetch(pathToFileURL(...))` with strict path & symlink jailing.
+- **Dev + Prod COOP/COEP Parity**: Enabling `crossOriginIsolated: true` (in `broughtViteConfig()` and/or `brought.config.json` `desktop.crossOriginIsolated`) attaches `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` in Vite dev, Vite preview, and Electron `brought://` so `SharedArrayBuffer` behaves identically everywhere.
+- **Relative Asset URLs**: Keep `web.base: './'` and relative asset URLs (`./assets/hero.png`) so `dist-web/` runs identically under Electron `brought://app/` and static Web subpath hosts (itch.io, GitHub Pages).
+- **Offline Draco (3D Games Only)**: Pure 2D games using `brought/render` do NOT need Draco. For 3D games using `brought/render3d` with Draco-compressed `.glb`/`.gltf` models, run `pnpm exec brought draco` to self-host Draco 1.5.7 decoders in `public/draco/` and pass `dracoDecoderPath` to `createBroughtRenderer3D` (`resolveDracoDecoderUrl` resolves relative paths against `document.baseURI` so inline blob workers work on both `brought://` and Web subpath hosts).
 
-### Strict WebGPU Desktop Smoke Hook (`BROUGHT_SMOKE_MS`)
-Run `pnpm exec brought dev --desktop --smoke 3000` (or set `BROUGHT_SMOKE_MS=3000`):
-- Evaluates `navigator.gpu` / `requestAdapter()`, `window.isSecureContext`, `window.broughtDesktop`, canvas count, and collected renderer/main errors.
-- Prints one structured `[BROUGHT_SMOKE]` JSON line and passes (`ok: true`, exit `0`) **only** when `errors.length === 0`, `isSecureContext === true`, `hasBroughtDesktop === true`, `hasNavigatorGpu === true`, `canvasCount > 0`, and (when `webgpuRequiredOnDesktop: true`) `hasWebGpuAdapter === true`.
+---
 
-### Building & Packaging
-- **Standalone Web**: `pnpm exec brought build [--zip] [--base <path>] [--sourcemap]` -> `dist-web/` (and optional itch.io-ready ZIP in `release/`). Test subpath/COOP locally with `pnpm exec brought preview --base /subpath/ --coop`.
-- **Desktop**: `pnpm exec brought build --desktop [--unpack] [--platform win,mac,linux] [--arch x64,arm64] [--publish never]`.
-- **pnpm 12 + Windows Packaging**: Always keep `pnpm-workspace.yaml` with `allowBuilds: { electron: true, electron-winstaller: true }` and `nodeLinker: hoisted`, and keep `electron` + `electron-builder` directly in the game's `devDependencies`.
+## 4. Desktop Window Modes, Hardening & Sandboxed Preload
+
+`DEFAULT_BROUGHT_DESKTOP_CONFIG` launches every desktop game in **borderless fullscreen** (`windowMode: 'borderless'`) with `F11` toggling to/from centered resizable `1280×720` windowed mode:
+- **Window State Persistence & Multi-Monitor Clamping** (`persistWindowState: true`): Persists bounds/mode to `userData/window-state.json` and clamps back onto connected displays (`clampWindowBoundsToDisplays`) if a monitor is unplugged.
+- **Single-Instance Lock** (`singleInstance: true`): Acquires `app.requestSingleInstanceLock()` and sets Windows AppUserModelId (`desktop.appId`).
+- **Minimal macOS Production Menu**: Clean game-only Hide/Quit menu (`buildMacOsProductionMenuTemplate`).
+- **Always-On Production Crash Logging**: Captures `uncaughtException`, `unhandledRejection`, `render-process-gone`, `child-process-gone` (GPU/Dawn crashes), and `did-fail-load` into `userData/logs/crash.log`.
+- **Optional Rotating Engine Logs (`brought/logging`)**: `createElectronLogManager` backs `window.broughtDesktop.logs` with a FIFO 10,000-line `userData/logs/engine.log` and `userData/diagnostics/` writer whenever a game opts into `brought/logging`.
+- **Atomic `userData` File Storage (`brought/save`)**: `createUserDataStorageManager` backs `window.broughtDesktop.storage` with strict key/symlink jailing, async `fs/promises` `realpath` normalization (Windows 8.3 short paths such as `RUNNER~1`), per-key write serialization, temp-file + `fsync` + `.bak` rotation + atomic rename, optional Steam-ID directory scoping (`userData/storage/<steamId>/`), and `readWithMeta`/`readBackup` for `.bak` recovery.
+- **Multi-Display & Cursor Controls**: `desktop.display` (`'primary' | 'external' | number`), `desktop.hideCursor`, `getDisplays()` (includes `displayFrequency`), `moveToDisplay(selector)`, and race-free serialized `setCursorVisible(visible)` (`createCursorVisibilityController`).
+
+### Electron 45 Security & Zero-Shim CJS Preload (`dist/electron/preload.cjs`)
+- Enforces `contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`, `webSecurity: true`, `allowRunningInsecureContent: false`, and strict navigation/popup allowlisting (`openExternal` allows only `https:` and `mailto:`).
+- Compiles `src/electron/preload.ts` as a self-contained CommonJS file importing **only** `electron` (`contextBridge`, `ipcRenderer`), enforced on every push/PR by CI's preload sandbox purity gate.
+- Exposes `window.broughtDesktop` (read safely via `getDesktopBridge()` / `isDesktopRuntime()` and `getSteamBridge()` / `isSteamRuntime()` from `brought/core`): window/lifecycle/display/cursor APIs, `storage`, `logs`, and `steam`.
+
+---
+
+## 5. Dev Mode, Smoke Harness & SteamPipe / Web Builds
+
+### Desktop Development & Strict Smoke Check
+- Run `pnpm exec brought dev --desktop` to launch Vite 8 HMR + Electron 45 (`--devtools` or `F12` opens DevTools; `--source` uses live `brought-dev` engine sources).
+- Run `pnpm exec brought dev --desktop --smoke 3000` (or set `BROUGHT_SMOKE_MS=3000`) to verify `[BROUGHT_SMOKE]` passes (`ok: true`, exit `0`) with `errors: []`, `isSecureContext: true`, `hasBroughtDesktop: true`, `hasNavigatorGpu: true`, `canvasCount >= 1`, and (when `webgpuRequiredOnDesktop: true`) `hasWebGpuAdapter: true`.
+
+### SteamPipe Unpacked Depot Build (`brought build --steam`)
+SteamPipe distributes game files directly from an unpacked directory (Steam handles delta compression and installation natively — do NOT ship an NSIS/DMG installer inside a Steam depot):
+```sh
+# 1. Build lean Vite bundle + unpacked SteamPipe-ready Electron depot folder
+pnpm exec brought build --steam
+
+# 2. Verify no dev steam_appid.txt leaked into the unpacked depot (CLI warns automatically)
+# 3. Point your SteamPipe depot .vdf ContentRoot at the unpacked release folder
+```
+- Enable `steam.restartAppIfNecessary: true` in `brought.config.json` for release builds (and keep `steam_appid.txt` strictly out of shipped depots).
+- Keep `pnpm-workspace.yaml` with `allowBuilds: { electron: true, electron-winstaller: true }` and `nodeLinker: hoisted`, and keep `electron` + `electron-builder` in the game's `devDependencies`.
+
+### Standalone Web & General Desktop Packaging
+- **Standalone Web (itch.io / Static Host)**: `pnpm exec brought build --web --zip` (or `brought build --zip`) builds `dist-web/` and packages an itch.io-ready ZIP in `release/`. Verify subpath + COOP/COEP locally via `pnpm exec brought preview --base /subpath/ --coop`.
+- **Direct Desktop Installers (Non-Steam)**: `pnpm exec brought build --desktop [--unpack] [--platform win,mac,linux] [--arch x64,arm64] [--publish never]`.
 
 ---
 
 ## 6. Standalone Web Portability Checklist
 
-- Guard desktop-only UI (Quit button, Window Mode selector, Reveal Saves Folder) behind `isDesktopRuntime()` / `getDesktopBridge()`.
+- Guard desktop/Steam-only UI (Quit button, Window Mode selector, Reveal Saves Folder, Steam Deck OSK) behind `isDesktopRuntime()` / `isSteamRuntime()` (`brought/core`).
+- Use `createSteamService()` (`brought/steam`) so Steam calls become zero-throw no-ops on Web.
 - Keep VSync on by default; do not expose a fake "VSync Off" toggle on Web.
-- Self-host Draco decoders (`brought draco`) and use relative asset paths so `dist-web/` works under subpath hosts (itch.io, GitHub Pages) as well as Electron `brought://`.
-- Use `brought/save` (`createAutoSaveStore` -> Desktop / IndexedDB / LocalStorage / Memory) and `brought/logging` (`downloadDiagnosticBundleInBrowser` on Web, `saveDiagnosticBundleToDesktop` on Electron).
-- Verify subpath + COOP/COEP portability locally via `pnpm exec brought preview --base /subpath/ --coop` before publishing.
+- Hook `visibilitychange` + `pagehide` alongside `beforeunload` for clean audio/save pause across Steam Overlay, Electron close, and Web tabs.
+- For 2D games, import only `brought/render` so Web and Steam bundles carry **0 B of `@pixi/3d`**. For 3D games (`brought/render3d`), self-host Draco decoders (`brought draco`) and use relative asset paths.
+- When opting into `brought/save` / `brought/logging`, use `createAutoSaveStore` (or `createSteamCloudSaveStore` with automatic fallback) and `downloadDiagnosticBundleInBrowser` on Web / `saveDiagnosticBundleToDesktop` on Electron.
