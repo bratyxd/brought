@@ -21,7 +21,7 @@ import {
   isPhysics3DInitialized,
   raycastEntity3D,
 } from '../../src/physics3d/index';
-import { createHeightfieldMesh3D } from '../../src/render/tilemap';
+import { createHeightfieldMesh3D } from '../../src/render3d/index';
 
 describe('brought/physics2d & brought/physics3d (Rapier -compat headless)', () => {
   it('throws clear error before init, initializes idempotently, and steps real 2D rigid bodies deterministically', async () => {

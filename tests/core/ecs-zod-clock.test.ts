@@ -38,8 +38,10 @@ import {
   TRANSFORM_2D_IDENTITY,
   TRANSFORM_3D_IDENTITY,
   type BroughtDesktopBridge,
+  type InputPromptDevice,
   type Transform3DData,
 } from '../../src/index';
+import { resolveBroughtGameConfig as resolveElectronGameConfig } from '../../src/electron/index';
 
 describe('brought core ECS, Zod 4 codecs, Clock & schema fragments', () => {
   it('enforces strict headless boundary by NOT exporting @typeonce/ritmo-render symbols from root brought or brought/core', () => {
@@ -101,6 +103,30 @@ describe('brought core ECS, Zod 4 codecs, Clock & schema fragments', () => {
     ).toThrow(RangeError);
     expect(getSteamBridge()).toBeUndefined();
     expect(isSteamRuntime()).toBe(false);
+
+    // Top-level & web crossOriginIsolated stay identical across brought/core and brought/electron.
+    const coopInput = {
+      id: 'coop-parity',
+      name: 'COOP Parity',
+      crossOriginIsolated: true,
+    };
+    const coreCoop = defineGameConfig(coopInput);
+    const electronCoop = resolveElectronGameConfig(coopInput);
+    expect(electronCoop).toEqual(coreCoop);
+    expect(coreCoop.crossOriginIsolated).toBe(true);
+    expect(coreCoop.desktop.crossOriginIsolated).toBe(true);
+    expect(coreCoop.web.crossOriginIsolated).toBe(true);
+
+    // Unified InputPromptDevice union in brought/core includes 'steamdeck'.
+    const promptDevices: readonly InputPromptDevice[] = [
+      'keyboard',
+      'xbox',
+      'playstation',
+      'switch',
+      'steamdeck',
+      'touch',
+    ];
+    expect(promptDevices).toContain('steamdeck');
   });
 
   it('validates prebuilt Zod 4 schemas and rejects non-finite numbers', () => {

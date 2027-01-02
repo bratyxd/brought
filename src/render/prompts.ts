@@ -6,9 +6,9 @@ import type { InputPromptDevice as SharedInputPromptDevice } from '../shared/typ
 
 /**
  * Canonical input device glyph family used for controller, Steam Deck, keyboard,
- * and touch prompt glyphs.
+ * and touch prompt glyphs (unified with `brought/core`'s `InputPromptDevice`).
  */
-export type PromptDeviceFamily = SharedInputPromptDevice | 'steamdeck';
+export type PromptDeviceFamily = SharedInputPromptDevice;
 
 /**
  * Alias for {@link PromptDeviceFamily}.

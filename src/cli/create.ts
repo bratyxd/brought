@@ -351,14 +351,22 @@ function buildBroughtConfig(
   };
 }
 
-function buildElectronBuilderYml(slug: string, title: string): string {
+function buildElectronBuilderYml(
+  slug: string,
+  title: string,
+  steam: boolean = false,
+): string {
+  const steamAsarUnpack = steam
+    ? `asarUnpack:\n  - node_modules/steamworks.js/**/*\n`
+    : '';
+  const steamFiles = steam ? `  - node_modules/steamworks.js/**/*\n` : '';
   return `appId: com.brought.${slug}
 productName: ${JSON.stringify(title)}
 artifactName: "\${productName}-\${version}-\${os}-\${arch}.\${ext}"
 directories:
   output: release
 asar: true
-files:
+${steamAsarUnpack}files:
   - dist-web/**/*
   - brought.config.json
   - package.json
@@ -375,7 +383,7 @@ files:
   - "!node_modules/brought/dist/electron/**/*.d.ts"
   - "!node_modules/brought/dist/electron/**/*.d.cts"
   - "!node_modules/brought/dist/electron/**/*.map"
-win:
+${steamFiles}win:
   target:
     - nsis
     - zip
@@ -1612,7 +1620,7 @@ function buildMainEntry(
         tickStep: state.ticks,
         hz: config.targetFps,
         worldChecksum: checksum.ok ? checksum.value : undefined,
-      },${features.save ? '\n      saves: await saveSystem.getDiagnosticSummary(),' : ''}
+      },${features.steam ? '\n      steam: {\n        available: steamUser !== null,\n        appId: steamUser?.appId ?? config.steam?.appId,\n        isSteamDeck: steamUser?.isSteamDeck ?? false,\n        cloudEnabled: await steam.cloudIsEnabled(),\n      },' : ''}${features.save ? '\n      saves: await saveSystem.getDiagnosticSummary(),' : ''}
       userNote,
     });
     const summaryText = formatDiagnosticSummaryText(bundle);
@@ -2266,7 +2274,7 @@ export function createGameProject(options: CreateGameOptions): CreateGameResult 
     writeProjectFile(
       projectDir,
       'electron-builder.yml',
-      buildElectronBuilderYml(slug, title),
+      buildElectronBuilderYml(slug, title, features.steam),
       files,
     );
   }

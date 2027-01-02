@@ -461,6 +461,13 @@ export interface BroughtGameConfig {
   readonly version?: string;
   /** Fixed simulation tick rate in Hz. Defaults to `60`. */
   readonly targetFps?: number;
+  /**
+   * Enable `Cross-Origin-Opener-Policy: same-origin` and
+   * `Cross-Origin-Embedder-Policy: require-corp` across both Web (Vite dev/preview)
+   * and Electron desktop (`brought://`) targets unless overridden by `web.crossOriginIsolated`
+   * or `desktop.crossOriginIsolated`. Defaults to `false`.
+   */
+  readonly crossOriginIsolated?: boolean;
   /** Renderer settings (WebGPU-first everywhere; WebGL2 fallback only on WebGPU unavailability). */
   readonly renderer?: BroughtRendererConfig;
   /** Optional desktop (Electron) settings. */
@@ -471,6 +478,7 @@ export interface BroughtGameConfig {
   readonly web?: {
     readonly base?: string;
     readonly outDir?: string;
+    readonly crossOriginIsolated?: boolean;
   };
   /** Optional unified logging settings (`brought/logging` + Electron rotating file logger). */
   readonly logging?: BroughtLoggingConfig;
@@ -504,6 +512,7 @@ export interface ResolvedBroughtDesktopConfig
 export interface ResolvedBroughtWebConfig {
   readonly base: string;
   readonly outDir: string;
+  readonly crossOriginIsolated?: boolean;
 }
 
 /**
@@ -1152,13 +1161,14 @@ export interface Transform3DData {
 }
 
 /**
- * Canonical input device family used for controller, keyboard, and touch prompt glyphs.
+ * Canonical input device family used for controller, Steam Deck, keyboard, and touch prompt glyphs.
  */
 export type InputPromptDevice =
   | 'keyboard'
   | 'xbox'
   | 'playstation'
   | 'switch'
+  | 'steamdeck'
   | 'touch';
 
 /**

@@ -32,6 +32,11 @@
       "default": 60,
       "description": "Fixed deterministic simulation tick rate in Hz."
     },
+    "crossOriginIsolated": {
+      "type": "boolean",
+      "default": false,
+      "description": "Enable COOP/COEP headers across both Web (Vite dev/preview) and Electron desktop targets unless overridden."
+    },
     "renderer": {
       "type": "object",
       "description": "WebGPU-first renderer configuration (never 'canvas').",
@@ -157,7 +162,8 @@
       "additionalProperties": false,
       "properties": {
         "base": { "type": "string", "default": "./" },
-        "outDir": { "type": "string", "default": "dist-web" }
+        "outDir": { "type": "string", "default": "dist-web" },
+        "crossOriginIsolated": { "type": "boolean", "default": false }
       }
     },
     "logging": {

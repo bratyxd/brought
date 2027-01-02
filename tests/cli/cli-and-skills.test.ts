@@ -456,12 +456,61 @@ describe('createGameProject — Steam-first + lean Web defaults & opt-in feature
     expect(steamMain).toContain('createBroughtLogger');
     expect(steamMain).toContain('createUnifiedSaveSystem');
     expect(steamMain).toContain('exportDiagnosticBundle');
+    expect(steamMain).toContain('cloudEnabled: await steam.cloudIsEnabled()');
+
+    const steamBuilderYml = readFileSync(path.join(steamDir, 'electron-builder.yml'), 'utf8');
+    expect(steamBuilderYml).toContain('asarUnpack:');
+    expect(steamBuilderYml).toContain('node_modules/steamworks.js/**/*');
+
+    // Verify full Steam + Save + Logging project passes tsc, oxlint, ritmo-devtools lint, doctor & vitest.
+    const engineRoot = resolveOwnBroughtRoot();
+    if (hasBuiltSubpathSymbol(engineRoot, 'dist/steam/index.d.ts', 'createSteamCloudSaveStore')) {
+      linkEngineNodeModules(steamDir, engineRoot);
+      syncSkills({ dir: steamDir, engineRoot });
+
+      const doctor = runDoctor(steamDir);
+      expect(doctor.ok).toBe(true);
+
+      const tscBin = resolvePackageBin(steamDir, 'typescript', 'tsc', [engineRoot]);
+      const tscRes = spawnSync(process.execPath, [tscBin!, '--noEmit'], {
+        cwd: steamDir,
+        encoding: 'utf8',
+      });
+      expect(tscRes.status, `tsc failed for steam+save+logging:\n${tscRes.stdout}\n${tscRes.stderr}`).toBe(0);
+
+      const oxlintBin = resolvePackageBin(steamDir, 'oxlint', 'oxlint', [engineRoot]);
+      const oxlintRes = spawnSync(process.execPath, [oxlintBin!, '--type-aware'], {
+        cwd: steamDir,
+        encoding: 'utf8',
+      });
+      expect(oxlintRes.status, `oxlint failed for steam+save+logging:\n${oxlintRes.stdout}\n${oxlintRes.stderr}`).toBe(0);
+
+      const devtoolsBin = resolvePackageBin(
+        steamDir,
+        '@typeonce/ritmo-devtools',
+        'ritmo-devtools',
+        [engineRoot],
+      );
+      const lintRes = spawnSync(process.execPath, [devtoolsBin!, 'lint', 'src/lint.ts'], {
+        cwd: steamDir,
+        encoding: 'utf8',
+      });
+      expect(lintRes.status, `ritmo-devtools lint failed for steam+save+logging:\n${lintRes.stdout}\n${lintRes.stderr}`).toBe(0);
+      expect(lintRes.stdout).toContain('0 warnings');
+
+      const vitestBin = resolvePackageBin(steamDir, 'vitest', 'vitest', [engineRoot]);
+      const vitestRes = spawnSync(process.execPath, [vitestBin!, 'run', 'tests/sim.test.ts'], {
+        cwd: steamDir,
+        encoding: 'utf8',
+      });
+      expect(vitestRes.status, `vitest failed for steam+save+logging:\n${vitestRes.stdout}\n${vitestRes.stderr}`).toBe(0);
+    }
 
     // Cannot combine --steam and --web-only
     expect(() =>
       createGameProject({ dir: makeTempDir('brought-conflict-'), steam: true, webOnly: true }),
     ).toThrow(/Cannot combine --steam and --web-only/);
-  });
+  }, 60_000);
 
   it('generates a flat .oxlintrc.json with all 22 ritmo/* rules, brought/render3d & brought/steam blocks, and zero liveops/wall', () => {
     const cfg = buildOxlintConfig();

@@ -601,6 +601,10 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
     title,
     appId,
     scheme: normalizeScheme(gameConfig.desktop?.scheme ?? DEFAULT_BROUGHT_DESKTOP_CONFIG.scheme),
+    crossOriginIsolated:
+      gameConfig.desktop?.crossOriginIsolated ??
+      gameConfig.crossOriginIsolated ??
+      DEFAULT_BROUGHT_DESKTOP_CONFIG.crossOriginIsolated,
     webgpuRequiredOnDesktop,
     chromiumSwitches: [
       ...(gameConfig.desktop?.chromiumSwitches ??
@@ -611,6 +615,9 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
         DEFAULT_BROUGHT_DESKTOP_CONFIG.allowedPermissions),
     ],
   };
+
+  const webCrossOriginIsolated =
+    gameConfig.web?.crossOriginIsolated ?? gameConfig.crossOriginIsolated;
 
   const steam = cloneSteamConfig(gameConfig.steam);
   const logging = cloneLoggingConfig(gameConfig.logging);
@@ -623,11 +630,17 @@ export function resolveBroughtGameConfig(gameConfig: BroughtGameConfig): Resolve
     appId,
     version: gameConfig.version ?? '0.1.0',
     targetFps,
+    ...(gameConfig.crossOriginIsolated !== undefined
+      ? { crossOriginIsolated: gameConfig.crossOriginIsolated }
+      : {}),
     renderer,
     desktop,
     web: {
       base: gameConfig.web?.base ?? './',
       outDir: gameConfig.web?.outDir ?? 'dist-web',
+      ...(webCrossOriginIsolated !== undefined
+        ? { crossOriginIsolated: webCrossOriginIsolated }
+        : {}),
     },
     ...(steam !== undefined ? { steam } : {}),
     ...(logging !== undefined ? { logging } : {}),
