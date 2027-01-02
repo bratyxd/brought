@@ -7,7 +7,7 @@
 - **Steam-First Desktop & Web Parity (`brought/steam`, `brought/electron`)**: First-class Electron 45 + Steamworks SDK integration (`steamworks.js` optional peer) covering achievements, stats, rich presence, Steam Cloud saves, Steam-ID-scoped storage, Steam Overlay safety, Steam Deck / Linux GameScope & on-screen keyboard support, and unpacked SteamPipe depot builds (`brought build --steam`) — with automatic zero-throw Web/offline fallback
 - **Audio (`brought/audio`, `brought/audio/procedural`)**: [`@pixi/sound@6.2.0`](https://github.com/pixijs/sound) behind a runtime-agnostic `AudioService` with channel pause/DSP filters/sprites/polyphony, equal-power music crossfading, 2D/3D spatial audio, and a Node-safe Web Audio procedural SFX synth
 - **Opt-In Headless Physics (`brought/physics2d`, `brought/physics3d`)**: Optional peer `@dimforge/rapier2d-compat` & `@dimforge/rapier3d-compat` (inline base64 WASM) with Ritmo ECS sync fragments, typed collision layers, leak-free rollback rewind, raycasts/character controllers, and 3D heightfield colliders
-- **Opt-In Logging & 3-Lane Saving (`brought/logging`, `brought/save`)**: Optional Bring-inspired structured logging + privacy-redacted Diagnostic Feedback Bundles, and optional 3-lane crash-safe CRC32/compressed/BSAV saving with `.bak` recovery and plug-and-play `createSteamCloudSaveStore`
+- **Opt-In Background-Worker Logging & 3-Lane Saving (`brought/logging`, `brought/save`)**: Optional Bring-inspired structured logging + privacy-redacted Diagnostic Feedback Bundles (with opt-in inline Web Worker offload & async `node:fs/promises` Electron file logs), and optional 3-lane crash-safe CRC32/compressed/BSAV saving with inline Web Worker offload (`worker: true` default), zero-Base64 binary Electron storage IPC, `.bak` recovery, and plug-and-play `createSteamCloudSaveStore`
 - **Toolchain & Runtime**: `vite@8` + `electron@45` (Chromium 156 / Dawn WebGPU) + `electron-builder@26` + `vitest@5` + `typescript@7` on **Node 24 + pnpm 12**
 
 ---
@@ -57,12 +57,11 @@
 ## How to Get / Install Brought
 
 1. **Default (Recommended — All Brought Games & CI)**:
-   - Pin the latest immutable GitHub Release `.tgz` tarball URL in your game's `package.json`:
+   - Resolve the **latest published release dynamically** via `https://github.com/bratyxd/brought/releases/latest/download/release.json` (zero auth, zero API rate limits) or `gh release view --repo bratyxd/brought --json tagName,assets` (never hardcode an older version), then pin the resolved immutable GitHub Release `.tgz` tarball URL in your game's `package.json` (e.g. for `v0.3.0`):
      ```json
-     "brought": "https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz"
+     "brought": "https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz"
      ```
-   - Check the latest release anytime via `gh release view --repo bratyxd/brought --json tagName` or [github.com/bratyxd/brought/releases](https://github.com/bratyxd/brought/releases).
-   - `brought create <dir>` sets this URL automatically — **zero local `engines/brought` clone or side-by-side CI checkout required**.
+   - `brought create <dir>` sets the resolved immutable release URL automatically — **zero local `engines/brought` clone or side-by-side CI checkout required**.
 2. **Local Engine Development Override Only**:
    - Pass `--engine "file:../../../../engines/brought"` (or temporary `pnpm.overrides`) **ONLY** when actively modifying Brought itself, then switch back to the pinned GitHub Release `.tgz` URL once tagged.
 
@@ -136,9 +135,9 @@ Brought ships as a single publishable ESM package with tree-shakeable subpath ex
 | `brought/steam` | **Host / View / Tests** | Universal zero-throw Steamworks facade: `createSteamService` (graceful Web/offline no-op), `createMockSteamBridge` (headless tests/dev), `createSteamCloudSaveStore` (`BackupSaveStore` for `brought/save` with automatic local fallback), `scopeStorageNamespaceForSteam`. |
 | `brought/audio` | **Client / View only** | `@pixi/sound@6.2.0` `AudioService` (`createBroughtAudioService` with channel pause/filters/sprites/unlock/polyphony/mix persistence), `createMusicController` (equal-power crossfade & ducking), `createSpatialAudio2D/3D`, `createProceduralSfx`. |
 | `brought/audio/procedural` | **Client / Node-safe** | Standalone zero-`@pixi/sound` Web Audio procedural synth (`playTone`, `playNoise`, `BiquadFilterNode`, ADSR, `playSequence`, 12 built-in presets). |
-| `brought/logging` | **Opt-in Host / View** | Optional structured logging (`createBroughtLogger`, `installGlobalErrorCapture`, `createConsoleSink`/`createDesktopIpcSink`, `drainSimLogEvents`, privacy `redactDiagnosticData`, v1 `exportDiagnosticBundle` + `formatDiagnosticSummaryText` + desktop/browser/HTTP delivery). |
-| `brought/save` | **Opt-in Host / View** | Optional 3-lane crash-safe saving: `createAutoSaveStore` (Desktop -> IndexedDB -> LocalStorage -> Memory), `createUnifiedSaveSystem` (Raw / CRC32+compressed Envelope with `CompressionStream` -> `'none'` fallback / binary `BSAV` `SaveChunkWriter`+`SaveChunkReader` with `.bak` recovery), `createGameSaveCoordinator`, `sanitizeSaveKey`. |
-| `brought/electron` | **Node / Electron Main** | `configureWebGpuForElectron`, `configureElectronForSteam`, `createSteamMainBridge`, `registerBroughtScheme`, `mountBroughtProtocol`, `createBroughtDesktopApp`, `createElectronLogManager` (10k-line `engine.log` + `crash.log` + `diagnostics/`), `createCrashLogger`, `createUserDataStorageManager` (atomic + Steam-ID scoping + `readWithMeta`/`readBackup`), window-state persistence, multi-display/cursor controls, `brought/electron/main`, CJS sandboxed `brought/electron/preload`. |
+| `brought/logging` | **Opt-in Host / View** | Optional structured logging (`createBroughtLogger` with opt-in inline Web Worker `worker: true` / `createWorkerLogFormatter`, `installGlobalErrorCapture`, `createConsoleSink`/`createDesktopIpcSink`, `drainSimLogEvents`, privacy `redactDiagnosticData`, v1 `exportDiagnosticBundle` with optional worker redaction + `formatDiagnosticSummaryText` + desktop/browser/HTTP delivery). |
+| `brought/save` | **Opt-in Host / View** | Optional 3-lane crash-safe saving with inline Web Worker offload (`worker: true` default via `createWorkerSaveCodec` + zero-copy `ArrayBuffer` transfers & automatic Node/CSP fallback): `createAutoSaveStore` (zero-Base64 binary Desktop IPC -> IndexedDB -> LocalStorage -> Memory), `createUnifiedSaveSystem` (Raw / CRC32+compressed Envelope with `CompressionStream` -> `'none'` fallback / binary `BSAV` `SaveChunkWriter`+`SaveChunkReader` with `.bak` recovery), `createGameSaveCoordinator` (`includeChecksum` option), `sanitizeSaveKey`. |
+| `brought/electron` | **Node / Electron Main** | `configureWebGpuForElectron`, `configureElectronForSteam`, `createSteamMainBridge`, `registerBroughtScheme`, `mountBroughtProtocol`, `createBroughtDesktopApp`, `createElectronLogManager` (async `node:fs/promises` 10k-line `engine.log` + sync crash-safe `crash.log` + `diagnostics/`), `createCrashLogger`, `createUserDataStorageManager` (atomic + zero-Base64 `readBytes`/`readBackupBytes`/`writeBytes` + Steam-ID scoping + `readWithMeta`/`readBackup`), window-state persistence, multi-display/cursor controls, `brought/electron/main`, CJS sandboxed `brought/electron/preload`. |
 | `brought/vite` | **Node (Vite config)** | `broughtViteConfig(options?)` Vite 8 preset (`outDir: 'dist-web'`, COOP/COEP headers, `ReplayVitePlugin`, `createBroughtDracoPlugin`, dedupe, `server.fs.allow`). |
 | `brought/testing` | **Node / Test Runner** | `@typeonce/ritmo-devtools` re-exports (`Session`, `Invariant`, `Fuzz`, `Replay`, `Desync`, `Determinism`, `Verify`), `stepFixedTicks`, `verifyDeterminism`, `assertDeterministicRun`, `assertSnapshotRoundTrip`, `assertRollbackDeterminism`, `assertSaveMigrations`, `createRecordingAudioService`, `createMemorySaveStore`, `createNoopLogger`, Playwright WebGPU helpers (`BROUGHT_WEBGPU_CHROMIUM_ARGS`, `createBroughtBrowserTestOptions`). |
 | `brought/config.schema.json` | JSON Schema | Draft 2020-12 `$schema` for `brought.config.json`. |
@@ -168,7 +167,7 @@ Brought ships as a single publishable ESM package with prebuilt `dist/`, `skills
      "dependencies": {
        "@typeonce/ritmo": "0.30.0",
        "@typeonce/ritmo-browser": "0.30.0",
-       "brought": "https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz",
+       "brought": "https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz",
        "zod": "4.6.7"
      },
      "devDependencies": {
@@ -206,7 +205,7 @@ Brought ships as a single publishable ESM package with prebuilt `dist/`, `skills
 
 Engine changes and `v*` release tags are validated automatically on Windows (`windows-latest`) via [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 - **`check` job**: `pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check` (`typecheck`, `lint`, and Vitest suite), and an **Electron preload sandbox purity gate** verifying `dist/electron/preload.cjs` uses strictly `require("electron")` with zero Node built-ins or ESM imports.
-- **`release` job** (runs on `v*` tags after `check` passes): verifies `v<package.json version>` matches the tag, rebuilds and re-verifies preload purity, runs `pnpm pack`, generates `SHA256SUMS.txt`, and publishes `brought-<version>.tgz` + `SHA256SUMS.txt` to the GitHub Release.
+- **`release` job** (runs on `v*` tags after `check` passes): verifies `v<package.json version>` matches the tag, rebuilds and re-verifies preload purity, runs `pnpm pack`, generates `SHA256SUMS.txt` + `release.json` (`{ version, tag, tarballUrl, sha256, releasedAt }`), and publishes `brought-<version>.tgz`, `SHA256SUMS.txt`, and `release.json` to the GitHub Release (accessible at `https://github.com/bratyxd/brought/releases/latest/download/release.json`).
 
 ---
 

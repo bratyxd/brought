@@ -360,7 +360,7 @@ export function getBroughtPinnedVersions(): {
     : rawSteamworks;
 
   return {
-    brought: pkg?.version ?? '0.2.2',
+    brought: pkg?.version ?? '0.3.0',
     ritmo,
     ritmoTools: devDeps['@typeonce/ritmo-tools'] ?? ritmo,
     pixi3d: devDeps['@pixi/3d'] ?? '0.2.1',
@@ -539,7 +539,7 @@ export const BROUGHT_GITHUB_REPO = 'bratyxd/brought';
  */
 export const BROUGHT_PACKAGE_VERSION: string =
   readJsonFile<PackageManifest>(path.join(resolveOwnBroughtRoot(), 'package.json'))?.version ??
-  '0.2.2';
+  '0.3.0';
 
 /**
  * Returns the immutable GitHub Release `.tgz` tarball URL for a Brought version.

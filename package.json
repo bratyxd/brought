@@ -1,6 +1,6 @@
 {
   "name": "brought",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Steam-first, Web-ready deterministic 2D/3D TypeScript game engine built on Ritmo ECS, PixiJS v8 (WebGPU-first, opt-in 3D), Electron + Steamworks, and Vite.",
   "license": "MIT",
   "author": "bratyxd",

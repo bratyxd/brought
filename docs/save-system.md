@@ -13,13 +13,13 @@ Brought's save system builds directly on `SaveStorageService`, `SaveSlotMeta`, `
 ### Local / Desktop / Web Auto-Selection (`createAutoSaveStore`)
 `createAutoSaveStore({ namespace })` automatically selects the safest available storage backend for the active runtime:
 
-1. **Electron Desktop (`createDesktopBackupSaveStore`)**: Uses `window.broughtDesktop.storage` (`userData/storage/`, or `userData/storage/<steamId>/` when `steam.steamIdScopedStorage: true`), where Electron's `createUserDataStorageManager` writes to a sibling `.tmp`, calls `fsync`, rotates the prior valid file into `.bak`, and atomically renames into place — plus `readWithMeta` / `readBackup` for seamless `.bak` recovery.
+1. **Electron Desktop (`createDesktopBackupSaveStore`)**: Uses `window.broughtDesktop.storage` (`userData/storage/`, or `userData/storage/<steamId>/` when `steam.steamIdScopedStorage: true`), where Electron's `createUserDataStorageManager` writes to a sibling `.tmp`, calls `fsync`, rotates the prior valid file into `.bak`, and atomically renames into place. Uses native **zero-Base64 binary IPC** (`readBytes`, `readBackupBytes`, `writeBytes` over `brought:storage:readBytes` / `brought:storage:writeBytes`) so `BSAV` containers write raw `Uint8Array` bytes directly to disk without Base64 CPU or 33% bloat (while seamlessly reading legacy `BSAV_B64:` files and falling back to string `read`/`write` for custom mocks).
 2. **Browser IndexedDB (`createIndexedDbSaveStore`)**: Multi-MB native binary (`Uint8Array`) browser persistence with `.bak` rotation.
 3. **Browser `localStorage` (`createLocalStorageSaveStore`)**: Fallback when IndexedDB is unavailable/restricted.
 4. **Headless Memory (`createMemoryBackupStore`)**: Deterministic zero-DOM store for Node Vitest suites (note: `createMemorySaveStore` in `brought/core` / `brought/testing` also implements `SaveStorageService` and adapts cleanly via `adaptSaveStorageToBackupStore`).
 
 ### Steam Cloud Saving (`createSteamCloudSaveStore` from `brought/steam`)
-For Steam games with cloud saves enabled (`steam.cloudSaves: true`), plug `createSteamCloudSaveStore` directly into `createUnifiedSaveSystem` — it implements `BackupSaveStore` (backend `'steam-cloud'`), encodes binary `Uint8Array` payloads cleanly over `BroughtSteamBridge.cloud*`, maintains `.bak` backups, supports optional `writeThroughLocal`, and **automatically falls back to `createAutoSaveStore()` on Web or when Steam Cloud is offline/disabled**:
+For Steam games with cloud saves enabled (`steam.cloudSaves: true`), plug `createSteamCloudSaveStore` directly into `createUnifiedSaveSystem` — it implements `BackupSaveStore` (backend `'steam-cloud'`), encodes binary `Uint8Array` payloads cleanly over `BroughtSteamBridge.cloud*`, maintains `.bak` backups, mirrors raw `Uint8Array` bytes directly to the local fallback when `writeThroughLocal: true` (zero double Base64 on Electron binary storage or IndexedDB!), and **automatically falls back to `createAutoSaveStore()` on Web or when Steam Cloud is offline/disabled**:
 
 ```ts
 import { createSteamCloudSaveStore, scopeStorageNamespaceForSteam } from 'brought/steam';
@@ -51,6 +51,11 @@ const saveSystem = createUnifiedSaveSystem({
 | **Lane A — `raw`** | `saveRaw` / `loadRaw` | Human-editable JSON + optional Zod validation + `.bak` backup | Settings (`settings.json`), key rebindings, display preferences |
 | **Lane B — `envelope`** | `saveEnvelope` / `loadEnvelope` | `BSAV` 32-byte header + Web Streams `gzip`/`deflate` (auto-fallback to `'none'` when unavailable) + IEEE CRC32 + `SaveSlotEnvelope` (`schemaVersion`, `schemaFingerprint`, `SaveSlotMeta`) + `.bak` auto-recovery | Save slots, player progression, Ritmo `Snapshot.save` / `Snapshot.restore` |
 | **Lane C — `chunked`** | `saveChunked` / `loadChunked` | `BSAV` header + compression + IEEE CRC32 + Bring-style 16-byte `[u64 chunkId][u16 ver][u16 flags][i32 len]` `SaveChunkWriter` / `SaveChunkReader` | Multi-MB open worlds, tile/voxel maps, SoA dumps (unknown chunks skipped cleanly, bounds-checked corruption detection) |
+
+### Background Web Worker Offload (`worker: true` Default)
+- **Off-main-thread by default**: `createUnifiedSaveSystem` defaults to `worker: true` (`createWorkerSaveCodec`), running `JSON.stringify`/`JSON.parse`, UTF-8 encoding, IEEE CRC32, `CompressionStream`/`DecompressionStream`, `BSAV` container framing, and Base64 conversion inside a zero-dependency **inline Blob Web Worker** (`SAVE_WORKER_SCRIPT`) with zero-copy `ArrayBuffer` transfers so multi-MB autosaves never hitch 60/144 Hz gameplay frames.
+- **Bundler-free & CSP-safe**: Works identically under Electron `brought://`, Vite `base: './'`, and static Web subpath hosts with zero extra worker asset URLs, and automatically falls back to main-thread `codec.ts` in Node/Vitest, strict-CSP environments, uncloneable payloads, or worker failure.
+- **Lifecycle**: Call `await saveSystem.dispose()` on shutdown to flush queued slots and terminate the worker cleanly (pass `worker: false` to disable, or `{ workerFactory }` to inject a custom/test worker).
 
 ### Crash Safety, `CompressionStream` Fallback & `.bak` Corruption Recovery
 - **Graceful `CompressionStream` fallback**: When `defaultCompression` (or a requested `'gzip'`/`'deflate'` codec) is unavailable because `CompressionStream` is absent in the host runtime, writes cleanly fall back to `'none'` instead of throwing `SaveCodecError('unsupported')` or failing with `io_error`. Strict error checking is preserved when *reading* a compressed payload in a runtime lacking `DecompressionStream`.
@@ -86,10 +91,13 @@ const saves = createGameSaveCoordinator({
   saveSystem,
 });
 
-// Save & restore Ritmo ECS runtime (automatically uses Snapshot.save/restore + migrations)
+// Save & restore Ritmo ECS runtime (automatically uses Snapshot.save/restore + migrations).
+// Pass `includeChecksum: false` on frequent autosaves to skip Ritmo's second ECS traversal
+// (`Snapshot.checksum`) while keeping full BSAV IEEE CRC32 container verification.
 await saves.saveRuntimeSlot('slot-1', runtime, {
   label: 'Chapter 2 — Harbor',
   playtimeSteps: time.step,
+  includeChecksum: true,
 });
 await saves.loadRuntimeSlot('slot-1', runtime);
 

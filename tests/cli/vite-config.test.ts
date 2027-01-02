@@ -76,7 +76,7 @@ describe('broughtViteConfig', () => {
     const project2D = makeTempDir('brought-vite-2d-');
     writeFileSync(
       path.join(project2D, 'package.json'),
-      JSON.stringify({ name: 'pure-2d', dependencies: { brought: '0.2.2' } }),
+      JSON.stringify({ name: 'pure-2d', dependencies: { brought: '0.3.0' } }),
       'utf8',
     );
     expect(detectProject3DUsage(project2D)).toBe(false);

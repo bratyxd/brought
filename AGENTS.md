@@ -1,18 +1,17 @@
 # Brought — AI Agent Guide
 
-> **Scope**: Authoritative instructions for AI coding agents **building games on Brought (v0.2.2)** and **maintaining the Brought engine itself**. Brought is a **lean, Steam-first (Electron-wrapped Vite web build) + Web-ready deterministic 2D/3D TypeScript ECS game engine**. Follow every rule below without exception.
+> **Scope**: Authoritative instructions for AI coding agents **building games on Brought (v0.3.0+)** and **maintaining the Brought engine itself**. Brought is a **lean, Steam-first (Electron-wrapped Vite web build) + Web-ready deterministic 2D/3D TypeScript ECS game engine**. Follow every rule below without exception.
 
 ---
 
 ## How to Get / Install Brought
 
 1. **Default (Recommended — All Brought Games & CI)**:
-   - Pin the latest immutable GitHub Release `.tgz` tarball URL in `package.json`:
+   - Always resolve the **latest published release dynamically** (never hardcode an older version!) via `https://github.com/bratyxd/brought/releases/latest/download/release.json` (zero auth, zero GitHub API rate limits) or `gh release view --repo bratyxd/brought --json tagName,assets`, then pin the resolved immutable GitHub Release `.tgz` tarball URL in `package.json` (e.g. for `v0.3.0`):
      ```json
-     "brought": "https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz"
+     "brought": "https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz"
      ```
-   - Check the latest published release tag anytime via `gh release view --repo bratyxd/brought --json tagName` or [github.com/bratyxd/brought/releases](https://github.com/bratyxd/brought/releases).
-   - Scaffold new projects with `brought create <dir>` — it defaults to `--template 2d` and pins this GitHub Release `.tgz` URL automatically (**zero local `engines/brought` clone or side-by-side CI checkout required**).
+   - Scaffold new projects with `brought create <dir>` — it defaults to `--template 2d` and pins the resolved immutable GitHub Release `.tgz` URL automatically (**zero local `engines/brought` clone or side-by-side CI checkout required**).
 2. **Optional `peerDependencies` (Install Only What You Use)**:
    - `@pixi/3d` (`>=0.2.1`) — opt-in 3D/2.5D rendering (`brought/render3d`, `--template 3d|mixed`). Pure 2D games ship **0 B** of `@pixi/3d`.
    - `@dimforge/rapier2d-compat` (`>=0.21.0`) — opt-in 2D physics (`brought/physics2d`, `--physics`).
@@ -141,13 +140,15 @@ Brought targets **Steam (Electron-wrapped Vite web build) first** and **lean sta
 
 ### A. Structured Logging & Diagnostics (`brought/logging` — Opt-In)
 - Wire `createBroughtLogger` (`createConsoleSink`, `createDesktopIpcSink`, `installGlobalErrorCapture(logger)`) in host/view code. Never spam hot loops at `info`+ (use `trace`/`debug` with lazy `() => data` thunks).
+- **Off-Main-Thread Worker & Async Electron File Logging**: Pass `worker: true` (or `createWorkerLogFormatter`) to `createBroughtLogger` or `exportDiagnosticBundle` to offload redaction, formatting, and diagnostic bundle serialization onto a zero-dependency inline Blob Web Worker (automatically falls back in Node/CSP; `error`/`fatal` stays synchronous and crash-safe, and `dispose()` drains all queued entries losslessly). `createDesktopIpcSink` omits redundant `data` when `formatted` is built and only triggers disk `logs.flush()` on `error`/`fatal`, explicit `flush()`, or `dispose()`. Electron's `createElectronLogManager` uses true async `node:fs/promises` + serialized queues (zero `Atomics.wait`), while keeping `recordCrash` / `crash.ts` synchronous for `uncaughtException`.
 - Keep `src/sim/` pure: emit `SimLogEventSchema` events (`brought/core`) and drain via `drainSimLogEvents(source, logger)` (automatically reads `.confirmed()` under netcode).
 - For player bug reports, wire `exportDiagnosticBundle` + `formatDiagnosticSummaryText` + `saveDiagnosticBundleToDesktop` / `downloadDiagnosticBundleInBrowser` (privacy redaction strips tokens, emails, and OS usernames automatically).
 - Dispose `logger` **last** on shutdown (after loop, audio, and renderer).
 
 ### B. 3-Lane Crash-Safe & Steam Cloud Saving (`brought/save` — Opt-In)
 - When persisting player saves/progression, prefer `brought/save` over raw `localStorage`:
-  - **Storage**: `createAutoSaveStore` (Electron atomic `userData` -> IndexedDB -> LocalStorage -> Memory) or, for Steam Cloud-synced games, `createSteamCloudSaveStore` (`brought/steam`, implements `BackupSaveStore` with `'steam-cloud'` backend, binary encoding, `.bak` rotation, optional `writeThroughLocal`, and automatic fallback to `createAutoSaveStore()` on Web/offline). Enable `steam.steamIdScopedStorage: true` (or `scopeStorageNamespaceForSteam`) for multi-account Steam PCs.
+  - **Storage & Zero-Base64 Binary Electron IPC**: `createAutoSaveStore` (Electron atomic `userData` -> IndexedDB -> LocalStorage -> Memory) uses native binary `readBytes`/`readBackupBytes`/`writeBytes` IPC (`brought:storage:readBytes`, `brought:storage:writeBytes`) on Electron desktop so `BSAV` containers write raw `Uint8Array` bytes directly without Base64 CPU or 33% bloat (while remaining backward-compatible with legacy `BSAV_B64:` files and string-only mocks). For Steam Cloud-synced games, `createSteamCloudSaveStore` (`brought/steam`, `'steam-cloud'` backend) mirrors raw `Uint8Array` bytes directly to local fallback (`writeThroughLocal: true`, zero double Base64!) and falls back automatically to `createAutoSaveStore()` on Web/offline. Enable `steam.steamIdScopedStorage: true` (or `scopeStorageNamespaceForSteam`) for multi-account Steam PCs.
+  - **Background Web Worker Offload (`worker: true` default)**: `createUnifiedSaveSystem` defaults to `worker: true` (`createWorkerSaveCodec` inline Blob Web Worker with zero-copy `ArrayBuffer` transfers and automatic transparent fallback in Node/Vitest or strict-CSP hosts), offloading `JSON.stringify`/`parse`, UTF-8 encoding, IEEE CRC32, `CompressionStream`/`DecompressionStream`, `BSAV` framing, and Base64 off the gameplay main thread (cleanly terminated via `await saveSystem.dispose()`). Pass `includeChecksum: false` to `createGameSaveCoordinator.saveRuntimeSlot` for fast autosaves that skip a second `Snapshot.checksum` ECS traversal while keeping BSAV CRC32 integrity.
   - **3 Lanes (`createUnifiedSaveSystem` / `createGameSaveCoordinator`)**: Lane A `raw` (JSON settings + `.bak`), Lane B `envelope` (CRC32 + compressed `SaveSlotEnvelope` + Ritmo `Snapshot` migrations), Lane C `chunked` (binary `BSAV` chunks).
   - **Resilience**: Automatic `.bak` recovery on primary corruption/CRC32 mismatch; when `CompressionStream` is unavailable in the runtime on write, `brought/save` cleanly falls back from `'gzip'`/`'deflate'` to `'none'` (while preserving strict decode checks on read).
   - **Tests**: Inject `createMemoryBackupStore()` (`brought/save`), `createMemorySaveStore()` (`brought/core`/`brought/testing`), or `createMockSteamBridge()` (`brought/steam`) and verify migrations with `assertSaveMigrations`.
@@ -191,7 +192,7 @@ When editing Brought itself:
   - `src/electron/preload.ts` builds to CJS (`dist/electron/preload.cjs`) for `sandbox: true` and MUST import ONLY `electron` (`contextBridge`, `ipcRenderer`), `process.platform`, `process.versions`, and standard Web APIs (enforced by CI's preload purity gate).
   - Keep `createUserDataStorageManager` (`src/electron/storage.ts`) normalizing paths via async `fs/promises` `realpath` (Windows 8.3 short paths) and `setCursorVisible` serialized via `createCursorVisibilityController` (`src/electron/cursor.ts`).
 - **CI, Releases & Tooling**:
-  - `.github/workflows/ci.yml` runs on `windows-latest` (`pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check`, preload purity gate) and publishes `brought-<version>.tgz` + `SHA256SUMS.txt` on annotated `v*` semver tags (never force-move a pushed release tag).
+  - `.github/workflows/ci.yml` runs on `windows-latest` (`pnpm install --frozen-lockfile`, `pnpm run build`, `pnpm run check`, preload purity gate) and publishes `brought-<version>.tgz`, `SHA256SUMS.txt`, and `release.json` on annotated `v*` semver tags (never force-move a pushed release tag).
   - Do NOT add `#!/usr/bin/env node` manually in `src/cli/index.ts` (`tsdown.config.ts` injects it).
   - Keep `allowBuilds` (`electron: true`, `electron-winstaller: true`) in `pnpm-workspace.yaml` (and `nodeLinker: hoisted` in desktop game templates).
   - Always run `pnpm run build` followed by `pnpm run check` before finishing any engine change.

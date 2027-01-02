@@ -31,6 +31,7 @@ const logger = createBroughtLogger({
   category: 'my-game',
   maxEntries: 2000, // Bounded FIFO ring buffer
   redact: true,     // Strips tokens, passwords, emails & OS home paths
+  worker: true,     // Optional: offload non-urgent redaction & formatting to inline Web Worker (default: false)
   sinks: [
     createConsoleSink({ minLevel: import.meta.env.DEV ? 'debug' : 'warn' }),
     createDesktopIpcSink(), // Batches to Electron `userData/logs/engine.log` (no-op on Web)
@@ -39,6 +40,12 @@ const logger = createBroughtLogger({
 
 const uninstallGlobalErrors = installGlobalErrorCapture(logger);
 ```
+
+### Background Web Worker Offload (`worker: true` / `createWorkerLogFormatter`)
+- **Opt-in off-main-thread formatting & redaction**: Passing `worker: true` (or `{ workerFactory }` / a shared `createWorkerLogFormatter()`) to `createBroughtLogger` runs regex privacy redaction, deep sanitization, and Bring-style line formatting for `trace`/`debug`/`info`/`warn` inside a zero-dependency inline Blob Web Worker (`LOG_WORKER_SCRIPT`, works on Electron `brought://` and static Web without extra asset URLs).
+- **Crash-safe & lossless**: `error`/`fatal` entries (and all `autoFlushLevels`) always format and flush **synchronously** on the calling thread so fatal crash logs survive abrupt exit. `await logger.flush()` and `await logger.dispose()` drain every queued and in-flight worker entry before flushing/disposing sinks and terminating the worker — zero logs dropped.
+- **Automatic fallback**: Transparently falls back to main-thread `format.ts`/`redact.ts` in Node/Vitest, strict-CSP hosts, on uncloneable objects, or if a worker errors mid-flight.
+- **Lean Electron IPC**: `createDesktopIpcSink` omits redundant structured `data` over IPC when `formatted` is already populated, and only calls disk `logs.flush()` on `error`/`fatal`, explicit `flush()`, or `dispose()` (never on regular 32-entry batches).
 
 ### Best-Practice Logging Discipline
 1. **Single-line Bring format**: `[YYYY-MM-DD HH:MM:SS.mmm] [LEVEL] [category] <msg> <json>` — `\r`/`\n` are sanitized to spaces and long lines are truncated at UTF-8 code-point boundaries.
@@ -49,12 +56,13 @@ const uninstallGlobalErrors = installGlobalErrorCapture(logger);
 
 ---
 
-## 3. Electron Rotating Line-Capped File Logs (`brought/electron`)
+## 3. Async Electron Rotating Line-Capped File Logs (`brought/electron`)
 
 On Steam / Electron desktop builds, `createBroughtDesktopApp` wires `createElectronLogManager` (`src/electron/logging.ts`) onto `window.broughtDesktop.logs`:
+- **True Async `node:fs/promises` I/O**: `engine.log` appends, FIFO compaction/rotation, tail reads, and diagnostic bundle writes all execute asynchronously on a serialized FIFO queue with non-blocking `setTimeout` Windows rename retries (**zero `Atomics.wait`**), so logging never stalls the Electron main-process event loop.
 - **`userData/logs/engine.log`**: FIFO 10,000-line rolling cap (configurable via `brought.config.json` `logging.maxFileLines`) with amortized compaction, startup line-count scan persisting caps across restarts, and exact trim on flush/quit or `error`/`fatal` auto-flush.
-- **`userData/logs/crash.log`**: Always-on production crash & GPU-loss log (`uncaughtException`, `unhandledRejection`, `render-process-gone`, `child-process-gone`, `did-fail-load`).
-- **`userData/diagnostics/`**: Sandboxed, path-jailed atomic writer for player diagnostic bundles.
+- **`userData/logs/crash.log`**: Synchronous, crash-safe production crash & GPU-loss log (`uncaughtException`, `unhandledRejection`, `render-process-gone`, `child-process-gone`, `did-fail-load`; `src/electron/crash.ts` stays synchronous so `uncaughtException` writes survive process exit).
+- **`userData/diagnostics/`**: Sandboxed, path-jailed async atomic writer for player diagnostic bundles.
 
 ---
 
@@ -84,6 +92,7 @@ const bundle = await exportDiagnosticBundle({
   },
   saves: await saveSystem?.getDiagnosticSummary(),
   userNote: playerEnteredDescription,
+  worker: true, // Optional: offload large bundle redaction & JSON serialization to inline Web Worker
 });
 
 // 1. Compact copy-pasteable text for Discord/GitHub/Steam forum reports:

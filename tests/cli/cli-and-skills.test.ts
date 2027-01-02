@@ -82,7 +82,7 @@ describe('syncSkills', () => {
     const fixtureEngine = makeTempDir('brought-engine-fixture-');
     writeFileSync(
       path.join(fixtureEngine, 'package.json'),
-      JSON.stringify({ name: 'brought', version: '0.2.2' }),
+      JSON.stringify({ name: 'brought', version: '0.3.0' }),
       'utf8',
     );
     mkdirSync(path.join(fixtureEngine, 'skills', 'brought'), { recursive: true });
@@ -157,7 +157,7 @@ describe('syncSkills', () => {
     const fixtureEngine = makeTempDir('brought-engine-2d-fixture-');
     writeFileSync(
       path.join(fixtureEngine, 'package.json'),
-      JSON.stringify({ name: 'brought', version: '0.2.2' }),
+      JSON.stringify({ name: 'brought', version: '0.3.0' }),
       'utf8',
     );
     mkdirSync(path.join(fixtureEngine, 'skills', 'brought'), { recursive: true });
@@ -198,16 +198,16 @@ describe('syncSkills', () => {
 
 describe('createGameProject — Steam-first + lean Web defaults & opt-in features', () => {
   it('defaults --template to 2d, --engine to GitHub Release .tgz, lean main.ts, Gamepad+Keyboard, visibilitychange/pagehide, and zero liveops/wall', () => {
-    expect(BROUGHT_PACKAGE_VERSION).toBe('0.2.2');
+    expect(BROUGHT_PACKAGE_VERSION).toBe('0.3.0');
     expect(getBroughtReleaseTarballUrl).toBe(getReleaseUrlFromUtils);
     expect(getBroughtReleaseTarballUrl()).toBe(
-      'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
-    );
-    expect(getBroughtReleaseTarballUrl('0.3.0')).toBe(
       'https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz',
     );
-    expect(getBroughtReleaseTarballUrl('v0.3.0')).toBe(
-      'https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz',
+    expect(getBroughtReleaseTarballUrl('0.4.0')).toBe(
+      'https://github.com/bratyxd/brought/releases/download/v0.4.0/brought-0.4.0.tgz',
+    );
+    expect(getBroughtReleaseTarballUrl('v0.4.0')).toBe(
+      'https://github.com/bratyxd/brought/releases/download/v0.4.0/brought-0.4.0.tgz',
     );
 
     const defaultProjectDir = makeTempDir('brought-default-2d-');
@@ -237,7 +237,7 @@ describe('createGameProject — Steam-first + lean Web defaults & opt-in feature
       devDependencies: Record<string, string>;
     };
     expect(defaultPkg.dependencies.brought).toBe(
-      'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
+      'https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz',
     );
     // Pure 2D default must NOT install optional peer deps.
     expect(defaultPkg.dependencies['@pixi/3d']).toBeUndefined();
@@ -308,8 +308,9 @@ describe('createGameProject — Steam-first + lean Web defaults & opt-in feature
     const defaultAgents = readFileSync(path.join(defaultProjectDir, 'AGENTS.md'), 'utf8');
     expect(defaultAgents).toContain('## How to Get / Install Brought');
     expect(defaultAgents).toContain(
-      'https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz',
+      'https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz',
     );
+    expect(defaultAgents).toContain('releases/latest/download/release.json');
     expect(defaultAgents).toContain('file:../../../../engines/brought');
     expect(defaultAgents).toContain('Git & Worktree Workflow for Game Development');
     expect(defaultAgents).toContain('brought/render3d');

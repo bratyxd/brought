@@ -9,7 +9,7 @@ Brought is designed around a **lean 2-layer architecture** optimized for **Steam
 
 ## 1. Layering & Single-Package Subpath Topology
 
-Brought ships as a **single publishable ESM package** with tree-shakeable subpath exports and optional `peerDependencies` (`@pixi/3d`, `@dimforge/rapier2d-compat`, `@dimforge/rapier3d-compat`, `steamworks.js`). External game repos install it directly from immutable GitHub Release `.tgz` tarballs (`"brought": "https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz"`), locking the entire `@typeonce/ritmo*` family to `0.30.0` with zero duplicate core instances and enforcing runtime boundaries at the import level:
+Brought ships as a **single publishable ESM package** with tree-shakeable subpath exports and optional `peerDependencies` (`@pixi/3d`, `@dimforge/rapier2d-compat`, `@dimforge/rapier3d-compat`, `steamworks.js`). External game repos resolve the latest release dynamically via `https://github.com/bratyxd/brought/releases/latest/download/release.json` or `gh release view --repo bratyxd/brought --json tagName,assets` and pin its immutable GitHub Release `.tgz` tarball (e.g. `"brought": "https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz"`), locking the entire `@typeonce/ritmo*` family to `0.30.0` with zero duplicate core instances and enforcing runtime boundaries at the import level:
 
 ```mermaid
 flowchart TD

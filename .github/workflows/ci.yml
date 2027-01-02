@@ -231,10 +231,11 @@ jobs:
           );
           '@ | node --input-type=commonjs -
 
-      - name: Pack release tarball and compute SHA256SUMS.txt
+      - name: Pack release tarball and compute SHA256SUMS.txt + release.json
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
           $pkg = Get-Content -Raw package.json | ConvertFrom-Json
           $outDir = 'release-artifacts'
           if (Test-Path $outDir) {
@@ -254,14 +255,32 @@ jobs:
           }
 
           $hash = (Get-FileHash -Path $tarballPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumsPath = Join-Path (Resolve-Path $outDir).Path 'SHA256SUMS.txt'
+          $resolvedOutDir = (Resolve-Path $outDir).Path
+          $sumsPath = Join-Path $resolvedOutDir 'SHA256SUMS.txt'
           [System.IO.File]::WriteAllText(
             $sumsPath,
             "$hash  $tarballName`n",
             [System.Text.UTF8Encoding]::new($false)
           )
+
+          $tarballUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$tarballName"
+          $releaseMeta = [ordered]@{
+            version    = $pkg.version
+            tag        = $tag
+            tarballUrl = $tarballUrl
+            sha256     = $hash
+            releasedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          }
+          $releaseJsonPath = Join-Path $resolvedOutDir 'release.json'
+          [System.IO.File]::WriteAllText(
+            $releaseJsonPath,
+            (($releaseMeta | ConvertTo-Json -Depth 4) + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
           Write-Host "[release] Packed $tarballPath ($((Get-Item $tarballPath).Length) bytes)"
           Get-Content $sumsPath
+          Get-Content $releaseJsonPath
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -273,6 +292,7 @@ jobs:
           $pkg = Get-Content -Raw package.json | ConvertFrom-Json
           $tarballPath = "release-artifacts/brought-$($pkg.version).tgz"
           $sumsPath = "release-artifacts/SHA256SUMS.txt"
+          $releaseJsonPath = "release-artifacts/release.json"
 
           $ErrorActionPreference = 'Continue'
           gh release view $tag 2>&1 | Out-Null
@@ -281,13 +301,13 @@ jobs:
 
           if ($releaseExists) {
             Write-Host "[release] Release $tag already exists; updating assets via gh release upload --clobber..."
-            gh release upload $tag $tarballPath $sumsPath --clobber
+            gh release upload $tag $tarballPath $sumsPath $releaseJsonPath --clobber
             if ($LASTEXITCODE -ne 0) {
               throw "gh release upload failed with exit code $LASTEXITCODE"
             }
           } else {
             Write-Host "[release] Creating GitHub Release $tag..."
-            gh release create $tag $tarballPath $sumsPath --title "Brought $tag" --generate-notes
+            gh release create $tag $tarballPath $sumsPath $releaseJsonPath --title "Brought $tag" --generate-notes
             if ($LASTEXITCODE -ne 0) {
               throw "gh release create failed with exit code $LASTEXITCODE"
             }

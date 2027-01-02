@@ -24,7 +24,7 @@ export interface CreateGameOptions {
   readonly template?: BroughtTemplate;
   /**
    * Dependency specifier for `brought`. Defaults to the GitHub Release `.tgz` tarball URL
-   * (e.g. `https://github.com/bratyxd/brought/releases/download/v0.2.2/brought-0.2.2.tgz`);
+   * (e.g. `https://github.com/bratyxd/brought/releases/download/v0.3.0/brought-0.3.0.tgz`);
    * pass `file:../../../../engines/brought` for temporary local engine dev or any semver/URL.
    */
   readonly engine?: string;
@@ -2081,7 +2081,7 @@ Deterministic ${template === 'mixed' ? '2D + 3D' : template.toUpperCase()} ECS g
    \`\`\`json
    "brought": "${defaultTarballUrl}"
    \`\`\`
-   Check the latest published release tag anytime via \`gh release view --repo bratyxd/brought --json tagName\` or [github.com/bratyxd/brought/releases](https://github.com/bratyxd/brought/releases).
+   Resolve the latest published release dynamically via \`https://github.com/bratyxd/brought/releases/latest/download/release.json\` or \`gh release view --repo bratyxd/brought --json tagName,assets\` (never hardcode an older release version).
 2. **Local Engine Development Override Only**: Pass \`--engine "file:../../../../engines/brought"\` (or add a temporary \`pnpm.overrides\` entry) **only** when actively modifying the Brought engine itself, then switch back to the pinned GitHub Release tarball URL once tagged.
 
 ## Architecture
@@ -2137,7 +2137,7 @@ function buildAgentsMd(
    \`\`\`json
    "brought": "${defaultTarballUrl}"
    \`\`\`
-   Check the latest published tag anytime via \`gh release view --repo bratyxd/brought --json tagName\` or \`https://github.com/bratyxd/brought/releases\`. \`brought create\` defaults to this URL automatically — **zero local clone of \`engines/brought\` is required** (pnpm caches and hardlinks it from its global store).
+   Resolve the latest published release dynamically via \`https://github.com/bratyxd/brought/releases/latest/download/release.json\` or \`gh release view --repo bratyxd/brought --json tagName,assets\` (never hardcode an older release version). \`brought create\` defaults to the resolved immutable release URL automatically — **zero local clone of \`engines/brought\` is required** (pnpm caches and hardlinks it from its global store).
 2. **Local Engine Development Override Only**: Pass \`--engine "file:../../../../engines/brought"\` (or a temporary \`pnpm.overrides\` entry) **ONLY** when actively modifying Brought itself, then switch back to the pinned GitHub Release tarball URL once tagged.
 
 ## Non-Negotiable Architecture Rules
